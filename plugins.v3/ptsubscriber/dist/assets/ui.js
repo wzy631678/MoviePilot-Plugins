@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.9';
+const UI_VERSION = '1.5.10';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -49,6 +49,7 @@ const CSS = `
 .pts-pill.off{background:rgba(148,163,184,.22);color:var(--muted);font-weight:500}
 .pts-pill.tiny{font-size:10.5px;padding:1px 7px}
 .pts-muted{color:var(--muted);font-size:12.5px}
+.pts-status{display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;margin-bottom:8px}
 .pts-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:9px;padding:56px 24px;border:1px dashed var(--line);border-radius:18px;background:var(--sur)}
 .pts-empty-ico{width:66px;height:66px;border-radius:50%;display:grid;place-items:center;background:var(--sur2);color:var(--acc);margin-bottom:6px}
 .pts-empty h3{margin:0;font-size:16.5px;font-weight:700}
@@ -1369,11 +1370,17 @@ export function mountUI(root, api, opts) {
     importMp.title = '读取 MoviePilot 自带的订阅，一键复制成插件任务，并可同时删除 MP 里那条';
     // 「找资源」不放这里了：它在左侧导航栏有独立入口（#/plugin-app/PtSubscriber/search），
     // 页面里再放一个按钮就是两个一样的入口
-    bar.append(seg, add, importMp, syncMeta, el('span', 'pts-muted',
+    // 统计信息独立成行，放在工具栏上方右侧，避免与按钮挤在一起
+    const status = el('div', 'pts-status');
+    const statusEl = el('span', 'pts-muted',
       `${activeList.length} 个订阅中 · ${doneList.length} 个已完结`
       + ` · 站点 ${probe.site_count ?? (state.options.sites || []).length} 个`
       + ` · 下载器 ${(state.options.downloaders || []).length} 个`
-      + ` · 调度器${probe.scheduler_running ? '运行中' : '未运行'}`));
+      + ` · 调度器${probe.scheduler_running ? '运行中' : '未运行'}`);
+    status.append(statusEl);
+    p.append(status);
+
+    bar.append(seg, add, importMp, syncMeta);
     p.append(bar);
 
     const list = state.viewTab === 'done' ? doneList : activeList;
