@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.8';
+const UI_VERSION = '1.5.9';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -25,6 +25,13 @@ const CSS = `
 .pts-banner.bad{border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.09);color:var(--danger)}
 .pts-banner.info{border-color:rgba(139,92,246,.35);background:var(--soft);color:var(--acc)}
 .pts-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+/* 「订阅中 / 已完结」分区切换：贴在工具条里，和「新建任务」并排 */
+.pts-seg{display:inline-flex;gap:3px;padding:3px;border-radius:10px;background:var(--sur2);border:1px solid var(--line);margin-right:2px}
+.pts-seg button{border:0;background:transparent;color:var(--muted);padding:5px 12px;border-radius:8px;cursor:pointer;font-size:12.8px;font-weight:600;font-family:inherit;display:inline-flex;align-items:center;gap:5px;transition:.15s}
+.pts-seg button:hover{color:var(--acc)}
+.pts-seg button.active{background:var(--sur);color:var(--acc);box-shadow:0 1px 5px rgba(17,24,39,.12)}
+.pts-seg .n{font-size:11px;padding:0 5px;border-radius:999px;background:var(--soft);color:var(--acc);font-weight:700;min-width:16px;text-align:center}
+.pts-seg button.active .n{background:var(--acc);color:#fff}
 .pts-btn{border:1px solid var(--line);background:var(--sur);color:var(--on);border-radius:10px;padding:7px 14px;cursor:pointer;font-size:13px;font-family:inherit;font-weight:500;transition:.15s;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 .pts-btn:hover{border-color:rgba(139,92,246,.5);color:var(--acc);background:var(--soft)}
 .pts-btn.primary{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border-color:transparent;box-shadow:0 6px 16px rgba(139,92,246,.3)}
@@ -63,6 +70,8 @@ const CSS = `
 .pts-year{font-weight:700;color:rgba(255,255,255,.84);font-variant-numeric:tabular-nums;flex:none}
 .pts-sbadge{font-size:10.4px;font-weight:750;color:#fff;background:rgba(255,255,255,.2);border-radius:5px;padding:1px 5px;flex:none;letter-spacing:.3px;backdrop-filter:blur(3px)}
 .pts-sbadge.off{background:rgba(255,255,255,.14);color:rgba(255,255,255,.78)}
+/* 已完结归档：绿底实心，和「TMDB 播完但还在补」的灰底区分开 */
+.pts-sbadge.done{background:rgba(34,197,94,.92);color:#fff}
 .pts-pbody{display:flex;align-items:center;gap:8px;padding:9px 11px 10px;font-size:12px;color:var(--muted)}
 .pts-pbody>span:last-child{white-space:nowrap;flex:none}
 .pts-pbody .pts-wdone{color:#2e9d63;font-weight:700}
@@ -865,6 +874,8 @@ export function mountUI(root, api, opts) {
     options: null, subs: [], logs: [], hits: [],
     result: null, selected: new Set(), probe: null,
     tab: searchOnly ? 'search' : 'subs', prefix: null,
+    // 任务墙分区：active=订阅中，done=已完结（归档记录，不再补搜）
+    viewTab: 'active',
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
   };
@@ -1311,7 +1322,29 @@ export function mountUI(root, api, opts) {
       return;
     }
 
+    // 分区：订阅中 / 已完结。已完结是归档记录，不再补搜，也不和订阅中混在一起。
+    const activeList = state.subs.filter((s) => !s.archived);
+    const doneList = state.subs.filter((s) => s.archived);
+
     const bar = el('div', 'pts-bar');
+    // 分区切换放在最左边（「新建任务」之前），一眼就能在两种列表间切
+    const seg = el('div', 'pts-seg');
+    const segBtn = (key, label, n) => {
+      const b = el('button', key === state.viewTab ? 'active' : '');
+      b.type = 'button';
+      b.title = key === 'done'
+        ? '已全部下完的订阅：只作记录，不会再自动补搜，删了文件也不会重下'
+        : '还在补的订阅：按计划到点去站点搜';
+      b.append(el('span', '', label), el('span', 'n', String(n)));
+      b.addEventListener('click', () => {
+        if (state.viewTab === key) return;
+        state.viewTab = key;
+        renderSubs();
+      });
+      return b;
+    };
+    seg.append(segBtn('active', '订阅中', activeList.length),
+               segBtn('done', '已完结', doneList.length));
     const add = button('新建任务', () => openForm(null), 'primary');
     add.prepend(iconEl('plus', 15));
     const syncMeta = button('同步海报', async () => {
@@ -1336,14 +1369,42 @@ export function mountUI(root, api, opts) {
     importMp.title = '读取 MoviePilot 自带的订阅，一键复制成插件任务，并可同时删除 MP 里那条';
     // 「找资源」不放这里了：它在左侧导航栏有独立入口（#/plugin-app/PtSubscriber/search），
     // 页面里再放一个按钮就是两个一样的入口
-    bar.append(add, importMp, syncMeta, el('span', 'pts-muted',
-      `${state.subs.length} 个任务 · 站点 ${probe.site_count ?? (state.options.sites || []).length} 个`
+    bar.append(seg, add, importMp, syncMeta, el('span', 'pts-muted',
+      `${activeList.length} 个订阅中 · ${doneList.length} 个已完结`
+      + ` · 站点 ${probe.site_count ?? (state.options.sites || []).length} 个`
       + ` · 下载器 ${(state.options.downloaders || []).length} 个`
       + ` · 调度器${probe.scheduler_running ? '运行中' : '未运行'}`));
     p.append(bar);
 
+    const list = state.viewTab === 'done' ? doneList : activeList;
+    if (!list.length) {
+      // 分区为空：给一句能看懂的说明，不硬撑一张空网格
+      const empty = el('div', 'pts-empty');
+      const ico = el('div', 'pts-empty-ico');
+      ico.append(iconEl(state.viewTab === 'done' ? 'save' : 'film', 28));
+      if (state.viewTab === 'done') {
+        empty.append(ico, el('h3', '', '还没有已完结的订阅'),
+          el('p', '', '订阅的集数全部下完、TMDB 上也播完之后，会自动挪到这里归档。'
+            + '归档的订阅不再补搜，看完把文件删了也不会重新下载。'));
+      } else {
+        empty.append(ico, el('h3', '', '订阅中都清完了'),
+          el('p', '', '当前没有还在补的订阅，去「已完结」看看之前下完的，或新建一个任务。'));
+      }
+      const emptyBar = el('div', 'pts-bar');
+      emptyBar.style.justifyContent = 'center';
+      emptyBar.style.marginTop = '10px';
+      const goBtn = button(state.viewTab === 'done' ? '看订阅中' : '看已完结',
+        () => { state.viewTab = state.viewTab === 'done' ? 'active' : 'done'; renderSubs(); }, '');
+      const newBtn = button('新建任务', () => openForm(null), 'primary');
+      newBtn.prepend(iconEl('plus', 15));
+      emptyBar.append(goBtn, newBtn);
+      empty.append(emptyBar);
+      p.append(empty);
+      return;
+    }
+
     const grid = el('div', 'pts-tasks');
-    for (const sub of state.subs) grid.append(taskCard(sub));
+    for (const sub of list) grid.append(taskCard(sub));
     p.append(grid);
   }
 
@@ -1423,6 +1484,20 @@ export function mountUI(root, api, opts) {
     await reloadSubs();
   }
 
+  async function archiveSub(sub, archived) {
+    if (archived) {
+      const ok = confirm('把「' + sub.name + '」标为已完结？\n\n'
+        + '它会挪到「已完结」分区，不再自动补搜；'
+        + '看完把文件删了也不会重新下载。之后可以随时恢复。');
+      if (!ok) return;
+    }
+    const r = await call('POST', 'sub/archive', { id: sub.id, archived: !!archived });
+    if (!r.ok) { alert(r.message || '操作失败'); return; }
+    // 恢复后跳回「订阅中」，免得用户以为没生效
+    if (!archived) state.viewTab = 'active';
+    await reloadSubs();
+  }
+
   async function resetSub(sub) {
     if (!confirm('清空「' + sub.name + '」的补搜进度？之后会从起始集重新补。')) return;
     const r = await call('POST', 'sub/reset', { id: sub.id });
@@ -1460,10 +1535,20 @@ export function mountUI(root, api, opts) {
         });
         menu.append(b);
       };
-      item('立即执行', 'play', () => runSub(sub));      item('编辑任务', 'edit', () => openForm(sub));
-      if (sub.kind !== 'movie') item('清空进度', 'rewind', () => resetSub(sub));
-      item(sub.enabled ? '停用任务' : '启用任务', 'refresh', () => toggleSub(sub));
-      item('删除任务', 'trash', () => deleteSub(sub), 'danger');
+      if (sub.archived) {
+        // 已完结归档：不给「立即执行」——它本来就不会再跑，要跑先恢复
+        item('恢复到订阅中', 'refresh', () => archiveSub(sub, false));
+        item('编辑任务', 'edit', () => openForm(sub));
+        item('删除任务', 'trash', () => deleteSub(sub), 'danger');
+      } else {
+        item('立即执行', 'play', () => runSub(sub));
+        item('编辑任务', 'edit', () => openForm(sub));
+        if (sub.kind !== 'movie') item('清空进度', 'rewind', () => resetSub(sub));
+        item(sub.enabled ? '停用任务' : '启用任务', 'refresh', () => toggleSub(sub));
+        // 手动提前归档：不想再补了、但想留条记录时用
+        item('标为已完结', 'save', () => archiveSub(sub, true));
+        item('删除任务', 'trash', () => deleteSub(sub), 'danger');
+      }
       card.append(menu);
       setTimeout(() => {
         const away = (e) => {
@@ -1573,7 +1658,12 @@ export function mountUI(root, api, opts) {
       range.title = `订阅第 ${scStart}~${scEnd} 集，共 ${sub.scope_total} 集`;
       meta.append(range);
     }
-    if (sub.air_state === 'finished') {
+    if (sub.archived) {
+      // 已归档：徽标换成实心的「已完结」，和「TMDB 播完但还在补」区分开
+      const fin = el('span', 'pts-sbadge done', '已完结');
+      fin.title = '订阅已全部下完并归档：只作记录，不再自动补搜，删了文件也不会重下';
+      meta.append(fin);
+    } else if (sub.air_state === 'finished') {
       const fin = el('span', 'pts-sbadge', '已完结');
       fin.title = 'TMDB 上这一季已经播完，插件只补还没下到的集';
       meta.append(fin);
@@ -1636,7 +1726,13 @@ export function mountUI(root, api, opts) {
     const allDone = sub.kind === 'movie' ? !!sub.lib_in : (scopeFull && !tmdbPending);
     let whenText = '';
     let whenTitle = '';
-    if (allDone) {
+    if (sub.archived) {
+      // 已归档：右下角固定写「已完结」，不再显示任何「下次更新」——它不会再跑
+      whenText = '已完结';
+      whenTitle = '已归档：不会再去站点补搜，看完把文件删了也不会重新下载。'
+        + '要重新补，点右上角「⋯」→「恢复到订阅中」（归档时间 '
+        + (sub.archived_at ? String(sub.archived_at).slice(0, 10) : '—') + '）';
+    } else if (allDone) {
       whenText = '已完成';
       whenTitle = sub.kind === 'movie'
         ? '这部电影已经在媒体库里了，不会再下载'
@@ -1675,7 +1771,7 @@ export function mountUI(root, api, opts) {
     if (sub.last_run_at && (sub.next_run_at || sub.air_next_date) && !allDone) {
       whenTitle += '；上次 ' + sub.last_run_at + (sub.last_status === 'ok' ? '（成功）' : '');
     }
-    const when = el('span', allDone ? 'pts-wdone' : '', whenText);
+    const when = el('span', (allDone || sub.archived) ? 'pts-wdone' : '', whenText);
     when.title = whenTitle;
     bodyEl.append(when);
     card.append(bodyEl);
@@ -1699,7 +1795,7 @@ export function mountUI(root, api, opts) {
       bodyEl.style.paddingBottom = '3px';
       const info = el('div', 'pts-psub');
       const left = `订阅第 ${scStart}~${scEnd} 集 · 共 ${scTotal} 集`
-        + (scLeft ? ` · 缺 ${scLeft} 集` : '');
+        + (sub.archived ? ' · 已归档' : (scLeft ? ` · 缺 ${scLeft} 集` : ''));
       info.append(el('span', '', left));
       const libEl = libTag(sub);
       if (libEl) info.append(el('span', 'sp'), libEl);
