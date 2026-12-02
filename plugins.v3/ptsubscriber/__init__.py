@@ -34,6 +34,7 @@ from .meta import library_movie as meta_library_movie
 from .meta import transferred_eps as meta_transferred_eps
 from .meta import downloaded_eps as meta_downloaded_eps
 from .models import (
+    episode_scope,
     next_episode,
     parse_episode,
     recommend_from_air,
@@ -260,7 +261,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，一条说全最省事：「订阅 天下第一 观众 1080P 周一5:30」（片名/站点/清晰度/周期顺序随意）；也可以只发「订阅 天才女友」先列同名作品，回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；「查资源 仙逆 馒头 1080P」只搜一轮直接下，不建订阅。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.29"
+    plugin_version = "1.10.30"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -512,6 +513,7 @@ class PtSubscriber(_PluginBase):
             {"path": "/sub", "endpoint": self.api_sub_save, "methods": ["POST"], "summary": "新增或修改订阅"},
             {"path": "/sub/delete", "endpoint": self.api_sub_delete, "methods": ["POST"], "summary": "删除订阅"},
             {"path": "/sub/toggle", "endpoint": self.api_sub_toggle, "methods": ["POST"], "summary": "启用或停用订阅"},
+            {"path": "/sub/archive", "endpoint": self.api_sub_archive, "methods": ["POST"], "summary": "移入「已完结」或恢复回「订阅中」"},
             {"path": "/sub/reset", "endpoint": self.api_sub_reset, "methods": ["POST"], "summary": "清空已下载集数台账"},
             {"path": "/sub/run", "endpoint": self.api_sub_run, "methods": ["POST"], "summary": "立即试运行"},
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST"], "summary": "按站点搜索资源"},
@@ -535,6 +537,9 @@ class PtSubscriber(_PluginBase):
         self._retry_state.clear()
         for sub in self.store.subs():
             if not sub.get("enabled"):
+                continue
+            # 已完结归档的不再调度：区间下完、TMDB 也播完了，挂着跑只会白搜
+            if sub.get("archived"):
                 continue
             try:
                 trigger = build_trigger(sub, TZ)
@@ -901,6 +906,8 @@ class PtSubscriber(_PluginBase):
                 if air_left > 0 and self._air_stale(sub):
                     air_left -= 1
                     self._refresh_schedule_cache(sub)
+                # 入库/播出状态都对齐之后再判一次：刚好下完、刚好播完的自动挪进「已完结」
+                self._maybe_archive(self.store.get_sub(str(sub.get("id") or "")) or sub)
             except Exception as exc:  # noqa: BLE001 - 单条读不到不影响其它
                 logger.debug(f"[{self.plugin_name}] 入库状态刷新失败"
                              f"（{sub.get('name')}）：{type(exc).__name__}: {exc}")
@@ -1005,6 +1012,10 @@ class PtSubscriber(_PluginBase):
         sub = self.store.get_sub(sid)
         if not sub or (not sub.get("enabled") and not force):
             return
+        # 已完结归档：一律不补搜（连「立即执行」也不放行）。
+        # 用户的要求是「完结了、看完删了，别再自己下回来」，要重下得先在界面上「恢复到订阅中」。
+        if sub.get("archived"):
+            return
         domains = sub.get("site_ids") or []
         keyword = search_keyword(sub)
         is_movie = (sub.get("kind") or "series") == "movie"
@@ -1061,6 +1072,8 @@ class PtSubscriber(_PluginBase):
             self._cancel_retry(sid)
             entry.update(status="skipped", message="订阅集数已全部下完，无需补搜")
             self._finish(sub, entry)
+            # 区间下完、TMDB 也播完了：顺手挪进「已完结」，之后不再调度
+            self._maybe_archive(self.store.get_sub(sid) or sub)
             return
         try:
             result = self.bridge.search(domains, keyword, self._max_results)
@@ -1310,6 +1323,41 @@ class PtSubscriber(_PluginBase):
             return {"air_done": True, "air_next_ep": "", "air_next_date": str(air["last_air_date"])}
         return {}
 
+    def _maybe_archive(self, sub: dict) -> bool:
+        """区间已下完、且 TMDB 这一季也播完了，就把订阅挪进「已完结」。
+
+        归档是持久标记：归档后不进调度器、_run_sub 直接返回，所以用户看完把文件删了，
+        既不会重新下载，也不会因为库里集数变少而掉回「订阅中」。要重下得先在界面上恢复。
+        电影：媒体库已入库即归档。
+        """
+        if not sub or sub.get("archived"):
+            return False
+        sid = str(sub.get("id") or "")
+        if not sid:
+            return False
+        if (sub.get("kind") or "series") == "movie":
+            if not sub.get("lib_in"):
+                return False
+        else:
+            sc = episode_scope(sub)
+            if not sc["total"] or sc["done"] < sc["total"]:
+                return False
+            # TMDB 还挂着「落在订阅区间里」的下一集，说明还没播完，先不归档
+            next_ep = int(sub.get("air_next_ep") or 0)
+            in_scope = (next_ep > 0 and next_ep >= sc["start"]
+                        and (not sc["end"] or next_ep <= sc["end"]))
+            if sub.get("air_done") is not True and in_scope:
+                return False
+        self.store.set_archived(sid, True)
+        # 只摘掉这一条的定时任务，不动其它订阅（别在运行中的 job 里重建整张表）
+        if self._scheduler:
+            try:
+                self._scheduler.remove_job(f"sub:{sid}")
+            except Exception:
+                pass
+        logger.info(f"[{self.plugin_name}] 「{sub.get('name')}」区间已下完且 TMDB 已播完，移入「已完结」")
+        return True
+
     def _air_stale(self, sub: dict) -> bool:
         """播出日缓存过期没有：从没查过、还是「下一集」的日期已经过去了。
 
@@ -1488,6 +1536,10 @@ class PtSubscriber(_PluginBase):
                             self.store.set_sub_fields(item["id"], **patch)
                 except Exception as exc:  # noqa: BLE001 - 查不到就不改，绝不影响列表
                     logger.debug(f"[{self.plugin_name}] 下一集播出日兜底失败：{type(exc).__name__}: {exc}")
+            # 打开列表时顺手判一次「是不是已经全下完、TMDB 也播完了」：
+            # 满足就自动挪进「已完结」（只用缓存字段，不打 TMDB）
+            if self._maybe_archive(item):
+                item["archived"] = True
         return {"ok": True, "items": items}
 
     def api_notify_test(self, payload: dict = Body(default={})) -> dict:
@@ -1957,6 +2009,25 @@ class PtSubscriber(_PluginBase):
         self._rebuild_jobs()
         return {"ok": bool(item), "message": "" if item else "订阅不存在"}
 
+    def api_sub_archive(self, payload: dict = Body(default={})) -> dict:
+        """手动把订阅挪进「已完结」，或从「已完结」恢复回「订阅中」。
+
+        自动归档只在「区间下完 + TMDB 播完」时发生；这里给用户一个手动阀门：
+        想提前归档（不想再补了），或归档后想重新补，都能一键切换。
+        """
+        data = payload or {}
+        sid = str(data.get("id") or "")
+        archived = bool(data.get("archived", True))
+        item = self.store.set_archived(sid, archived)
+        if not item:
+            return {"ok": False, "message": "订阅不存在"}
+        self._retry_state.pop(sid, None)
+        self._cancel_retry(sid)
+        self._rebuild_jobs()
+        return {"ok": True, "archived": archived,
+                "message": ("已移入「已完结」，不再自动补搜"
+                            if archived else "已恢复到「订阅中」，会按计划继续补搜")}
+
     def api_sub_run(self, payload: dict = Body(default={})) -> dict:
         """立即试运行：放后台线程立即返回，避免同步搜索让前端超时误报失败。
 
@@ -1968,6 +2039,10 @@ class PtSubscriber(_PluginBase):
         sub = self.store.get_sub(sid)
         if not sub:
             return {"ok": False, "message": "订阅不存在"}
+        if sub.get("archived"):
+            # 已完结的不会再去下：拦在这里给个明确提示，别让用户以为点了没用
+            return {"ok": False,
+                    "message": "这条订阅已完结归档，不会再去下载。要重新补请先在「已完结」里点「恢复到订阅中」"}
         if not self._start_sub_bg(sid):
             return {"ok": True, "message": "该订阅已在执行中，稍候按订阅通知看结果"}
         logs = self.store.logs()
@@ -1983,6 +2058,10 @@ class PtSubscriber(_PluginBase):
             return {"ok": False, "message": "订阅不存在"}
         self._retry_state.pop(sid, None)
         self._cancel_retry(sid)
+        # 清空进度就是想重新补：顺手从「已完结」放回「订阅中」
+        if item.get("archived"):
+            self.store.set_archived(sid, False)
+            self._rebuild_jobs()
         return {"ok": True, "message": "已清空补搜进度"}
 
     def api_search(self, payload: dict = Body(default={})) -> dict:
