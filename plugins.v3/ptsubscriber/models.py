@@ -55,6 +55,11 @@ class SubscriptionIn(BaseModel):
     recommend_date: str = ""
     # TMDB 播出状态缓存：airing=还在更，finished=整季已播完，unknown=查过但没播出日，""=还没查
     air_state: Literal["", "airing", "finished", "unknown"] = ""
+    # 已完结归档：订阅区间全部下完、且 TMDB 这一季也播完了，就自动挪进「已完结」分区。
+    # 归档只作记录：不再进调度器、不再补搜，看完把文件删了也不会重新下载、不会回到订阅中。
+    archived: bool = False
+    # 归档时间（仅展示/追溯用）
+    archived_at: str = ""
 
     @field_validator("recommend_date")
     @classmethod
