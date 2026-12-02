@@ -70,6 +70,11 @@ class Store:
             body["recommend_date"] = old.get("recommend_date") or ""
         if old and "air_state" not in payload:
             body["air_state"] = old.get("air_state") or ""
+        # 已完结归档标记不由表单提交，编辑订阅时原样沿用，避免一保存就掉回订阅中
+        if old and "archived" not in payload:
+            body["archived"] = bool(old.get("archived"))
+        if old and "archived_at" not in payload:
+            body["archived_at"] = old.get("archived_at") or ""
         try:
             model = SubscriptionIn(**body)
         except ValidationError as exc:
@@ -153,6 +158,20 @@ class Store:
         for item in items:
             if item.get("id") == sid:
                 item["enabled"] = bool(enabled)
+                item["updated_at"] = _now()
+                self.save_subs(items)
+                return item
+        return None
+
+    def set_archived(self, sid: str, archived: bool) -> dict | None:
+        """把一条订阅挪进「已完结」（True）或放回「订阅中」（False）。"""
+        items = self.subs()
+        for item in items:
+            if item.get("id") == sid:
+                if bool(item.get("archived")) == bool(archived):
+                    return item
+                item["archived"] = bool(archived)
+                item["archived_at"] = _now() if archived else ""
                 item["updated_at"] = _now()
                 self.save_subs(items)
                 return item
@@ -340,6 +359,8 @@ class Store:
             sub["scope_high"] = sc["high"]
             sub["scope_left"] = sc["left"]
             sub["poster_url"] = poster_url(sub.get("poster_path"))
+            # 已完结归档：老数据没这个字段，统一补成布尔，前端按「已完结」分区用
+            sub["archived"] = bool(sub.get("archived"))
             last = runs.get(str(sub.get("id") or "")) or {}
             if not last:
                 last = runs.get("name:" + str(sub.get("name") or "").strip()) or {}
