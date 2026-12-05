@@ -261,7 +261,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，一条说全最省事：「订阅 天下第一 观众 1080P 周一5:30」（片名/站点/清晰度/周期顺序随意）；也可以只发「订阅 天才女友」先列同名作品，回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；「查资源 仙逆 馒头 1080P」只搜一轮直接下，不建订阅。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.30"
+    plugin_version = "1.10.32"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1468,9 +1468,17 @@ class PtSubscriber(_PluginBase):
                 path = str(dl.get("save_path") or "").strip()
                 if path and path not in paths:
                     paths.append(path)
+            # 上次真正用过的目录：订阅和「直接下载」都拿它当默认值，
+            # 只有一个目录就静默带上，多个目录由前端弹出来让用户选。
+            recent = [str(p).strip() for p in self.store.save_paths() if str(p).strip()]
+            default_path = recent[0] if recent else ""
+            if not default_path:
+                default_path = next((str(dl.get("save_path") or "").strip()
+                                     for dl in downloaders
+                                     if str(dl.get("save_path") or "").strip()), "")
             return {"ok": True, "sites": sites, "downloaders": downloaders,
                     "rule_options": RULE_OPTIONS, "timezone": TZ,
-                    "save_paths": paths[:20],
+                    "save_paths": paths[:20], "default_save_path": default_path,
                     "scheduler_running": bool(self._scheduler and self._scheduler.running)}
         except Exception as exc:
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
@@ -2657,20 +2665,28 @@ class PtSubscriber(_PluginBase):
 
     @staticmethod
     def _rank_rows(name: str, rows: list, prefs: dict | None = None) -> list:
-        """名称精准命中优先，组内按「站点上次用的规则」→ 做种从多到少。
+        """名称精准命中优先，组内按「免费」→「站点上次用的规则」→ 做种从多到少。
 
         PT 站关键词搜索会给一堆同名前缀/同名作品（搜「天下第一」会混进
         《天下第一剑》《天下第一楼》）。这里按「标题剥掉集数/年份/季之后和
-        片名完全一致」→「标题带片名」→「片名带标题」→「勉强沾边」分层，
-        每一层内部先按同站历史偏好（编码/分辨率/字幕），再做种从多到少排。
+        片名完全一致」→「标题带片名」→「片名带标题」→「勉强沾边」分层；
+        每层内部先推免费/促销，再按同站历史偏好（编码/分辨率/字幕），
+        最后做种从多到少。免费排前面是为了省魔力、避免下完才发现要保种。
         """
         core = _norm_name(name)
         prefs = prefs or {}
+
+        def _is_free(r: dict) -> int:
+            if r.get("free"):
+                return 1
+            badges = [str(b).upper() for b in (r.get("badges") or [])]
+            return 1 if any(("FREE" in b) or ("免费" in b) for b in badges) else 0
 
         def _key(r: dict):
             title = str(r.get("display_title") or r.get("title") or "")
             pref = prefs.get(str(r.get("domain") or "").strip().lower()) or {}
             return (_name_tier(core, title),
+                    -_is_free(r),
                     -pref_score(r, pref),
                     -(r.get("seeders") or 0),
                     r.get("size_gb") or 0)
