@@ -261,7 +261,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，一条说全最省事：「订阅 天下第一 观众 1080P 周一5:30」（片名/站点/清晰度/周期顺序随意），口语「收 天下第一 织梦」等价（站点裸写在片尾也认）；也可以只发「订阅 天才女友」先列同名作品，回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；「查资源 仙逆 馒头 1080P」只搜一轮直接下，不建订阅。只接管收/订阅/找资源/查资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.33"
+    plugin_version = "1.10.34"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1292,7 +1292,29 @@ class PtSubscriber(_PluginBase):
             lines.append(f"资源：{item.get('title') or ''}" + (f"（{' · '.join(bits)}）" if bits else ""))
         if entry.get("message"):
             lines.append(f"结果：{entry['message']}")
+        nxt = self._next_check_text(str(sub.get("id") or ""))
+        if nxt:
+            lines.append(f"下次检查：{nxt}")
         self._notify(f"{head}｜{sub.get('name')}", "\n".join(lines))
+
+    def _next_check_text(self, sid: str) -> str:
+        """把调度器里的下次执行时间写成「2026-12-06 19:00（周日）」。
+
+        用户要的是「下完这一条，下一次什么时候来搜」——光写「下一集等第 52 集」
+        只知道等哪集，不知道几点会去搜，所以这里补一行具体时间；订阅已完结、
+        停用或读不到计划时返回空，不硬编一个假的。
+        """
+        raw = self._next_run_text(sid)
+        if not raw:
+            return ""
+        try:
+            from datetime import datetime
+
+            dt = datetime.strptime(raw, "%Y-%m-%d %H:%M")
+            week = "一二三四五六日"[dt.weekday()]
+            return f"{dt.strftime('%Y-%m-%d %H:%M')}（周{week}）"
+        except Exception:  # noqa: BLE001 - 时间格式不对就原样给
+            return raw
 
     def _cancel_retry(self, sid: str) -> None:
         if not self._scheduler:
