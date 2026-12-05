@@ -224,6 +224,8 @@ def _search_rows(name: str, kind: str, limit: int, *, with_detail: bool) -> list
                 "tmdb_id": int(tid),
                 "kind": "series" if mtype == "tv" else "movie",
                 "meta_title": detail.get("meta_title") or "",
+                # 原名：站点上很多种子只写英文/日文原名，中文名搜不到时拿它兜底
+                "original_title": detail.get("original_title") or "",
                 "year": detail.get("year") or "",
                 # 快查（QQ / 微信纯文本）不拼图片地址，前端候选列表仍要给海报
                 "poster_path": (detail.get("poster_path") or "") if with_detail else "",
@@ -273,6 +275,7 @@ def _brief(row: dict) -> dict:
     对「让用户认出是哪一部」已经够用；集数/分季/海报这些只在点选确认后再补。
     """
     raw = row if isinstance(row, dict) else {}
+    original = str(raw.get("original_name") or raw.get("original_title") or "").strip()
     title = (raw.get("name") or raw.get("title")
              or raw.get("original_name") or raw.get("original_title") or "")
     date = str(raw.get("first_air_date") or raw.get("release_date") or "")
@@ -283,6 +286,7 @@ def _brief(row: dict) -> dict:
         anim = False
     return {
         "meta_title": title,
+        "original_title": "" if original == title else original,
         "year": date[:4],
         "poster_path": "",
         "total_eps": 0,

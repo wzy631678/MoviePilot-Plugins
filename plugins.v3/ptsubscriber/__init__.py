@@ -289,8 +289,8 @@ def _name_tier(core: str, title: str) -> int:
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
-    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条都带年份、集数、做种、清晰度、体积和免费标记，片名后跟两位主演，同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源固定两行（片名后带两位主演、参数一行缩进对齐），一页 12 条，翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.41"
+    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
+    plugin_version = "1.10.42"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2903,6 +2903,8 @@ class PtSubscriber(_PluginBase):
                 "tmdb_id": int(tid),
                 "kind": "series" if it.get("kind") == "series" else "movie",
                 "title": it.get("meta_title") or name,
+                # 原名：站点上很多种子只写英文/日文原名，中文名搜不到时拿它兜底
+                "original_title": str(it.get("original_title") or ""),
                 "year": str(it.get("year") or ""),
                 "eps": int(it.get("total_eps") or 0),
                 "is_anim": bool(it.get("is_anim")),
@@ -2960,7 +2962,75 @@ class PtSubscriber(_PluginBase):
 
     def remote_dl_start(self, name: str, intent: Optional[Dict[str, Any]] = None,
                         key: str = "") -> str:
-        """搜一轮资源，按「免费 → 同站习惯 → 做种」排序列出来，等用户回序号直下。"""
+        """搜一轮资源，按「免费 → 同站习惯 → 做种」排序列出来，等用户回序号直下。
+
+        带站点（``收 片名 观众``）是**单站快搜**：用户已经知道要去哪个站找，
+        直接出结果最省事。
+        不带站点是**全站搜**：先按 TMDB 认一次片再搜。十几个站一起搜的时候，
+        片名一重名就把几部作品混在一屏里（《海绵宝宝》有 1999 剧集、2024 大电影、
+        还有一堆剧场版），认片这一步把搜索词从「海绵宝宝」收窄成
+        「海绵宝宝：拯救比奇堡」，回来的结果才对得上。
+        """
+        intent = dict(intent or {})
+        if not (intent.get("sites") or []):
+            return self._dl_tmdb_pick(name, intent, key)
+        return self._dl_search(name, intent, key)
+
+    def _dl_tmdb_pick(self, name: str, intent: Dict[str, Any], key: str) -> str:
+        """全站搜之前的一步：列出 TMDB 同名作品，让用户点明是哪一部。"""
+        want = "movie" if str(intent.get("kind") or "") == "movie" else "series"
+        try:
+            items = search_meta_fast(name, want) or []
+        except Exception as exc:  # noqa: BLE001 - TMDB 挂了就退回直接搜
+            logger.warning(f"[{self.plugin_name}] TMDB 认片失败：{type(exc).__name__}: {exc}")
+            items = []
+        cands = [c for c in self._brief_candidates(items, name, want) if c.get("title")]
+        year = str(intent.get("year") or "").strip()
+        if year:
+            # 用户自己带了年份就只留那一年的候选，省得再挑
+            same = [c for c in cands if str(c.get("year") or "") == year]
+            if same:
+                cands = same
+        if not cands:
+            # TMDB 没收录（新片、冷门、名字打错）：别把用户卡在认片上，直接搜
+            return self._dl_search(name, intent, key,
+                                   note="TMDB 没收录，直接按这个名字搜")
+        self._pending_dl[key] = {
+            "stage": "tmdb", "name": name, "candidates": cands,
+            "intent": intent, "at": self._now_ts(),
+        }
+        remote_ui.set_buttons(remote_ui.buttons_for_candidates(
+            len(cands), self.__class__.__name__))
+        return remote_ui.render_title_pick(name, cands)
+
+    def _dl_pick_chosen(self, addr: str, key: str) -> str:
+        """认片后回序号：拿这一部的标题去全站搜种子。
+
+        先中文名、再原名兜底——站点上不少种子只写 ``Saving Bikini Bottom``，
+        中文名一条也搜不到，换原名就有了。
+        """
+        pending = self._pending_dl.get(key) or {}
+        cands = pending.get("candidates") or []
+        picks = remote_ui.pick_rows(addr, len(cands), multi=False)
+        if not picks:
+            return f"序号无效（1 ~ {len(cands)}），回数字就行。"
+        c = cands[picks[0] - 1]
+        name = str(c.get("title") or pending.get("name") or "")
+        keywords: List[str] = []
+        for raw in (name, str(c.get("original_title") or "")):
+            kw = search_keyword({"name": raw}) if raw else ""
+            if kw and kw not in keywords:
+                keywords.append(kw)
+        intent = dict(pending.get("intent") or {})
+        intent["kind"] = "movie" if str(c.get("kind") or "") == "movie" else "series"
+        self._pending_dl.pop(key, None)
+        return self._dl_search(name, intent, key, keywords=keywords,
+                               year_hint=str(c.get("year") or ""))
+
+    def _dl_search(self, name: str, intent: Dict[str, Any], key: str, *,
+                   note: str = "", keywords: Optional[List[str]] = None,
+                   year_hint: str = "") -> str:
+        """真正搜站点并渲染资源页。``keywords`` 给了就按顺序试，谁先出结果用谁。"""
         intent = dict(intent or {})
         extra, msg = self._resolve_sites_or_msg(intent.get("sites") or [])
         if msg:
@@ -2969,9 +3039,13 @@ class PtSubscriber(_PluginBase):
         if not domains:
             return ("MP 里还没有启用任何站点：去 MoviePilot 站点页添加并启用站点，"
                     "然后重试。")
-        keyword = search_keyword({"name": name})
+        keyword_list = [k for k in (keywords or [search_keyword({"name": name})]) if k]
+        result: Dict[str, Any] = {}
         try:
-            result = self.bridge.search(domains, keyword, self._max_results)
+            for keyword in keyword_list:
+                result = self.bridge.search(domains, keyword, self._max_results)
+                if result.get("items"):
+                    break
         except Exception as exc:  # noqa: BLE001
             return f"搜索失败：{type(exc).__name__}: {str(exc)[:140]}"
 
@@ -3000,6 +3074,10 @@ class PtSubscriber(_PluginBase):
                         f"这次搜到的年份：{'/'.join(uniq) or '没标年份'}。\n"
                         f"去掉年份再搜一次（收 {name}）就能看到全部。")
             passed = kept
+        elif year_hint and passed:
+            # TMDB 那一部的年份只用来**排序**，不做硬过滤：不少种子名里根本不写年份，
+            # 硬筛会把它们全砍掉；排序则能把「同年 / 没标年」的排前面。
+            passed.sort(key=lambda r: 0 if remote_ui.row_year(r) in ("", year_hint) else 1)
 
         if not passed:
             return (f"「{name}」没搜到可用资源。\n"
@@ -3012,7 +3090,7 @@ class PtSubscriber(_PluginBase):
                                  "rows": rows, "all_rows": rows, "offset": 0,
                                  "ep_start": intent.get("ep_start"),
                                  "kind": intent.get("kind") or "series",
-                                 "year": year,
+                                 "year": year, "note": note,
                                  "errors": len(result.get("errors") or []),
                                  "at": self._now_ts()}
         return self._dl_text(self._pending_dl[key], key)
@@ -3095,6 +3173,7 @@ class PtSubscriber(_PluginBase):
             first, last, len(rows), page_size=size, plugin_id=self.__class__.__name__))
         text = remote_ui.render_resources(
             name, rows, offset=offset, page_size=size, total=len(rows),
+            note=str(pending.get("note") or ""),
             other_from=self._other_from(name, rows))
         # QQ 正文一行只有 38 个半角，长提示会被手机折在「或」和「1,3」之间；
         # 这里直接按句子断开，两行都短，看着是「两条提示」而不是「折坏了的一行」。
@@ -3154,6 +3233,9 @@ class PtSubscriber(_PluginBase):
         pending = self._pending_dl.get(key)
         if not pending:
             return ("没有待选资源了。先发「收 片名」重新搜一次。")
+        if pending.get("stage") == "tmdb":
+            return "还没定是哪一部呢——先回序号（1 ~ %d）。" % len(
+                pending.get("candidates") or [])
         rows = self._dl_rows(pending)
         total = len(rows)
         size = max(1, int(remote_ui.page_limit()))
@@ -3178,6 +3260,8 @@ class PtSubscriber(_PluginBase):
         pending = self._pending_dl.get(key)
         if not pending:
             return "没有待选资源。先发「收 片名」搜一下。"
+        if pending.get("stage") == "tmdb":
+            return self._dl_pick_chosen(addr, key)
         rows = self._dl_rows(pending)
         picks = remote_ui.pick_rows(addr, len(rows), multi=True)
         if not picks:
@@ -3229,6 +3313,8 @@ class PtSubscriber(_PluginBase):
         pending = self._pending_dl.get(key)
         if not pending:
             return "还没有搜过资源。先发「收 片名」，再回「订阅」。"
+        if pending.get("stage") == "tmdb":
+            return "先回序号定下是哪一部，再回「订阅」我挂追更。"
         name = pending.get("name") or ""
         kind = "movie" if str(pending.get("kind") or "") == "movie" else "series"
         self._pending_dl.pop(key, None)

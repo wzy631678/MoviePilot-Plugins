@@ -22,7 +22,7 @@ from typing import Any, Iterable
 # 一条消息里最多列几个候选 / 几个资源（QQ 长消息体验差，也不利于回复序号）
 MAX_CANDIDATES = 5
 MAX_RESOURCES = 8      # 每页 8 条：飞书那排按钮一行 3 个，8 条正好排得下
-QQ_PAGE_SIZE = 12      # QQ 没有按钮，一屏能多放几条；12 条正好是一眼扫完的量
+QQ_PAGE_SIZE = 10      # 三行制：10 条正好一屏，再多就得滑很久
 
 # ---------------------------------------------------------------- 富文本上下文
 # 同一个插件实例会被不同渠道共用。排版分三档，按「线程」记住本次回复用哪一档，
@@ -815,6 +815,91 @@ def _snap_at(s: str, pos: int, *, slack: int = 9) -> int:
     return pos
 
 
+def _title_pick_bits(c: dict) -> str:
+    """候选括号里那一段：``1999 · 剧集 · 动画/家庭``。"""
+    bits = [str(c.get("year") or "年份未知"),
+            "剧集" if str(c.get("kind")) == "series" else "电影"]
+    genres = [str(g).strip() for g in (c.get("genres") or []) if str(g).strip()][:2]
+    if c.get("is_anim") and "动画" not in genres:
+        bits.append("动画")
+    if genres:
+        bits.append("/".join(genres))
+    return " · ".join(bits)
+
+
+def _soft_line(text: str, width: int) -> str:
+    """按**显示宽度**压成一行简介，切点不落在空白中间。"""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s:
+        return ""
+    cut = _cut_width(s, width)
+    if len(cut) < len(s):
+        cut = cut.rstrip(" ，,。.、·|") + "…"
+    return cut
+
+
+def render_title_pick(query: str, cands: Iterable[dict], *,
+                      limit: int = MAX_CANDIDATES) -> str:
+    """没带站点时的第一屏：先请用户确认 TMDB 是哪一部，再去全站搜种子。
+
+    和 ``render_candidates`` 的区别在用途：那边是建订阅（后面还要选集数、站点、
+    计划），这边只是**认片**——所以每条说清「年份 / 类型 / 题材 / 一句简介」就够，
+    末尾只给两个动作：回序号，或者带上站点直接搜。
+
+    为什么要多这一步：不带站点意味着要在十几个站里同时搜，片名一旦重名
+    （《海绵宝宝》有 1999 剧集、2024 大电影、还有一堆剧场版），全站搜回来的
+    就是几部混在一起，用户还得自己从种子名里挑。先认一次片，等于把搜索词从
+    「海绵宝宝」收窄成「海绵宝宝：拯救比奇堡 2024」，正确率高很多。
+    """
+    if is_rich():
+        return _render_title_pick_md(query, cands, limit=limit)
+    if is_qq():
+        return _render_title_pick_qq(query, cands, limit=limit)
+    items = list(cands)[:limit]
+    lines = [f"「{query}」有 {len(items)} 个同名作品，回序号定是哪一部："]
+    for i, c in enumerate(items, 1):
+        title = str(c.get("title") or c.get("meta_title") or "")
+        lines.append(f"{i}. {title}（{_title_pick_bits(c)}）")
+        brief = _short(c.get("overview") or "", 50)
+        if brief:
+            lines.append(f"   {brief}")
+    lines.append("回序号我去全站搜种子；带站点就直接搜：收 片名 站名")
+    return "\n".join(lines)
+
+
+def _render_title_pick_md(query: str, cands: Iterable[dict], *,
+                          limit: int = MAX_CANDIDATES) -> str:
+    items = list(cands)[:limit]
+    lines = [f"**「{query}」有 {len(items)} 个同名作品，先定是哪一部**", ""]
+    for i, c in enumerate(items, 1):
+        title = str(c.get("title") or c.get("meta_title") or "")
+        lines.append(f"{i}. **{title}**（{_title_pick_bits(c)}）")
+        brief = _short(c.get("overview") or "", 60)
+        if brief:
+            lines.append(f"   {brief}")
+    lines.append("")
+    lines.append("回序号，我按它去全站搜种子；带站点就直接搜：收 片名 站名")
+    return "\n".join(lines)
+
+
+def _render_title_pick_qq(query: str, cands: Iterable[dict], *,
+                          limit: int = MAX_CANDIDATES) -> str:
+    """QQ 版：每部三行（片名 / 年份·类型·题材 / 一句简介），和资源条同一节奏。"""
+    items = list(cands)[:limit]
+    # 首行是消息标题，宿主按标题字号渲染，比正文窄：写短一点才不会自己折行
+    lines = [f"「{query}」{len(items)} 个同名作品，先定哪个"]
+    for i, c in enumerate(items, 1):
+        title = str(c.get("title") or c.get("meta_title") or "")
+        lines.append(f"{i}. {_fit_width(title, head_w=_QQ_LINE_W - 4, tail_w=0)}")
+        lines.append(f"{_QQ_INDENT}{_title_pick_bits(c)}")
+        brief = _soft_line(c.get("overview") or "", _QQ_META_W)
+        if brief:
+            lines.append(f"{_QQ_INDENT}{brief}")
+    lines.append("回序号，我按它去全站搜种子。")
+    lines.append("只想搜某个站，就在指令里带站名：收 片名 站名")
+    return "\n".join(lines)
+
+
 def render_candidates(
     query: str,
     cands: Iterable[dict],
@@ -1351,15 +1436,13 @@ def _res_bits_md(r: dict, *, show_site: bool = False) -> str:
     return " · ".join(bits)
 
 
-# QQ 一条资源占固定两行：标题行、参数行。
+# QQ 一条资源占固定三行：标题行、参数行、主演·规格行。
 # 手机端气泡一行实测约 38 个半角字符（39 就开始折），所以整行硬顶 38：
-# 序号 3 + 标题 + 「｜主演」；参数行缩进 4，正文压到 30。
+# 标题行吃满（序号 3 + 标题 35），参数行和第三行缩进 4、正文压到 34。
 # 标题只留头、不留尾：PT 标题的尾巴多是别名/字幕组，掐出来的碎片
 # （`…友【简意`）比省略号本身更像乱码，认片要的季数集数都在前头。
 _QQ_LINE_W = 38
-_QQ_TITLE_W = 32
-_QQ_TITLE_TAIL_W = 0
-_QQ_CAST_W = 13
+_QQ_CAST_W = 34
 _QQ_META_W = 34
 _QQ_INDENT = "\u3000\u3000"
 
@@ -1383,44 +1466,93 @@ def _squash(text: str) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
-def _qq_cast_text(r: dict, budget: int = _QQ_CAST_W) -> str:
-    """主演最多两位，塞进 ``budget`` 宽度：``郭晋安 叶璇``。
+def _qq_cast_names(r: dict) -> list[str]:
+    """演员名（去空白），第三行直接放全名：``汤姆·肯尼 比尔·法格巴克``。
 
-    外国译名带「·」的只留姓（``玛格丽塔·马祖科`` → ``马祖科``）——一个洋名
-    就是五六个汉字宽，全留着标题就没地方了；中文习惯本来也常只称姓。
+    「汤姆·肯尼」只留姓会变成「肯尼」，三个译名都只剩姓时反而认不出是谁；
+    全名占宽多一些，真放不下时 ``_qq_detail_text`` 会自己少放几个人。
     """
     names = r.get("cast") or r.get("actors") or []
     if isinstance(names, str):
         names = [names]
-    out, used = "", 0
-    for raw in list(names)[:3]:
+    out: list[str] = []
+    for raw in names:
         name = re.sub(r"\s+", "", str(raw or "").strip())
-        if not name:
-            continue
-        short = name.split("·")[-1] if "·" in name else name
-        add = _dw(short) + (1 if out else 0)
-        if used + add > budget:
-            break
-        out = f"{out} {short}" if out else short
-        used += add
+        if name:
+            out.append(name)
     return out
 
 
-def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W) -> str:
-    """一条资源的标题行：``序号. 片名｜主演``，整行卡在 ``width`` 以内。
+def _qq_short_name(name: str) -> str:
+    """洋名只留姓（``玛格丽塔·马祖科`` → ``马祖科``），全名挤不下时用。"""
+    return name.split("·")[-1] if "·" in name else name
 
-    主演算进标题行的宽度预算：放得下就带，放不下就放弃主演，片名永远优先——
-    认不出是哪一部，演员再全也没用。
+
+def _qq_cast_text(r: dict, budget: int = _QQ_CAST_W) -> str:
+    """主演塞进 ``budget`` 宽度：``郭晋安 叶璇``（挤不下就用姓）。"""
+    out, used = "", 0
+    for full in _qq_cast_names(r):
+        for short in (_qq_short_name(full),):
+            add = _dw(short) + (1 if out else 0)
+            if used + add > budget:
+                return out
+            out = f"{out} {short}" if out else short
+            used += add
+    return out
+
+
+def _qq_spec_text(r: dict) -> str:
+    """第三行的规格部分：``x265 BluRay 简英 国配``。
+
+    清晰度不重复——参数行已经写了 ``4K``，第三行再来一遍纯属占地方。
+    """
+    attrs = r.get("attrs") or {}
+    parts: list[str] = []
+    for codec in attrs.get("codecs") or []:
+        parts.append(_UI_CODEC.get(str(codec).lower(), str(codec)))
+    for src in attrs.get("sources") or []:
+        parts.append(_UI_SOURCE.get(str(src).lower(), str(src)))
+    if attrs.get("hdr"):
+        parts.append("HDR")
+    subs = row_subs(r)
+    if subs and subs not in ("中字", "简中", "简"):
+        parts.append(subs)
+    audio = row_audio(r)
+    if audio:
+        parts.append(audio)
+    return " ".join(p for p in parts if p)
+
+
+def _qq_detail_text(r: dict, *, width: int = _QQ_META_W) -> str:
+    """第三行：``郭晋安 叶璇 · x265 BluRay``——演员在前，压制规格在后。
+
+    演员是认片用的（同名作品 2005 / 2021 光看年份还是分不清），规格是加分项。
+    按「3 位 + 规格 → 3 位 → 2 位 + 规格 → …」依次试，全名挤不下就退成姓
+    （``汤姆·肯尼`` → ``肯尼``），实在放不下规格才丢掉规格。
+    两样都没有就返回空串，这一条仍只占两行，不会空出一个空行。
+    """
+    cast = _qq_cast_names(r)
+    spec = _qq_spec_text(r)
+    for take in (3, 2, 1):
+        # 先全名，全名放不下再退成姓——「汤姆·肯尼」比「肯尼」好认
+        for pool in (cast, [_qq_short_name(n) for n in cast]):
+            head = " ".join(pool[:take])
+            for tail in (spec, ""):
+                line = " · ".join(x for x in (head, tail) if x)
+                if line and _dw(line) <= width:
+                    return line
+    return ""
+
+
+def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W) -> str:
+    """一条资源的标题行：``序号. 片名``，整行卡在 ``width`` 以内。
+
+    三行制之后标题不用再和主演挤一行，能吃掉整行 35 宽（约 17 个汉字），
+    以前只能放 32 宽、长片名一路省略到认不出。
     """
     raw = str(r.get("display_title") or r.get("title") or "").strip()
     num = f"{idx}. "
-    room = width - _dw(num)
-    cast = _qq_cast_text(r)
-    if cast:
-        budget = room - _dw("｜") - _dw(cast)
-        if budget >= 16:                     # 至少留 8 个汉字给片名
-            return f"{num}{_fit_width(raw, head_w=budget, tail_w=0)}｜{cast}"
-    return f"{num}{_fit_width(raw, head_w=room, tail_w=0)}"
+    return f"{num}{_fit_width(raw, head_w=width - _dw(num), tail_w=0)}"
 
 
 def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W) -> str:
@@ -1667,16 +1799,16 @@ def _render_resources_qq(
     note: str = "",
     other_from: int | None = None,
 ) -> str:
-    """资源列表 QQ 版：一条**固定两行**——标题（带主演）一行，参数一行。
+    """资源列表 QQ 版：一条**最多三行**——标题、参数、主演·规格。
 
     QQ 手机端一行只放得下约 38 个半角字符。之前标题和括号参数挤成一行，
     标题一长就被宿主自动折行：第一页标题都短看着还行，第二页长标题一多，
     每条变成「两行半、三行」，断点还落在单词中间，整屏就散了。现在按显示
     宽度主动断行，每条占几行是定死的，翻到第几页都是同一个节奏。
 
-    标题行顺带带两位主演（``天下第一｜郭晋安 叶璇``）：同名作品光看年份不一定
-    想得起来是哪部，一个主演就分得清了。主演是加分项——查不到 TMDB 就退化成
-    纯片名，不影响列表本身。
+    第三行放演员和压制规格（``郭晋安 叶璇 · x265 BluRay``）：同名作品光看
+    年份不一定想得起来是哪部，一个主演就分得清；规格则是挑版本用的。这两样
+    都是加分项——查不到 TMDB 就退化成两行，不影响列表本身。
     """
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
@@ -1708,6 +1840,9 @@ def _render_resources_qq(
         lines.append(_qq_title_line(idx, r))
         if bits:
             lines.append(f"{_QQ_INDENT}{bits}")
+        detail = _qq_detail_text(r)
+        if detail:
+            lines.append(f"{_QQ_INDENT}{detail}")
     if total > size:
         if last < total:
             lines.append(f"还有 {total - last} 条 · 回「下一页」继续")
