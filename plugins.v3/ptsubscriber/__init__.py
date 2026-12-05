@@ -289,8 +289,8 @@ def _name_tier(core: str, title: str) -> int:
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
-    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条第二行带年份、集数、做种/下载、清晰度编码、体积、字幕（中字/特效/国配）和压制组，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ/微信这类只收纯文本的走纯文本版，正文补硬换行不会被折成一段。"
-    plugin_version = "1.10.39"
+    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条都带年份、集数、做种、清晰度、体积和免费标记，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源固定两行（标题一行、参数一行缩进对齐），翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
+    plugin_version = "1.10.40"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -3062,7 +3062,7 @@ class PtSubscriber(_PluginBase):
             first, last, len(rows), page_size=size, plugin_id=self.__class__.__name__))
         text = remote_ui.render_resources(
             name, rows, offset=offset, total=len(rows),
-            note=self._years_note(name, rows), other_from=self._other_from(name, rows))
+            other_from=self._other_from(name, rows))
         if pending.get("mode") == "preview":
             text += ("\n回序号就下这条（可回 1-3 多条）；回「不用」就只挂着订阅，"
                      "等计划时间自动搜。")
@@ -3076,19 +3076,6 @@ class PtSubscriber(_PluginBase):
         if pending.get("errors"):
             text += f"\n（{pending['errors']} 个站点报错，已跳过）"
         return text
-
-    @staticmethod
-    def _years_note(name: str, rows: list) -> str:
-        """同名作品混在一起时加一句「带年份再搜」，省得回错序号。"""
-        years: List[str] = []
-        for r in rows:
-            y = remote_ui.row_year(r)
-            if y and y not in years:
-                years.append(y)
-        if len(years) < 2:
-            return ""
-        return (f"（{ '/'.join(years[:4]) } 年的都混在一起 · 只想要某一年就带上年份，"
-                f"例：收 {name} {years[0]}）")
 
     @staticmethod
     def _other_from(name: str, rows: list) -> Optional[int]:

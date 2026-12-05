@@ -710,6 +710,67 @@ def _short(text: str, limit: int = 70) -> str:
     return s if len(s) <= limit else s[: limit - 1].rstrip("，,。.、 ") + "…"
 
 
+def _dw(text: str) -> int:
+    """字符串在 QQ 里占的显示宽度：汉字/全角算 2，英文数字算 1。
+
+    ``len()`` 数的是字符数，``我的天才女友 第三季`` 和 ``Season 3`` 一样长，
+    实际前者占两倍宽度——QQ 一行只放得下 26 个汉字，按字符数掐必然溢出折行。
+    """
+    import unicodedata
+    total = 0
+    for ch in str(text or ""):
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def _cut_width(text: str, limit: int) -> str:
+    """从前往后取不超过 ``limit`` 宽度的一段，切点尽量落在空格上。"""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        w = _dw(ch)
+        if used + w > limit:
+            break
+        out.append(ch)
+        used += w
+    if len(out) < len(text):
+        # 切在英文单词中间会像乱码（l'amica geni…），往前退到最近的空格
+        for i in range(len(out) - 1, max(-1, len(out) - 9), -1):
+            if out[i] == " ":
+                del out[i:]
+                break
+    return "".join(out).strip()
+
+
+def _balance_brackets(text: str) -> str:
+    """收尾处没闭合的 ``【简`` ``（台`` 一律砍掉，别留半个括号在行尾。"""
+    out = text.rstrip(" ，,。.、/·|")
+    for open_ch, close_ch in (("【", "】"), ("（", "）")):
+        if out.count(open_ch) > out.count(close_ch):
+            cut = out.rfind(open_ch)
+            if cut > 0:
+                out = out[:cut].rstrip(" ，,。.、/·|")
+    return out
+
+
+def _fit_width(text: str, *, head_w: int = 38, tail_w: int = 8) -> str:
+    """按**显示宽度**掐标题：留头留尾，够宽就原样给。
+
+    ``_fit_title`` 是按字符数掐的，中英混排时估不准（中文按 1 算，实际占 2），
+    长标题在 QQ 里还是会被宿主再折一次。这里直接用宽度算，保证标题行不折。
+    """
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    s = (s.replace("[", "【").replace("]", "】")
+          .replace("(", "（").replace(")", "）"))
+    if _dw(s) <= head_w + tail_w:
+        return _balance_brackets(s)
+    left = _balance_brackets(_cut_width(s, head_w))
+    right = _balance_brackets(_cut_width(s[::-1], tail_w)[::-1])
+    if not left:
+        return s[:1] + "…"
+    return f"{left}…{right}" if right else f"{left}…"
+
+
 def _fit_title(text: str, head: int = 48, tail: int = 26) -> str:
     """资源标题：短的原样给，长的掐中间、留头留尾，保证「看得全、分得清」。
 
@@ -1284,6 +1345,74 @@ def _res_bits_md(r: dict, *, show_site: bool = False) -> str:
     return " · ".join(bits)
 
 
+# QQ 一条资源占固定两行：标题行、参数行。手机端一行约 26 个汉字（52 半角），
+# 序号占 4，标题留 44；参数行再缩进 4，正文压到 42。
+# 标题只留头、不留尾：PT 标题的尾巴多是别名/字幕组，掐出来的碎片
+# （`…友【简意`）比省略号本身更像乱码，认片要的季数集数都在前头。
+_QQ_TITLE_W = 44
+_QQ_TITLE_TAIL_W = 0
+_QQ_META_W = 42
+_QQ_INDENT = "\u3000\u3000"
+
+
+def _qq_resolution(r: dict) -> str:
+    """只报最高的那个清晰度：``1080p 720p x264`` 并列串在 QQ 里太占宽。"""
+    rank = {"4k": 4, "2160p": 4, "1080p": 3, "720p": 2, "480p": 1}
+    best, level = "", 0
+    for res in (r.get("attrs") or {}).get("resolutions") or []:
+        key = str(res).strip().lower()
+        if rank.get(key, 0) > level:
+            best, level = _UI_RES.get(key, str(res).strip()), rank.get(key, 0)
+    if best:
+        return best
+    key = str(r.get("resolution") or "").strip().lower()
+    return _UI_RES.get(key, key.upper() if key else "")
+
+
+def _res_bits_qq(r: dict, *, show_site: bool = False) -> str:
+    """QQ 参数行：年份 · 集数 · 清晰度 · 体积 · 种N · 免，装不下就丢后面的。
+
+    以前直接把 Markdown 版那串「年份 · 集数 · 1080p·x265·BluRay · 体积 ·
+    做种 · 字幕 · 音轨 · 官种免费」搬过来，一条就 30 多个汉字，加上标题必然
+    被宿主折成两三行。这里只留挑片时真正会看的几项，并按宽度预算逐项塞。
+    """
+    items: list[str] = []
+    year = row_year(r)
+    if year:
+        items.append(year)
+    ep = row_episode_text(r)
+    if ep:
+        items.append(ep)
+    res = _qq_resolution(r)
+    if res:
+        items.append(res)
+    size = _size_text(r)
+    if size:
+        items.append(size)
+    if r.get("seeders") is not None:
+        items.append(f"种{r['seeders']}")
+    free = _res_free_text(r)
+    if free:
+        items.append("官免" if _is_official(r) else ("免" if "免费" in free else free))
+    if r.get("hr") or "H&R" in (r.get("badges") or []):
+        items.append("H&R")
+    subs = row_subs(r)
+    if subs and subs not in ("中字", "简中", "简"):
+        items.append(subs)
+    if show_site:
+        site = str(r.get("site") or r.get("domain") or "").strip()
+        if site:
+            items.append(site)
+    out, width = "", 0
+    for item in items:
+        add = _dw(item) + (3 if out else 0)      # 「 · 」占 3 个半角
+        if out and width + add > _QQ_META_W:
+            continue
+        out = f"{out} · {item}" if out else item
+        width += add
+    return out
+
+
 def _render_resources_md(
     query: str,
     rows: Iterable[dict],
@@ -1458,10 +1587,12 @@ def _render_resources_qq(
     note: str = "",
     other_from: int | None = None,
 ) -> str:
-    """资源列表 QQ 版：一行一条，片名后括号里跟「年份 · 规格 · 体积 · 做种」。
+    """资源列表 QQ 版：一条**固定两行**——标题一行，参数一行（全角缩进对齐）。
 
-    和 Markdown 版的差别只有两处：片名不加粗（加了会露出 ``\\*\\*``），标题掐得
-    更短一点（QQ 手机端一行约 22 个汉字，掐 24 字符刚好一行放得下片名 + 关键信息）。
+    QQ 手机端一行约 26 个汉字。之前标题和括号参数挤成一行，标题一长就被宿主
+    自动折行：第一页碰巧标题都短，看着还行；第二页长标题一多，每条变成「两行
+    半、三行」，断点还落在单词中间，整屏就散了。现在按显示宽度主动断行，每条
+    占几行是定死的，翻到第几页都是同一个节奏。
     """
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
@@ -1479,23 +1610,25 @@ def _render_resources_qq(
     sites.discard("")
     multi_site = bool(show_site and len(sites) > 1)
 
-    head = _qq_head(f"「{query}」共 {total} 条", "做种降序")
+    head = f"「{query}」{total} 条 · 做种降序"
     if total > size:
-        head = _qq_head(f"「{query}」共 {total} 条", f"第 {first}-{last} 条 · 做种降序")
+        head = f"「{query}」{total} 条 · 第 {first}-{last} 条 · 做种降序"
     lines = [head]
     if note:
         lines.append(note)
     for idx in range(first, last + 1):
         if other_from and idx == other_from and other_from > first:
-            lines.append("—— 以下标题对不上片名，可能是同名其他作品 ——")
+            lines.append("—— 以下可能是同名其他作品 ——")
         r = all_rows[idx - 1]
-        title = _fit_title(str(r.get("display_title") or r.get("title") or "").strip(),
-                           head=28, tail=14)
-        bits = _res_bits_md(r, show_site=multi_site)
-        lines.append(f"{idx}. {title}（{bits}）" if bits else f"{idx}. {title}")
+        title = _fit_width(str(r.get("display_title") or r.get("title") or "").strip(),
+                           head_w=_QQ_TITLE_W, tail_w=_QQ_TITLE_TAIL_W)
+        bits = _res_bits_qq(r, show_site=multi_site)
+        lines.append(f"{idx}. {title}")
+        if bits:
+            lines.append(f"{_QQ_INDENT}{bits}")
     if total > size:
         if last < total:
-            lines.append(f"还有 {total - last} 条 · 回「下一页」，或直接回序号下这一条")
+            lines.append(f"还有 {total - last} 条 · 回「下一页」继续")
         else:
             lines.append("已是最后一页 · 回「上一页」往回翻")
     return "\n".join(lines)
