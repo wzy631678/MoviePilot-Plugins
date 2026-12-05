@@ -502,6 +502,7 @@ function textInput(value, type, placeholder) {
    在「找资源」或订阅里填过一次的目录会被记住（后端也存），下次直接带默认值；
    只有一个目录就静默用，多个目录时自动弹出让用户选，免得手打错一个字符
    （「观影」打成「观察」）就下到别的目录去了。 */
+let pathPromptedOnce = false;   // 一次打开只自动弹一次，别反复挡表单
 function savePathInput(value, placeholder, paths, opts) {
   opts = opts || {};
   const wrap = el('div', 'pts-path');
@@ -545,8 +546,8 @@ function savePathInput(value, placeholder, paths, opts) {
     if (!wrap.contains(ev.target)) close();
   });
   // 多个目录时自动把选择列表弹出来一次：用户不用去找那个箭头
-  if (opts.autoOpen && items().length > 1 && !state.pathPrompted) {
-    state.pathPrompted = true;
+  if (opts.autoOpen && items().length > 1 && !pathPromptedOnce) {
+    pathPromptedOnce = true;
     setTimeout(() => { if (!wrap.classList.contains('open')) open(); }, 120);
   }
   return { node: wrap, input };
@@ -886,7 +887,6 @@ export function mountUI(root, api, opts) {
     viewTab: 'active',
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
-    pathPrompted: false,  // 保存目录有多个时，本次打开只弹一次选择，别反复挡表单
   };
   let activeOverlay = null;
 
