@@ -290,7 +290,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条第二行带年份、集数、做种/下载、清晰度编码、体积、字幕（中字/特效/国配）和压制组，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ/微信这类只收纯文本的走纯文本版，正文补硬换行不会被折成一段。"
-    plugin_version = "1.10.38"
+    plugin_version = "1.10.39"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2298,11 +2298,27 @@ class PtSubscriber(_PluginBase):
         except Exception:  # noqa: BLE001 - 老宿主没有这套能力表
             return False, False
 
+    def _reply_style(self, channel) -> str:
+        """这次回复用哪一档排版：``md`` / ``qq`` / ``plain``。
+
+        - QQ 走 ``qqbot.py``：正文是 Markdown 传输，但宿主 ``_escape_markdown`` 会把
+          ``* _ [ ]`` 转义掉（``**加粗**`` 变成字面量）、表格也不渲染；唯一的加粗是
+          「消息标题」那一行。所以 QQ 单独一档：标题当小标题、正文 ``｜`` 分列。
+        - 飞书 / TG / Slack：完整 Markdown（卡片 / MarkdownV2）。
+        - 其余（微信、WebPush……）：老样子纯文本。
+        """
+        chan = self._norm_channel(channel)
+        if chan is not None:
+            raw = str(getattr(chan, "value", chan) or "").strip().lower()
+            if raw == "qq":
+                return remote_ui.STYLE_QQ
+        markdown, _ = self._chan_caps(chan)
+        return remote_ui.STYLE_MD if markdown else remote_ui.STYLE_PLAIN
+
     @contextlib.contextmanager
     def _reply_scope(self, channel=None):
-        """一次回复的排版上下文：决定渲染函数出 Markdown 还是纯文本。"""
-        markdown, _ = self._chan_caps(channel)
-        prev = remote_ui.begin_reply(markdown)
+        """一次回复的排版上下文：决定渲染函数出哪一档排版。"""
+        prev = remote_ui.begin_reply(style=self._reply_style(channel))
         try:
             yield
         finally:
@@ -2342,23 +2358,36 @@ class PtSubscriber(_PluginBase):
         if not text:
             return
         markdown, button_ok = self._chan_caps(channel)
+        style = self._reply_style(channel)
+        qq = style == remote_ui.STYLE_QQ
         # 按钮由渲染流程挂在线程上下文里（例如资源列表的 1/2/3、订阅详情的三连操作）；
         # 渠道不支持按钮就丢掉，文字里本来就写了「回 1」的用法，不影响可用性。
+        #
+        # QQ 要单独挡：宿主能力表写着 INLINE_BUTTONS / CALLBACK_QUERIES，但
+        # ``modules/qqbot/module.py::post_message`` 根本没把 ``message.buttons`` 传给
+        # ``send_msg``，也没有 INTERACTION_CREATE 处理器——挂上去既不会显示、点了也
+        # 没人接。所以 QQ 一律不挂按钮，全靠正文里那句「回 1」。
         rows = buttons if buttons is not None else remote_ui.take_buttons()
-        if not button_ok:
+        if not button_ok or qq:
             rows = None
         # 首行当标题、其余当正文。
-        # 关键：qqmsg 渠道的 send 会拼 `caption = f"*{title}*\n{text}"`。markdown 的
-        # `*...*` 强调块一旦跨行，块内所有 `\n` 都会被折叠成空格——整份资源列表就
-        # 挤成一大段（用户实测）。把正文挪到 text 字段后，正文落在 `*` 外面，
-        # `\n` 才按行渲染；标题也正好只占一行，不再重复正文。
+        #
+        # 关键：QQ / qqmsg 这类渠道会把 ``title`` 和 ``text`` 拼成
+        # ``caption = f"*{title}*\n{text}"``。markdown 的 `*...*` 强调块一旦跨行，
+        # 块内所有 `\n` 都会被折叠成空格——整份资源列表就挤成一大段（用户实测）。
+        # 把正文挪到 text 字段后，正文落在 `*` 外面，`\n` 才按行渲染；标题也正好
+        # 只占一行，不再重复正文。
+        #
+        # QQ 官方机器人（qqbot.py）则相反：标题被宿主包成 ``**粗体**`` 单独一段，
+        # 正文里的 ``* _ [ ]`` 会被转义。所以 QQ 档的「标题行」就是它，其余全进正文。
         head, _, body = text.partition("\n")
         head = head.strip()
         body = body.strip("\n")
         # 行尾两个空格 = markdown 硬换行：即便渠道把普通 `\n` 折叠成空格，
         # 硬换行仍会断行；单行消息不受影响（body 为空时不加）。
         # 已经能渲染 Markdown 的渠道（飞书卡片等）保持原样——多出来的两个空格会
-        # 在表格和列表末尾留下看不见的尾巴。
+        # 在表格和列表末尾留下看不见的尾巴。QQ 没有表格，保留硬换行更保险
+        # （这台机器人上已验证能按行显示）。
         if body and not markdown:
             body = body.replace("\n", "  \n")
         try:

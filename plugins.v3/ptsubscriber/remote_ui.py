@@ -24,35 +24,66 @@ MAX_CANDIDATES = 5
 MAX_RESOURCES = 8
 
 # ---------------------------------------------------------------- 富文本上下文
-# 同一个插件实例会被不同渠道共用。飞书 / TG / Slack 这类渠道的消息卡片支持
-# Markdown（加粗、分隔线、表格），QQ / 微信只支持纯文本；按「线程」记住本次回复
-# 该用哪种排版，渲染函数自己判断，调用方（几十处）不用各改一遍。
-# 按钮同理：飞书点一下就替你回了一句「1」，比手打数字准。
+# 同一个插件实例会被不同渠道共用。排版分三档，按「线程」记住本次回复用哪一档，
+# 渲染函数自己判断，调用方（几十处）不用各改一遍。
+#
+# - ``md``   ：飞书 / Telegram / Slack / Discord —— 加粗、表格、分隔线全都能用。
+# - ``qq``   ：QQ 官方机器人。传输是 Markdown，但宿主会转义正文里的 ``* _ [ ]``
+#              （``**加粗**`` 会变成字面量）、也不支持表格；只有「消息标题」那一行
+#              会被宿主包成粗体。所以这一档：标题当小标题，正文一行一条，列用 ``｜``。
+# - ``plain``：微信 / WebPush 之类，连换行都要用「行尾两空格」硬撑，保持老样式。
+#
+# 按钮只有真能收回调的渠道才挂（飞书 / TG / Slack），QQ 宿主当前不转发按钮、
+# 也没有 INTERACTION_CREATE 处理器，挂了也是死按钮，所以 QQ 档一律不挂。
+STYLE_MD = "md"
+STYLE_QQ = "qq"
+STYLE_PLAIN = "plain"
+
 _TLS = threading.local()
 
 
 def _ctx() -> dict:
     ctx = getattr(_TLS, "ctx", None)
     if ctx is None:
-        ctx = {"rich": False, "buttons": None}
+        ctx = {"style": STYLE_PLAIN, "buttons": None}
         _TLS.ctx = ctx
     return ctx
 
 
-def begin_reply(rich: bool = False) -> dict:
-    """进入一次回复：返回旧上下文，交给 ``end_reply`` 还原。"""
+def begin_reply(rich: bool = False, *, style: str | None = None) -> dict:
+    """进入一次回复：返回旧上下文，交给 ``end_reply`` 还原。
+
+    ``style`` 直接指定排版档位（``plain`` / ``md`` / ``qq``）；只传 ``rich`` 时
+    ``True`` 等价于 ``md``，兼容旧调用。
+    """
     prev = dict(_ctx())
-    _ctx().update({"rich": bool(rich), "buttons": None})
+    if style is None:
+        style = STYLE_MD if rich else STYLE_PLAIN
+    _ctx().update({"style": str(style), "buttons": None})
     return prev
 
 
 def end_reply(prev: dict) -> None:
     _ctx().clear()
-    _ctx().update(prev or {"rich": False, "buttons": None})
+    _ctx().update(prev or {"style": STYLE_PLAIN, "buttons": None})
+
+
+def reply_style() -> str:
+    return str(_ctx().get("style") or STYLE_PLAIN)
 
 
 def is_rich() -> bool:
-    return bool(_ctx().get("rich"))
+    """能不能吃完整 Markdown（加粗、表格、分隔线）。QQ 不算。"""
+    return reply_style() == STYLE_MD
+
+
+def is_qq() -> bool:
+    """QQ 官方机器人：走 Markdown 传输，但 ``* _ [ ]`` 会被宿主转义、不支持表格。
+
+    所以它既不能用 ``**加粗**``，也不能用 ``| 表格 |``，只能靠消息标题那行加粗、
+    正文一行一条、用 ``｜`` 当列分隔——单独一档，别和另外两档混。
+    """
+    return reply_style() == STYLE_QQ
 
 
 def set_buttons(rows: list[list[dict]] | None) -> None:
@@ -732,6 +763,8 @@ def render_candidates(
     """
     if is_rich():
         return _render_candidates_md(query, cands, limit=limit, with_hint=with_hint)
+    if is_qq():
+        return _render_candidates_qq(query, cands, limit=limit, with_hint=with_hint)
     items = list(cands)[:limit]
     lines = [f"「{query}」找到 {len(items)} 个同名作品，回序号选："]
     for i, c in enumerate(items, 1):
@@ -969,6 +1002,10 @@ def render_resources(
         return _render_resources_md(
             query, rows, offset=offset, page_size=page_size, total=total, limit=limit,
             show_site=show_site, note=note, other_from=other_from)
+    if is_qq():
+        return _render_resources_qq(
+            query, rows, offset=offset, page_size=page_size, total=total, limit=limit,
+            show_site=show_site, note=note, other_from=other_from)
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
     size = int(limit or page_size or MAX_RESOURCES)
@@ -1070,6 +1107,8 @@ def render_sub_list(subs: Iterable[dict], *, limit: int = 10) -> str:
     items = list(subs)
     if is_rich():
         return _render_sub_list_md(items, limit=limit)
+    if is_qq():
+        return _render_sub_list_qq(items, limit=limit)
     if not items:
         return "还没有订阅。发「订阅 片名」或「收 片名」开始。"
     lines = [f"共 {len(items)} 条订阅："]
@@ -1131,6 +1170,8 @@ def render_sub_detail(idx: int, sub: dict, *, site_label: str = "") -> str:
     """单条订阅详情 + 能做什么（纯文本版，窄渠道兜底）。"""
     if is_rich():
         return _render_sub_detail_md(idx, sub, site_label=site_label)
+    if is_qq():
+        return _render_sub_detail_qq(idx, sub, site_label=site_label)
     name = sub.get("name") or ""
     bits = [str(sub.get("year") or "年份未知"), _sub_kind_label(sub)]
     if sub.get("season"):
@@ -1324,6 +1365,23 @@ def _render_candidates_md(query: str, cands: Iterable[dict], *,
     return "\n".join(lines)
 
 
+def _schedule_short(sub: dict) -> str:
+    """列表里的「计划」要短：一句「每天 19:00」就够。
+
+    ``schedule_label`` 是给详情页看的完整句（还带着「没更新就每 10 分钟再搜」），
+    塞进表格/``｜`` 分列会把整行撑到两屏，所以列表只取「频率 + 时间」。
+    """
+    mode = str(sub.get("schedule_mode") or "recommend")
+    time_text = str(sub.get("schedule_time") or "19:00")
+    if mode == "interval":
+        return f"每 {int(sub.get('schedule_interval') or 120)} 分钟"
+    if mode == "weekly":
+        names = {"mon": "周一", "tue": "周二", "wed": "周三", "thu": "周四",
+                 "fri": "周五", "sat": "周六", "sun": "周日"}
+        return f"每{names.get(str(sub.get('schedule_weekday') or 'mon'), '周一')} {time_text}"
+    return f"每天 {time_text}"
+
+
 def _sub_progress_short(sub: dict) -> str:
     """表格里的进度要短：只留数字，不带「第 1-8 集」这种括号。"""
     if _sub_is_movie(sub):
@@ -1342,8 +1400,7 @@ def _render_sub_list_md(items: list[dict], *, limit: int = 10) -> str:
                 "发「订阅 片名」挂一条定时追更，或发「收 片名」只下这一次。")
     shown = items[:limit]
     rows = [[i, s.get("name") or "", _sub_kind_label(s),
-             _sub_progress_short(s), _sub_state_text(s),
-             s.get("schedule_label") or "每天 19:00"]
+             _sub_progress_short(s), _sub_state_text(s), _schedule_short(s)]
             for i, s in enumerate(shown, 1)]
     lines = [f"**订阅列表** 共 {len(items)} 条",
              md_table(["#", "名称", "类型", "进度", "状态", "计划"], rows)]
@@ -1377,6 +1434,144 @@ def _render_sub_detail_md(idx: int, sub: dict, *, site_label: str = "") -> str:
     lines.append(f"**可以这么操作：**回「立即搜 {idx}」马上搜一轮，"
                  f"回「{'恢复' if paused else '暂停'} {idx}」{'恢复' if paused else '先停掉'}订阅，"
                  f"回「删除 {idx}」删除（会再确认一次），回「订阅列表」返回。")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------- QQ 版（无表格）
+# QQ 官方机器人：正文里的 ``* _ [ ]`` 会被宿主转义，``**加粗**`` 会变成字面量，
+# 表格也不支持。能用的只有：换行、``｜``、``·``、``（）``，以及「消息标题」那一行
+# （宿主自己包 ``**``）。所以这一档的做法是——标题行当小标题，正文一行一条。
+def _qq_head(text: str, extra: str = "") -> str:
+    """QQ 的标题行会被宿主加粗，因此把最重要的那句放第一行。"""
+    return f"{text}{(' · ' + extra) if extra else ''}"
+
+
+def _render_resources_qq(
+    query: str,
+    rows: Iterable[dict],
+    *,
+    offset: int = 0,
+    page_size: int = MAX_RESOURCES,
+    total: int | None = None,
+    limit: int | None = None,
+    show_site: bool = True,
+    note: str = "",
+    other_from: int | None = None,
+) -> str:
+    """资源列表 QQ 版：一行一条，片名后括号里跟「年份 · 规格 · 体积 · 做种」。
+
+    和 Markdown 版的差别只有两处：片名不加粗（加了会露出 ``\\*\\*``），标题掐得
+    更短一点（QQ 手机端一行约 22 个汉字，掐 24 字符刚好一行放得下片名 + 关键信息）。
+    """
+    all_rows = list(rows)
+    total = len(all_rows) if total is None else int(total)
+    size = int(limit or page_size or MAX_RESOURCES)
+    offset = max(0, int(offset))
+    if offset >= total and total:
+        offset = max(0, (total - 1) // size * size)
+    items = all_rows[offset:offset + size]
+    if not items:
+        return (f"「{query}」没搜到符合条件的资源。\n"
+                "换个片名重试，或去插件页把规则放宽（清晰度/体积/做种）。")
+    first = offset + 1
+    last = offset + len(items)
+    sites = {str(r.get("site") or r.get("domain") or "").strip() for r in items}
+    sites.discard("")
+    multi_site = bool(show_site and len(sites) > 1)
+
+    head = _qq_head(f"「{query}」共 {total} 条", "做种降序")
+    if total > size:
+        head = _qq_head(f"「{query}」共 {total} 条", f"第 {first}-{last} 条 · 做种降序")
+    lines = [head]
+    if note:
+        lines.append(note)
+    for idx in range(first, last + 1):
+        if other_from and idx == other_from and other_from > first:
+            lines.append("—— 以下标题对不上片名，可能是同名其他作品 ——")
+        r = all_rows[idx - 1]
+        title = _fit_title(str(r.get("display_title") or r.get("title") or "").strip(),
+                           head=28, tail=14)
+        bits = _res_bits_md(r, show_site=multi_site)
+        lines.append(f"{idx}. {title}（{bits}）" if bits else f"{idx}. {title}")
+    if total > size:
+        if last < total:
+            lines.append(f"还有 {total - last} 条 · 回「下一页」，或直接回序号下这一条")
+        else:
+            lines.append("已是最后一页 · 回「上一页」往回翻")
+    return "\n".join(lines)
+
+
+def _render_candidates_qq(query: str, cands: Iterable[dict], *,
+                          limit: int = MAX_CANDIDATES, with_hint: bool = True) -> str:
+    """候选列表 QQ 版：一部一行，括号里年份/类型/集数/动画/题材。"""
+    items = list(cands)[:limit]
+    lines = [f"「{query}」找到 {len(items)} 个同名作品"]
+    for i, c in enumerate(items, 1):
+        kind = "剧集" if str(c.get("kind")) == "series" else "电影"
+        bits = [str(c.get("year") or "年份未知"), kind]
+        eps = int(c.get("eps") or c.get("total_eps") or 0)
+        if kind == "剧集" and eps:
+            bits.append(f"{eps}集")
+        if c.get("is_anim"):
+            bits.append("动画")
+        genres = [str(g).strip() for g in (c.get("genres") or []) if str(g).strip()][:2]
+        if genres:
+            bits.append("/".join(genres))
+        title = _fit_title(str(c.get("title") or c.get("meta_title") or ""), head=26, tail=10)
+        lines.append(f"{i}. {title}（{' · '.join(bits)}）")
+        # 同名同年的片子光看括号还是分不清，补一句简介（最多 5 部，多占不到 5 行）
+        brief = _short(c.get("overview") or c.get("description") or "", 30)
+        if brief:
+            lines.append(f"· {brief}")
+    if with_hint:
+        lines.append("回序号选一部；也能一条说全：从5集 / 站点馒头 / 每天3:00")
+    return "\n".join(lines)
+
+
+def _render_sub_list_qq(items: list[dict], *, limit: int = 10) -> str:
+    """订阅列表 QQ 版：一条一行、``｜`` 分列，像一张表但不需要表格语法。"""
+    if not items:
+        return ("还没有订阅\n发「订阅 片名」挂一条定时追更，或发「收 片名」只下这一次。")
+    shown = items[:limit]
+    lines = [_qq_head("订阅列表", f"共 {len(items)} 条")]
+    for i, s in enumerate(shown, 1):
+        cells = [str(i), str(s.get("name") or ""), _sub_kind_label(s),
+                 _sub_progress_short(s), _sub_state_text(s), _schedule_short(s)]
+        lines.append("｜".join(c for c in cells if c))
+    if len(items) > limit:
+        lines.append(f"只列最近 {limit} 条，其余去插件页看。")
+    lines.append("回序号看详情和能做什么；也能直接发「删除 1」「暂停 1」「立即搜 1」。")
+    return "\n".join(lines)
+
+
+def _render_sub_detail_qq(idx: int, sub: dict, *, site_label: str = "") -> str:
+    """订阅详情 QQ 版：``项目：内容`` 逐行 + 一行操作指引。"""
+    name = sub.get("name") or ""
+    bits = [x for x in (str(sub.get("year") or ""), _sub_kind_label(sub)) if x]
+    if sub.get("season"):
+        bits.append(f"第{int(sub['season'])}季")
+    lines = [_qq_head(f"{idx}. {name}", " · ".join(bits))]
+    if site_label:
+        lines.append(f"站点：{site_label}")
+    rules = str(sub.get("rules_summary") or "").strip()
+    if rules:
+        lines.append(f"规则：{rules}")
+    plan = _schedule_short(sub)
+    retry, window = int(sub.get("retry_interval") or 0), int(sub.get("retry_window") or 0)
+    if retry and window:
+        plan += f"（没更新就每 {retry} 分钟再搜，最多守 {window} 分钟）"
+    lines.append(f"计划：{plan}")
+    lines.append(f"进度：{_sub_progress_text(sub)}｜{_sub_state_text(sub)}")
+    last = str(sub.get("last_run_at") or "")
+    if last:
+        status = str(sub.get("last_status") or "")
+        lines.append(f"上次：{last[:16]}{('｜' + status) if status else ''}")
+    paused = not sub.get("enabled", True)
+    lines.append("")
+    lines.append(f"可以这么回：立即搜 {idx}（马上搜一轮）"
+                 f"｜{'恢复' if paused else '暂停'} {idx}（{'恢复' if paused else '先停掉'}订阅）"
+                 f"｜删除 {idx}（会再问一次）")
+    lines.append("回「订阅列表」看全部订阅。")
     return "\n".join(lines)
 
 
