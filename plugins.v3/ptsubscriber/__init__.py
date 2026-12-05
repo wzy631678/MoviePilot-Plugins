@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
@@ -74,6 +75,8 @@ def _register(etype):
 
 # 装饰器表达式会在导入期求值，先抽出来判空，避免 EventType 为 None 时崩掉
 _PLUGIN_ACTION_EVENT = getattr(EventType, "PluginAction", None) if EventType is not None else None
+# 卡片按钮点下去会以 MessageAction 事件回到插件（宿主 app/chain/message.py 派发）
+_MESSAGE_ACTION_EVENT = getattr(EventType, "MessageAction", None) if EventType is not None else None
 
 
 class PluginDataBackend:
@@ -286,8 +289,8 @@ def _name_tier(core: str, title: str) -> int:
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
-    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条第二行带年份、集数、做种/下载、清晰度编码、体积、字幕（中字/特效/国配）和压制组，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.36"
+    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条第二行带年份、集数、做种/下载、清晰度编码、体积、字幕（中字/特效/国配）和压制组，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ/微信这类只收纯文本的走纯文本版，正文补硬换行不会被折成一段。"
+    plugin_version = "1.10.37"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -304,6 +307,10 @@ class PtSubscriber(_PluginBase):
         self._pending: Dict[str, Dict[str, Any]] = {}
         # 远程「列资源→回序号直下」的进行中状态：{key: {name, token, rows, at}}
         self._pending_dl: Dict[str, Dict[str, Any]] = {}
+        # 远程「看过订阅列表→回序号看详情」：{key: {ids: [订阅 id...], at}}
+        self._pending_subs: Dict[str, Dict[str, Any]] = {}
+        # 远程「删除订阅」的待确认：{key: 订阅 id}
+        self._pending_del: Dict[str, str] = {}
         self.store: Store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
 
@@ -514,6 +521,41 @@ class PtSubscriber(_PluginBase):
         user = event_data.get("user")
         arg = str(event_data.get("arg_str") or "").strip()
         self._run_remote_command(arg, channel, source, user, action=action)
+
+    @_register(_MESSAGE_ACTION_EVENT)
+    def message_action(self, event: Any) -> None:
+        """卡片按钮回调：点一下「3」就等于用户回了「3」。
+
+        宿主的 ``_dispatch_plugin_callback`` 会把 ``[PLUGIN]插件名|内容`` 拆开，
+        用 MessageAction 事件把内容送回插件（见 ``app/chain/message.py``），
+        所以按钮和手打数字走的是同一条处理链，不存在「按钮一套、文字一套」的分叉。
+
+        按钮回调没有 username；按钮对应的那屏如果已经过期（超过了 30 分钟），
+        就明确说一句「过期了」，而不是让用户对着没反应的按钮反复点。
+        """
+        data = (event.event_data or {}) if event is not None else {}
+        if str(data.get("plugin_id") or "") != self.__class__.__name__:
+            return
+        text = str(data.get("text") or "").strip()
+        # plugin_input 是宿主「等下一条文本输入」的内部事件，不是本插件的按钮
+        if not text or text.startswith("plugin_input"):
+            return
+        channel = data.get("channel")
+        source = data.get("source")
+        userid = data.get("userid")
+        logger.info(f"[{self.plugin_name}] 卡片按钮：{text!r}"
+                    f"（channel={channel} source={source} user={userid}）")
+        try:
+            handled = self.remote_intercept_text(
+                channel=channel, source=source, userid=userid, text=text)
+        except Exception as exc:  # noqa: BLE001 - 回调失败不能把事件总线搞挂
+            logger.warning(f"[{self.plugin_name}] 按钮回调处理失败：{type(exc).__name__}: {exc}")
+            handled = False
+        if not handled:
+            self._remote_post(channel, source, userid,
+                              "这个按钮对应的那一步已经过期了。\n"
+                              "发「订阅列表」看订阅，或发「收 片名」重新搜资源。",
+                              username="")
 
     def get_service(self) -> Optional[List[dict]]:
         # 每条订阅独立计划，用插件自有调度器动态增删，不占用宿主公共服务表。
@@ -2214,24 +2256,51 @@ class PtSubscriber(_PluginBase):
         """同一个聊天窗口的「选候选 / 选资源」状态按这个键隔离。"""
         return f"{channel}|{source}|{user}"
 
+    @staticmethod
+    def _chan_caps(channel) -> Tuple[bool, bool]:
+        """这个渠道能不能吃 Markdown 卡片 / 能不能带可点按钮。
+
+        宿主把能力表放在 ``app/application/messaging/interaction``：飞书/TG/Slack 都
+        支持「卡片 + 按钮」，QQ 只支持按钮，微信两个都不支持。拿不到就一律按纯文本，
+        保证在任何宿主版本上都不会因为排版把消息发不出去。
+        """
+        try:
+            from app.application.messaging.interaction import (
+                supports_interaction_buttons, supports_markdown)
+
+            return bool(supports_markdown(channel)), bool(supports_interaction_buttons(channel))
+        except Exception:  # noqa: BLE001 - 老宿主没有这套能力表
+            return False, False
+
+    @contextlib.contextmanager
+    def _reply_scope(self, channel=None):
+        """一次回复的排版上下文：决定渲染函数出 Markdown 还是纯文本。"""
+        markdown, _ = self._chan_caps(channel)
+        prev = remote_ui.begin_reply(markdown)
+        try:
+            yield
+        finally:
+            remote_ui.end_reply(prev)
+
     def _run_remote_command(self, arg: str, channel=None, source=None, user=None,
                             action: str = "ptsub_subscribe") -> None:
         """远程命令总入口：按 action 分发到订阅 / 找资源 / 列订阅。"""
         key = self._remote_key(channel, source, user)
-        try:
-            if action == "ptsub_list":
-                text = self._remote_list()
-            elif action == "ptsub_find":
-                text = self.remote_find(arg, key=key)
-            else:
-                text = self.remote_sub(arg, key=key)
-        except Exception as exc:  # noqa: BLE001 - 远程入口不能把宿主拖崩
-            logger.warning(f"[{self.plugin_name}] 远程命令处理失败：{type(exc).__name__}: {exc}")
-            text = f"处理失败：{type(exc).__name__}: {str(exc)[:120]}"
-        self._remote_post(channel, source, user, text)
+        with self._reply_scope(channel):
+            try:
+                if action == "ptsub_list":
+                    text = self._remote_list(key=key)
+                elif action == "ptsub_find":
+                    text = self.remote_find(arg, key=key)
+                else:
+                    text = self.remote_sub(arg, key=key)
+            except Exception as exc:  # noqa: BLE001 - 远程入口不能把宿主拖崩
+                logger.warning(f"[{self.plugin_name}] 远程命令处理失败：{type(exc).__name__}: {exc}")
+                text = f"处理失败：{type(exc).__name__}: {str(exc)[:120]}"
+            self._remote_post(channel, source, user, text)
 
     def _remote_post(self, channel=None, source=None, user=None, text: str = "",
-                     username=None) -> None:
+                     username=None, buttons=None) -> None:
         """把结果回发给触发入口（QQ / TG / 微信等），与 MP 原生交互回复完全一致。
 
         关键点（对照 ``app/chain/interaction.py`` 的原生回复）：
@@ -2246,6 +2315,12 @@ class PtSubscriber(_PluginBase):
         """
         if not text:
             return
+        markdown, button_ok = self._chan_caps(channel)
+        # 按钮由渲染流程挂在线程上下文里（例如资源列表的 1/2/3、订阅详情的三连操作）；
+        # 渠道不支持按钮就丢掉，文字里本来就写了「回 1」的用法，不影响可用性。
+        rows = buttons if buttons is not None else remote_ui.take_buttons()
+        if not button_ok:
+            rows = None
         # 首行当标题、其余当正文。
         # 关键：qqmsg 渠道的 send 会拼 `caption = f"*{title}*\n{text}"`。markdown 的
         # `*...*` 强调块一旦跨行，块内所有 `\n` 都会被折叠成空格——整份资源列表就
@@ -2256,21 +2331,35 @@ class PtSubscriber(_PluginBase):
         body = body.strip("\n")
         # 行尾两个空格 = markdown 硬换行：即便渠道把普通 `\n` 折叠成空格，
         # 硬换行仍会断行；单行消息不受影响（body 为空时不加）。
-        if body:
+        # 已经能渲染 Markdown 的渠道（飞书卡片等）保持原样——多出来的两个空格会
+        # 在表格和列表末尾留下看不见的尾巴。
+        if body and not markdown:
             body = body.replace("\n", "  \n")
         try:
             from app.schemas.message import Message as _Message
 
-            self.chain.post_message(_Message(
-                channel=channel, source=source, userid=user, username=username,
-                title=head, text=body or None, save_history=False,
-            ))
+            kwargs = dict(channel=channel, source=source, userid=user, username=username,
+                          title=head, text=body or None, save_history=False)
+            if rows:
+                try:
+                    self.chain.post_message(_Message(buttons=rows, **kwargs))
+                except TypeError:  # 老宿主 Message 没有 buttons 字段
+                    self.chain.post_message(_Message(**kwargs))
+            else:
+                self.chain.post_message(_Message(**kwargs))
             return
         except Exception as exc:  # noqa: BLE001 - 消息模型不可用时退回通知链路
             logger.debug(f"[{self.plugin_name}] 直发回复不可用，退回通知链路：{type(exc).__name__}: {exc}")
         try:
-            self.post_message(channel=channel, source=source, userid=user,
-                              username=username, title=head, text=body)
+            kwargs = dict(channel=channel, source=source, userid=user, username=username,
+                          title=head, text=body)
+            if rows:
+                try:
+                    self.post_message(buttons=rows, **kwargs)
+                except TypeError:
+                    self.post_message(**kwargs)
+            else:
+                self.post_message(**kwargs)
         except Exception as exc:  # noqa: BLE001 - 回执失败不影响订阅
             logger.warning(f"[{self.plugin_name}] 远程回复发送失败：{type(exc).__name__}: {exc}")
 
@@ -2279,14 +2368,22 @@ class PtSubscriber(_PluginBase):
                               username: str = "", text: str = "") -> bool:
         """聊天渠道里的普通中文先给插件一次机会，返回 True 表示这条已处理。
 
-        要接管的三类（都是 QQ 里最常见的说法）：
+        要接管的四类（都是聊天里最常见的说法）：
 
         - 「订阅 天才女友」「找资源 仙逆」：不用打斜杠，直接进插件流程
-        - 列完候选后回「1」「1-3」：进第二屏选集数 / 站点 / 刷新时间
-        - 第二屏里回「[从5集]」「[站点馒头]」「[每30分钟]」「确定」
+        - 「订阅列表」「我的订阅」：给一张订阅表 + 每条能做什么
+        - 「1」「删除 1」「立即搜 2」：看详情 / 删 / 暂停 / 立即跑一轮
+        - 列完候选后回「1」「1-3」，第二屏回「[从5集]」「[站点馒头]」「确定」
 
         其余聊天内容返回 False，原样交给宿主处理，行为与没装插件时一致。
+
+        整段包在 ``_reply_scope`` 里：飞书这类能渲染卡片的渠道会走 Markdown 版排版并
+        带按钮，QQ / 微信仍是纯文本——两套排版共用同一份业务逻辑。
         """
+        with self._reply_scope(channel):
+            return self._intercept_text(channel, source, userid, username, text)
+
+    def _intercept_text(self, channel, source, userid, username: str, text: str) -> bool:
         raw = str(text or "").strip()
         if not raw or raw.startswith("/"):
             return False
@@ -2300,6 +2397,15 @@ class PtSubscriber(_PluginBase):
             return True
 
         kind, rest = remote_ui.split_intent(raw)
+        # 「订阅列表」以前会被当成片名「列表」去搜 TMDB，现在先认这个
+        if kind == "list":
+            self._remote_post(channel, source, userid, self._remote_list(key=key), username=username)
+            return True
+        # 「删除 1」「暂停 2」「立即搜 3」「确认删除 1」：订阅的日常操作
+        acted = self._sub_op_text(raw, key)
+        if acted:
+            self._remote_post(channel, source, userid, acted, username=username)
+            return True
         if kind:
             logger.info(f"[{self.plugin_name}] 识别为 {kind} 入口，片名={rest!r}，开始列候选")
             if not rest:
@@ -2313,6 +2419,13 @@ class PtSubscriber(_PluginBase):
                 text_out = (f"处理「{raw}」时出错：{type(exc).__name__}: {str(exc)[:150]}\n"
                             f"可以再发一次，或用斜杠命令 /ptsub {rest}（不受此影响）。")
             self._remote_post(channel, source, userid, text_out, username=username)
+            return True
+
+        # 刚看过订阅列表：回数字 = 看这条的详情（列表页已经把候选/资源状态清掉了）
+        listed = self._pending_subs.get(key)
+        if listed and remote_ui.pick_rows(raw, len(listed.get("ids") or []), multi=False):
+            idx = remote_ui.pick_rows(raw, len(listed["ids"]), multi=False)[0]
+            self._remote_post(channel, source, userid, self._sub_detail_text(idx, key), username=username)
             return True
 
         pending = self._pending.get(key)
@@ -2341,6 +2454,115 @@ class PtSubscriber(_PluginBase):
             self._remote_post(channel, source, userid, text_out, username=username)
             return True
         return False
+
+    # ---------------------------------------------------------- 订阅列表 / 单条操作
+    # 「删除 1」「暂停 2」「立即搜 3」——数字是列表里显示的第几条，不是数据库 ID
+    _SUB_OP_RE = re.compile(
+        r"^(立即搜|马上搜|搜一轮|跑一轮|暂停|恢复|启用|停用|删除|删掉|确认删除)\s*第?\s*(\d{1,2})\s*条?$")
+
+    def _sub_op_text(self, raw: str, key: str) -> Optional[str]:
+        """订阅操作：认得出就执行并回详情，认不出返回 None。"""
+        m = self._SUB_OP_RE.match(re.sub(r"\s+", "", str(raw or "")))
+        if not m:
+            return None
+        verb, idx = m.group(1), int(m.group(2))
+        subs = self._subs_for_ops(key)
+        if not subs:
+            return "还没有订阅。发「订阅 片名」挂一条。"
+        if idx < 1 or idx > len(subs):
+            return f"只有 {len(subs)} 条订阅，回 1~{len(subs)}。"
+        sub = subs[idx - 1]
+        sid = str(sub.get("id") or "")
+        name = sub.get("name") or ""
+        if verb in ("删除", "删掉"):
+            # 删除是不可逆的：先问一次，确认了才动手，免得点错按钮把追更了几十集的订阅弄丢
+            self._pending_del[key] = sid
+            return f"要删除《{name}》吗？回「确认删除 {idx}」我就删；回别的就当我没问。"
+        if verb == "确认删除":
+            if self._pending_del.get(key) != sid:
+                return f"先回「删除 {idx}」，我再问一次确认；没问过不删。"
+            self._pending_del.pop(key, None)
+            try:
+                self.store.delete_sub(sid)
+                self._rebuild_jobs()
+            except Exception as exc:  # noqa: BLE001
+                return f"删除失败：{type(exc).__name__}: {str(exc)[:120]}"
+            logger.info(f"[{self.plugin_name}] 远程删除订阅 {name}({sid})")
+            return f"已删除《{name}》。发「订阅列表」看剩下的，或「收 片名」重新找资源。"
+        if verb in ("暂停", "停用", "恢复", "启用"):
+            enabled = verb in ("恢复", "启用")
+            try:
+                self.store.set_enabled(sid, enabled)
+                self._rebuild_jobs()
+            except Exception as exc:  # noqa: BLE001
+                return f"{'恢复' if enabled else '暂停'}失败：{type(exc).__name__}: {str(exc)[:120]}"
+            head = f"已{'恢复' if enabled else '暂停'}《{name}》。\n"
+            # 不能把刚才那份 subs 传进去：它是改动前取的快照，状态还是旧的，
+            # 用户会看到「已暂停」下面跟着「暂停 2 · 订阅中」。让它重新读一遍。
+            return head + self._sub_detail_text(idx, key)
+        # 立即搜一轮
+        try:
+            ran = self._run_sub_bg(sid)
+        except Exception as exc:  # noqa: BLE001
+            return f"立即搜失败：{type(exc).__name__}: {str(exc)[:120]}"
+        return f"《{name}》{ran}\n" + self._sub_detail_text(idx, key)
+
+    def _subs_for_ops(self, key: str = "") -> List[dict]:
+        """列表里显示的订阅（顺序 = 用户看到的序号）。
+
+        优先用上次列表缓存的 id 顺序，保证「删除 2」删的就是屏幕上第 2 条；
+        缓存过期（订阅被增删过）就退回当前订阅的自然顺序。
+        """
+        try:
+            subs = self.store.public_subs()
+        except Exception:  # noqa: BLE001
+            return []
+        ids = (self._pending_subs.get(key) or {}).get("ids") or []
+        by_id = {str(s.get("id")): s for s in subs}
+        picked = [by_id[i] for i in ids if i in by_id]
+        return picked or subs[:10]
+
+    def _menu_buttons(self) -> None:
+        """「选集数/站点/刷新时间」那一屏的按钮：确定 / 取消。
+
+        参数本身还得靠打字（「从5集」「站点馒头」），但「不改了，就按默认建」
+        是最常见的收尾动作，给个按钮省一次输入。
+        """
+        pid = self.__class__.__name__
+        remote_ui.set_buttons([[
+            remote_ui.push_button(pid, "就按上面建", "确定"),
+            remote_ui.push_button(pid, "取消", "取消"),
+        ]])
+
+    def _sub_detail_text(self, idx: int, key: str = "",
+                         subs: Optional[List[dict]] = None) -> str:
+        """第 idx 条订阅的详情（带按钮）。"""
+        subs = subs or self._subs_for_ops(key)
+        if not subs:
+            return "还没有订阅。发「订阅 片名」挂一条。"
+        if idx < 1 or idx > len(subs):
+            return f"只有 {len(subs)} 条订阅，回 1~{len(subs)}。"
+        sub = subs[idx - 1]
+        remote_ui.set_buttons(remote_ui.buttons_for_sub_detail(
+            idx, sub, self.__class__.__name__))
+        return remote_ui.render_sub_detail(idx, sub, site_label=self._sub_site_label(sub))
+
+    def _sub_site_label(self, sub: dict) -> str:
+        """订阅用的站点：把域名翻成站名，最多列三个。"""
+        ids = [str(x) for x in (sub.get("site_ids") or [])]
+        if not ids:
+            return "全部可搜站"
+        try:
+            sites = self.bridge.list_sites()
+        except Exception:  # noqa: BLE001
+            sites = []
+        by_id = {str(s.get("id") or ""): str(s.get("name") or s.get("domain") or "")
+                 for s in sites}
+        names = [by_id.get(i) or i for i in ids if by_id.get(i) or i]
+        if not names:
+            return f"{len(ids)} 个站点"
+        head = "、".join(names[:3])
+        return head + (f" 等 {len(names)} 个" if len(names) > 3 else "")
 
     _CANCEL_WORDS = ("退出", "取消", "算了", "不了", "不要了", "q", "Q", "quit", "exit")
 
@@ -2483,6 +2705,7 @@ class PtSubscriber(_PluginBase):
                 "name": name, "kind": c["kind"], "candidates": cands,
                 "chosen": c, "opts": opts, "stage": "opts", "at": self._now_ts(),
             }
+            self._menu_buttons()
             return remote_ui.render_pick_menu(
                 c, opts=opts, site_total=self._site_total(),
                 plan_text=self._default_plan_text())
@@ -2492,6 +2715,8 @@ class PtSubscriber(_PluginBase):
 
         self._pending[key] = {"name": name, "kind": want_kind,
                               "candidates": cands, "opts": opts, "at": self._now_ts()}
+        remote_ui.set_buttons(remote_ui.buttons_for_candidates(
+            len(cands), self.__class__.__name__))
         extra = self._opts_hint(opts)
         head = remote_ui.render_candidates(name, cands)
         return f"{head}\n{extra}" if extra else head
@@ -2543,6 +2768,7 @@ class PtSubscriber(_PluginBase):
                 "stage": "opts",
                 "at": self._now_ts(),
             }
+            self._menu_buttons()
             return remote_ui.render_pick_menu(
                 c, opts=merged, site_total=self._site_total(),
                 plan_text=self._default_plan_text())
@@ -2775,14 +3001,23 @@ class PtSubscriber(_PluginBase):
         rows = self._dl_rows(pending)
         offset = int(pending.get("offset") or 0)
         name = str(pending.get("name") or "")
+        size = max(1, int(remote_ui.MAX_RESOURCES))
+        first, last = offset + 1, min(len(rows), offset + size)
+        remote_ui.set_buttons(remote_ui.buttons_for_resources(
+            first, last, len(rows), page_size=size, plugin_id=self.__class__.__name__))
         text = remote_ui.render_resources(
             name, rows, offset=offset, total=len(rows),
             note=self._years_note(name, rows), other_from=self._other_from(name, rows))
         if pending.get("mode") == "preview":
             text += ("\n回序号就下这条（可回 1-3 多条）；回「不用」就只挂着订阅，"
                      "等计划时间自动搜。")
+            extra = [[remote_ui.push_button(self.__class__.__name__, "只订阅不下", "不用")]]
         else:
             text += "\n回「1」直接下第 1 条；多条回「1-3」或「1,3」；想改成定时追更回「订阅」。"
+            extra = [[remote_ui.push_button(self.__class__.__name__, "改成订阅追更", "订阅"),
+                      remote_ui.push_button(self.__class__.__name__, "取消", "取消")]]
+        rows_now = remote_ui.take_buttons() or []
+        remote_ui.set_buttons((rows_now + extra)[:8])
         if pending.get("errors"):
             text += f"\n（{pending['errors']} 个站点报错，已跳过）"
         return text
@@ -2921,11 +3156,26 @@ class PtSubscriber(_PluginBase):
         return self._remote_confirmed(sub, opts)
 
     # ------------------------------------------------------------------ /ptlist
-    def _remote_list(self) -> str:
+    def _remote_list(self, key: str = "") -> str:
+        """订阅列表：一张表 + 每条能做什么。
+
+        列表会把「候选 / 资源」的待选状态清掉——用户既然要看订阅了，刚才那屏的
+        「回 1」就不该再被解释成挑资源，避免两个「1」打架。
+        """
         try:
             subs = self.store.public_subs()
         except Exception as exc:  # noqa: BLE001
             return f"读取订阅失败：{type(exc).__name__}: {str(exc)[:120]}"
+        self._pending.pop(key, None)
+        self._pending_dl.pop(key, None)
+        self._pending_del.pop(key, None)
+        if not subs:
+            self._pending_subs.pop(key, None)
+            return remote_ui.render_sub_list([])
+        shown = subs[:10]
+        self._pending_subs[key] = {"ids": [str(s.get("id") or "") for s in shown],
+                                   "at": self._now_ts()}
+        remote_ui.set_buttons(remote_ui.buttons_for_subs(len(shown), self.__class__.__name__))
         return remote_ui.render_sub_list(subs)
 
     # ------------------------------------------------------------------ 公共零件
@@ -3191,9 +3441,9 @@ class PtSubscriber(_PluginBase):
         return "剧集" if str(kind) == "series" else "电影"
 
     def _pending_prune(self) -> None:
-        """清理超过 30 分钟没确认的候选 / 资源选择。"""
+        """清理超过 30 分钟没确认的候选 / 资源 / 订阅列表状态。"""
         now = self._now_ts()
-        for store in (self._pending, self._pending_dl):
+        for store in (self._pending, self._pending_dl, self._pending_subs):
             for k in [k for k, v in store.items() if now - (v.get("at") or 0) > 1800]:
                 store.pop(k, None)
 

@@ -16,11 +16,63 @@
 from __future__ import annotations
 
 import re
+import threading
 from typing import Any, Iterable
 
 # 一条消息里最多列几个候选 / 几个资源（QQ 长消息体验差，也不利于回复序号）
 MAX_CANDIDATES = 5
 MAX_RESOURCES = 8
+
+# ---------------------------------------------------------------- 富文本上下文
+# 同一个插件实例会被不同渠道共用。飞书 / TG / Slack 这类渠道的消息卡片支持
+# Markdown（加粗、分隔线、表格），QQ / 微信只支持纯文本；按「线程」记住本次回复
+# 该用哪种排版，渲染函数自己判断，调用方（几十处）不用各改一遍。
+# 按钮同理：飞书点一下就替你回了一句「1」，比手打数字准。
+_TLS = threading.local()
+
+
+def _ctx() -> dict:
+    ctx = getattr(_TLS, "ctx", None)
+    if ctx is None:
+        ctx = {"rich": False, "buttons": None}
+        _TLS.ctx = ctx
+    return ctx
+
+
+def begin_reply(rich: bool = False) -> dict:
+    """进入一次回复：返回旧上下文，交给 ``end_reply`` 还原。"""
+    prev = dict(_ctx())
+    _ctx().update({"rich": bool(rich), "buttons": None})
+    return prev
+
+
+def end_reply(prev: dict) -> None:
+    _ctx().clear()
+    _ctx().update(prev or {"rich": False, "buttons": None})
+
+
+def is_rich() -> bool:
+    return bool(_ctx().get("rich"))
+
+
+def set_buttons(rows: list[list[dict]] | None) -> None:
+    _ctx()["buttons"] = rows or None
+
+
+def take_buttons() -> list[list[dict]] | None:
+    rows = _ctx().get("buttons")
+    _ctx()["buttons"] = None
+    return rows
+
+
+def push_button(plugin_id: str, text: str, data: str) -> dict:
+    """一个按钮：点了就等于用户回了 ``data``。
+
+    ``[PLUGIN]插件名|内容`` 是宿主认的回调格式（``app/chain/message.py`` 会把
+    内容转成一次 MessageAction 事件发回插件），所以按钮和「手打一句话」走同一条路。
+    """
+    return {"text": str(text)[:20],
+            "callback_data": f"[PLUGIN]{plugin_id}|{str(data)}"}
 
 _RANGE_RE = re.compile(r"^\s*(\d{1,3})\s*(?:[-~—到]\s*(\d{1,3}))?\s*$")
 # 全角 → 半角；各种中文括号统一成 []，方便「[1] [从5集]」这种写法
@@ -578,6 +630,15 @@ def split_intent(text: str) -> tuple[str, str]:
     # 先去掉可能的命令前缀和礼貌词
     s = re.sub(r"^/\s*[A-Za-z]+\s*", "", s).strip()
     s = re.sub(r"^(?:帮我|帮忙|麻烦|请|给我|我要|我想|想)\s*", "", s).strip()
+    # 「订阅列表」「我的订阅」是看订阅本身，不是要订阅某部叫「列表」的片。
+    # 以前这里会掉进下面的「订阅 片名」分支，拿「列表」去搜 TMDB，白跑一圈。
+    compact = re.sub(r"\s+", "", s)
+    if compact in ("我的订阅", "订阅列表", "订阅清单", "订阅管理", "订阅情况", "订阅进度",
+                   "订阅记录", "查看订阅", "看看订阅", "看下订阅", "看一下订阅",
+                   "列出订阅", "显示订阅", "查订阅", "查一下订阅", "查订阅列表"):
+        return "list", ""
+    if re.fullmatch(r"(?:我的|查看|看看|看下|看一下|列出|显示|查一下?)订阅(?:列表|清单|情况|进度|管理)", compact):
+        return "list", ""
     # 先把长动词认完（「查资源」「找资源」「直接下载」），否则会被下面的单字「查」截胡
     for verbs, kind in (
         (("找一下资源", "搜索资源", "找资源", "找片", "查一下资源", "查资源", "查片"),
@@ -634,9 +695,26 @@ def _fit_title(text: str, head: int = 48, tail: int = 26) -> str:
           .replace("(", "（").replace(")", "）"))
     if len(s) <= head + tail + 3:
         return s
-    left = s[:head].rstrip(" ，,。.、/·|")
-    right = s[-tail:].lstrip(" ，,。.、/·|")
+    left = s[:_snap_at(s, head)].rstrip(" ，,。.、/·|")
+    right = s[_snap_at(s, len(s) - tail):].lstrip(" ，,。.、/·|")
     return f"{left}…{right}"
+
+
+def _snap_at(s: str, pos: int, *, slack: int = 9) -> int:
+    """把切点往前吸附到最近的空格上，别把单词切成两半。
+
+    `l'amica geniale` 从中间切开成了 `l'amica geni`，末尾又从 `HBO` 里切出
+    `BO 出品`，两边都像乱码。PT 标题是空格分词的，切点前 slack 个字符内
+    只要有空格就挪过去；两个切点都只往前挪（头少留一点、尾多留一点），
+    保证不会因为吸附反而把有用的尾巴扔掉。中文标题没空格，就还按原位置硬切。
+    """
+    n = len(s)
+    if pos <= 0 or pos >= n:
+        return max(0, min(n, pos))
+    for i in range(pos - 1, max(0, pos - slack) - 1, -1):
+        if s[i] == " ":
+            return i
+    return pos
 
 
 def render_candidates(
@@ -652,6 +730,8 @@ def render_candidates(
     三部剧、1983/2021 两部电影），所以每部再补一行：题材 + 简介开头 30 来字。
     简介只取一行、超长截断，5 部最多多占 5 行，不至于刷屏。
     """
+    if is_rich():
+        return _render_candidates_md(query, cands, limit=limit, with_hint=with_hint)
     items = list(cands)[:limit]
     lines = [f"「{query}」找到 {len(items)} 个同名作品，回序号选："]
     for i, c in enumerate(items, 1):
@@ -885,6 +965,10 @@ def render_resources(
     ``note``：头部补充说明（例如「同名作品混着，可带年份缩小范围」）。
     ``other_from``：从第几条开始是「标题对不上片名的其他作品」，在那里插一条分隔。
     """
+    if is_rich():
+        return _render_resources_md(
+            query, rows, offset=offset, page_size=page_size, total=total, limit=limit,
+            show_site=show_site, note=note, other_from=other_from)
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
     size = int(limit or page_size or MAX_RESOURCES)
@@ -984,13 +1068,15 @@ def render_help() -> str:
 def render_sub_list(subs: Iterable[dict], *, limit: int = 10) -> str:
     """我的订阅：一行一条，带进度，方便直接看状态。"""
     items = list(subs)
+    if is_rich():
+        return _render_sub_list_md(items, limit=limit)
     if not items:
-        return "还没有订阅。发「/ptsub 片名」开始。"
+        return "还没有订阅。发「订阅 片名」或「收 片名」开始。"
     lines = [f"共 {len(items)} 条订阅："]
     for i, s in enumerate(items[:limit], 1):
         name = s.get("name") or ""
         kind = "剧集" if str(s.get("kind") or "series") == "series" else "电影"
-        flag = "" if s.get("enabled") else "（停用）"
+        flag = "" if s.get("enabled", True) else "（暂停）"
         done = s.get("done_eps")
         total = s.get("total_eps") or 0
         progress = ""
@@ -1001,6 +1087,72 @@ def render_sub_list(subs: Iterable[dict], *, limit: int = 10) -> str:
         lines.append(f"{i}. {name}{flag} · {kind}{progress}")
     if len(items) > limit:
         lines.append(f"…还有 {len(items) - limit} 条，去插件页看全部。")
+    lines.append("回数字看详情：1 查看 · 也可直接发「删除 1」「暂停 1」「立即搜 1」。")
+    return "\n".join(lines)
+
+
+def _sub_kind_label(sub: dict) -> str:
+    return "剧集" if str(sub.get("kind") or "series") == "series" else "电影"
+
+
+def _sub_is_movie(sub: dict) -> bool:
+    """电影／剧集判断只看原始 kind。
+
+    别写成 ``_sub_kind_label(sub) == "movie"``——那是拿中文标签比英文值，
+    永远不成立，电影会一路走到「剧集」那条分支上显示「未开始」。
+    """
+    return str(sub.get("kind") or "series") != "series"
+
+
+def _sub_progress_text(sub: dict) -> str:
+    """进度一句话：剧集看「已下/总集」，电影看「已入库 / 待下载」。"""
+    if _sub_is_movie(sub):
+        return "已入库" if sub.get("lib_in") else "待下载"
+    total = int(sub.get("scope_total") or sub.get("total_eps") or 0)
+    done = int(sub.get("scope_done") or sub.get("done_eps") or 0)
+    end = int(sub.get("scope_end") or 0) or total
+    start = int(sub.get("scope_start") or 0)
+    # 没有总集数（TMDB 还没查到）时别硬写区间，否则会出现「第1-0集」这种鬼话
+    if total:
+        if start or end:
+            span = f"第{start or 1}-{end or total}集"
+            return f"{done}/{total}集（{span}）"
+        return f"{done}/{total}集"
+    return f"已下{done}集" if done else "未开始"
+
+
+def _sub_state_text(sub: dict) -> str:
+    if sub.get("archived"):
+        return "已完结"
+    return "订阅中" if sub.get("enabled", True) else "暂停"
+
+
+def render_sub_detail(idx: int, sub: dict, *, site_label: str = "") -> str:
+    """单条订阅详情 + 能做什么（纯文本版，窄渠道兜底）。"""
+    if is_rich():
+        return _render_sub_detail_md(idx, sub, site_label=site_label)
+    name = sub.get("name") or ""
+    bits = [str(sub.get("year") or "年份未知"), _sub_kind_label(sub)]
+    if sub.get("season"):
+        bits.append(f"第{int(sub['season'])}季")
+    lines = [f"{idx}. {name}（{' · '.join(bits)}）"]
+    if site_label:
+        lines.append(f"站点：{site_label}")
+    rules = str(sub.get("rules_summary") or "").strip()
+    if rules:
+        lines.append(f"规则：{rules}")
+    lines.append(f"计划：{sub.get('schedule_label') or '每天 19:00'}")
+    lines.append(f"进度：{_sub_progress_text(sub)} · {_sub_state_text(sub)}")
+    last = str(sub.get("last_run_at") or "")
+    if last:
+        status = str(sub.get("last_status") or "")
+        lines.append(f"上次：{last[:16]}{(' · ' + status) if status else ''}")
+    lines.append("")
+    lines.append("可以这么操作：")
+    lines.append(f"· 立即搜一轮 →「立即搜 {idx}」")
+    lines.append(f"· {'恢复' if not sub.get('enabled', True) else '暂停'}订阅 →「{'恢复' if not sub.get('enabled', True) else '暂停'} {idx}」")
+    lines.append(f"· 删除订阅 →「删除 {idx}」（会再问一次）")
+    lines.append("· 回到列表 →「订阅列表」")
     return "\n".join(lines)
 
 
@@ -1008,3 +1160,280 @@ _WEEK = {"一": "mon", "二": "tue", "三": "wed", "四": "thu",
          "五": "fri", "六": "sat", "日": "sun", "天": "sun",
          "1": "mon", "2": "tue", "3": "wed", "4": "thu",
          "5": "fri", "6": "sat", "7": "sun"}
+
+
+# ------------------------------------------------------------ Markdown 版排版
+# 飞书 / TG / Slack 的聊天消息是「卡片 + Markdown」：能加粗、能画表格、能带按钮。
+# 同一份内容在 QQ / 微信里只能给纯文本，所以上面那套（plain）保持不动，
+# 这里只负责「好看的那一版」，由 ``is_rich()`` 决定走哪套。
+
+def _md_cell(text: Any) -> str:
+    """表格单元格：竖线会把列切断，换行会把行撑开，统一抹平。"""
+    return re.sub(r"\s+", " ", str(text or "")).replace("|", "/").strip() or "—"
+
+
+def md_table(headers: list[str], rows: list[list[Any]]) -> str:
+    """Markdown 表格（飞书卡片里会渲染成真表格，带边框和斑马纹）。"""
+    lines = ["| " + " | ".join(headers) + " |",
+             "| " + " | ".join("---" for _ in headers) + " |"]
+    for row in rows:
+        lines.append("| " + " | ".join(_md_cell(c) for c in row) + " |")
+    return "\n".join(lines)
+
+
+def _size_text(r: dict) -> str:
+    size = r.get("size_gb")
+    if not size:
+        return ""
+    try:
+        v = float(size)
+    except (TypeError, ValueError):
+        return ""
+    return f"{v / 1024:.1f}T" if v >= 1024 else f"{v:.1f}G"
+
+
+def _res_free_text(r: dict) -> str:
+    if r.get("free") or "FREE" in (r.get("badges") or []):
+        return "官种免费" if _is_official(r) else "免费"
+    for badge in (r.get("badges") or []):
+        b = str(badge)
+        if b in ("2X", "2XFREE", "50%", "30%"):
+            return b
+    return ""
+
+
+def _res_bits_md(r: dict, *, show_site: bool = False) -> str:
+    """资源行括号里那串信息：年份 · 集数 · 规格 · 体积 · 做种 · 特殊字幕 · 音轨 · 免费。
+
+    和纯文本版相比刻意砍掉三样：下载人数（几乎恒为 0）、压制组（认组的人自己看标题）、
+    「中字」（绝大多数都有，只有「特效字幕 / 无字」才值得点出来）。
+    砍完一行能装下，手机上不用翻三屏才看完 8 条。
+    """
+    bits: list[str] = []
+    year = row_year(r)
+    if year:
+        bits.append(year)
+    ep = row_episode_text(r)
+    if ep:
+        bits.append(ep)
+    spec = _attrs_spec(r).replace("·", " ")
+    if not spec:
+        res = str(r.get("resolution") or "")
+        spec = res.upper() if res.lower() in ("4k", "1080p", "720p", "480p") else res
+    if spec:
+        bits.append(spec)
+    size = _size_text(r)
+    if size:
+        bits.append(size)
+    if r.get("seeders") is not None:
+        bits.append(f"做种 {r['seeders']}")
+    subs = row_subs(r)
+    if subs and subs != "中字":
+        bits.append(subs)
+    audio = row_audio(r)
+    if audio:
+        bits.append(audio)
+    free = _res_free_text(r)
+    if free:
+        bits.append(free)
+    if show_site:
+        site = str(r.get("site") or r.get("domain") or "").strip()
+        if site:
+            bits.append(site)
+    return " · ".join(bits)
+
+
+def _render_resources_md(
+    query: str,
+    rows: Iterable[dict],
+    *,
+    offset: int = 0,
+    page_size: int = MAX_RESOURCES,
+    total: int | None = None,
+    limit: int | None = None,
+    show_site: bool = True,
+    note: str = "",
+    other_from: int | None = None,
+) -> str:
+    """资源列表的 Markdown 版：一条一段（加粗片名 + 括号里的关键信息）。
+
+    和纯文本版的区别只有排版：不再「标题一行、参数一行」地堆 16 行，
+    而是一行一条——加粗的片名一眼扫过去，括号里是年份/集数/规格/体积/做种。
+    """
+    all_rows = list(rows)
+    total = len(all_rows) if total is None else int(total)
+    size = int(limit or page_size or MAX_RESOURCES)
+    offset = max(0, int(offset))
+    if offset >= total and total:
+        offset = max(0, (total - 1) // size * size)
+    items = all_rows[offset:offset + size]
+    if not items:
+        return (f"「{query}」没搜到符合条件的资源。\n"
+                "换个片名重试，或去插件页把规则放宽（清晰度/体积/做种）。")
+    first = offset + 1
+    last = offset + len(items)
+    sites = {str(r.get("site") or r.get("domain") or "").strip() for r in items}
+    sites.discard("")
+    multi_site = bool(show_site and len(sites) > 1)
+
+    head = f"**「{query}」** {total} 条资源"
+    if total > size:
+        head += f" · 第 {first}–{last} 条"
+    lines = [head]
+    if note:
+        lines.append(note)
+    for idx in range(first, last + 1):
+        if other_from and idx == other_from and other_from > first:
+            lines.append("---")
+            lines.append("**以下标题对不上片名，可能是同名其他作品**")
+        r = all_rows[idx - 1]
+        title = _fit_title(str(r.get("display_title") or r.get("title") or "").strip(),
+                           head=30, tail=12)
+        bits = _res_bits_md(r, show_site=multi_site)
+        lines.append(f"{idx}. **{title}**（{bits}）" if bits else f"{idx}. **{title}**")
+    if total > size:
+        if last < total:
+            lines.append(f"还有 {total - last} 条 · 回「下一页」，或直接回序号下这一条")
+        else:
+            lines.append("已是最后一页 · 回「上一页」往回翻")
+    if multi_site:
+        lines.append("站点标在每条末尾（这次混了几个站的结果）")
+    return "\n".join(lines)
+
+
+def _render_candidates_md(query: str, cands: Iterable[dict], *,
+                         limit: int = MAX_CANDIDATES, with_hint: bool = True) -> str:
+    """候选列表的 Markdown 版：一部一行，标名加粗、括号里年份/类型/题材。"""
+    items = list(cands)[:limit]
+    lines = [f"**「{query}」** 找到 {len(items)} 个同名作品"]
+    for i, c in enumerate(items, 1):
+        kind = "剧集" if str(c.get("kind")) == "series" else "电影"
+        bits = [str(c.get("year") or "年份未知"), kind]
+        eps = int(c.get("eps") or c.get("total_eps") or 0)
+        if kind == "剧集" and eps:
+            bits.append(f"{eps}集")
+        if c.get("is_anim"):
+            bits.append("动画")
+        genres = [str(g).strip() for g in (c.get("genres") or []) if str(g).strip()][:2]
+        if genres:
+            bits.append("/".join(genres))
+        title = c.get("title") or c.get("meta_title") or ""
+        lines.append(f"{i}. **{title}**（{' · '.join(bits)}）")
+    if with_hint:
+        lines.append("点下面的数字选一部；也能一次说全：从5集 / 站点馒头 / 每天3:00")
+    return "\n".join(lines)
+
+
+def _sub_progress_short(sub: dict) -> str:
+    """表格里的进度要短：只留数字，不带「第 1-8 集」这种括号。"""
+    if _sub_is_movie(sub):
+        return "已入库" if sub.get("lib_in") else "待下载"
+    total = int(sub.get("scope_total") or sub.get("total_eps") or 0)
+    done = int(sub.get("scope_done") or sub.get("done_eps") or 0)
+    if total:
+        return f"{done}/{total}"
+    return f"已下 {done}" if done else "未开始"
+
+
+def _render_sub_list_md(items: list[dict], *, limit: int = 10) -> str:
+    """订阅列表的 Markdown 版：一张表 + 一行操作说明。"""
+    if not items:
+        return ("**还没有订阅**\n"
+                "发「订阅 片名」挂一条定时追更，或发「收 片名」只下这一次。")
+    shown = items[:limit]
+    rows = [[i, s.get("name") or "", _sub_kind_label(s),
+             _sub_progress_short(s), _sub_state_text(s),
+             s.get("schedule_label") or "每天 19:00"]
+            for i, s in enumerate(shown, 1)]
+    lines = [f"**订阅列表** 共 {len(items)} 条",
+             md_table(["#", "名称", "类型", "进度", "状态", "计划"], rows)]
+    if len(items) > limit:
+        lines.append(f"列表只显示最近 {limit} 条，其余去插件页看。")
+    lines.append("回序号看详情和操作；也能直接说「删除 1」「暂停 1」「立即搜 1」。")
+    return "\n".join(lines)
+
+
+def _render_sub_detail_md(idx: int, sub: dict, *, site_label: str = "") -> str:
+    """订阅详情的 Markdown 版：上面事实，下面步骤。"""
+    name = sub.get("name") or ""
+    bits = [str(sub.get("year") or "年份未知"), _sub_kind_label(sub)]
+    if sub.get("season"):
+        bits.append(f"第{int(sub['season'])}季")
+    lines = [f"**{idx}. {name}**（{' · '.join(bits)}）"]
+    facts: list[list[str]] = []
+    if site_label:
+        facts.append(["站点", site_label])
+    rules = str(sub.get("rules_summary") or "").strip()
+    if rules:
+        facts.append(["规则", rules])
+    facts.append(["计划", str(sub.get("schedule_label") or "每天 19:00")])
+    facts.append(["进度", f"{_sub_progress_text(sub)} · {_sub_state_text(sub)}"])
+    last = str(sub.get("last_run_at") or "")
+    if last:
+        status = str(sub.get("last_status") or "")
+        facts.append(["上次", last[:16] + (f" · {status}" if status else "")])
+    lines.append(md_table(["项目", "内容"], facts))
+    paused = not sub.get("enabled", True)
+    lines.append(f"**可以这么操作：**回「立即搜 {idx}」马上搜一轮，"
+                 f"回「{'恢复' if paused else '暂停'} {idx}」{'恢复' if paused else '先停掉'}订阅，"
+                 f"回「删除 {idx}」删除（会再确认一次），回「订阅列表」返回。")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------- 按钮
+def buttons_for_candidates(count: int, plugin_id: str) -> list[list[dict]]:
+    """候选：一行 3 个数字按钮，选哪部点哪部。"""
+    rows: list[list[dict]] = []
+    row: list[dict] = []
+    for i in range(1, max(0, int(count)) + 1):
+        row.append(push_button(plugin_id, str(i), str(i)))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+def buttons_for_resources(first: int, last: int, total: int, *,
+                          page_size: int = MAX_RESOURCES,
+                          plugin_id: str = "") -> list[list[dict]]:
+    """资源：本页序号按钮 + 上一页 / 下一页。"""
+    rows: list[list[dict]] = []
+    row: list[dict] = []
+    for n in range(first, last + 1):
+        row.append(push_button(plugin_id, str(n), str(n)))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    nav: list[dict] = []
+    if first > 1:
+        nav.append(push_button(plugin_id, "上一页", "上一页"))
+    if last < total:
+        nav.append(push_button(plugin_id, "下一页", "下一页"))
+    if nav:
+        if row:
+            rows.append(row)
+            row = []
+        rows.append(nav)
+    elif row:
+        rows.append(row)
+    return rows[:8]
+
+
+def buttons_for_subs(count: int, plugin_id: str) -> list[list[dict]]:
+    """订阅列表：点数字看详情，外加刷新。"""
+    rows = buttons_for_candidates(count, plugin_id)
+    rows.append([push_button(plugin_id, "刷新列表", "订阅列表")])
+    return rows[:8]
+
+
+def buttons_for_sub_detail(idx: int, sub: dict, plugin_id: str) -> list[list[dict]]:
+    """订阅详情：三个真能用的动作 + 返回。"""
+    paused = not sub.get("enabled", True)
+    return [
+        [push_button(plugin_id, "立即搜一轮", f"立即搜 {idx}"),
+         push_button(plugin_id, "恢复" if paused else "暂停", f"{'恢复' if paused else '暂停'} {idx}"),
+         push_button(plugin_id, "删除", f"删除 {idx}")],
+        [push_button(plugin_id, "返回列表", "订阅列表")],
+    ]
