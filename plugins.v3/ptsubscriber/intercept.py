@@ -17,8 +17,8 @@
 只要开了「全局接管」，用户发「收 天下第一 织梦」得到的是一句
 「TMDB 没匹配到，可能是笔误…」的模型回复，插件连日志都没有。
 
-这里在**成员路由、活跃会话、原生订阅**三个位置各加一层前置钩子：插件能处理就处理
-并返回，处理不了就原样交回宿主，未安装插件时的行为完全不变。勾住成员路由这一层后，
+这里在**消息链总入口、成员路由、活跃会话、原生订阅**四个位置各加一层前置钩子：插件能处理就处理
+并返回，处理不了就原样交回宿主，未安装插件时的行为完全不变。勾住总入口后，
 「收 / 订阅 / 找资源 / 查资源 / 直接下载」这类明确意图一律由插件先接，只有不像下单的
 话（例如「媒体库有没有 XXX」「帮我看看豆瓣评分」）才继续交给智能体。
 
@@ -49,9 +49,12 @@ except Exception:  # pragma: no cover - 取决于运行环境
     logger = logging.getLogger(__name__)
 
 # 宿主原始函数的暂存属性名（挂在类上，方便幂等判断）
+_ORIG_ENTRY = "_ptsub_orig_handle_message"
 _ORIG_ROUTER = "_ptsub_orig_dispatch_active_text"
 _ORIG_MEDIA = "_ptsub_orig_handle_text_interaction"
 _ORIG_MEMBER = "_ptsub_orig_handle_approved_member_text"
+# Web / WebAgent 是界面里的对话，交给宿主智能体，不抢
+_WEB_CHANNELS = {"web", "webagent"}
 # handler 存在宿主类上：模块重载不丢，钩子闭包始终读到最新一份
 _HANDLER_ATTR = "_ptsub_handler"
 
@@ -79,8 +82,47 @@ def _dispatch(cls: Any, channel: Any, source: Any, userid: Any,
 
 
 def install(handler: Callable[..., bool]) -> bool:
-    """安装两层前置钩子，返回是否至少装上了一层。"""
+    """安装前置钩子，返回是否至少装上了一层。"""
     patched = False
+
+    # 第 0 步：消息链总入口。管理员、频道成员、插件输入、HTTP 上报最终都从这里进来，
+    # 勾住它就不会再出现「某一层没覆盖到，消息直接被 AI 智能体吃掉」的情况。
+    try:
+        from app.chain.message import MessageChain
+
+        setattr(MessageChain, _HANDLER_ATTR, handler)
+        if not hasattr(MessageChain, _ORIG_ENTRY):
+            original_entry = MessageChain.handle_message
+
+            def handle_message(self, *args, **kwargs):
+                channel = kwargs.get("channel")
+                if channel is None and args:
+                    channel = args[0]
+                text = kwargs.get("text")
+                if text is None and len(args) > 4:
+                    text = args[4]
+                # 带图/带文件/语音/按钮回调不抢：可能是在问「这张海报是哪部」
+                skip = bool(
+                    kwargs.get("images") or kwargs.get("files")
+                    or kwargs.get("audio_refs") or kwargs.get("callback_data")
+                )
+                value = str(getattr(channel, "value", channel) or "").strip().lower()
+                if not skip and value not in _WEB_CHANNELS and _dispatch(
+                    MessageChain,
+                    channel,
+                    kwargs.get("source") or (args[1] if len(args) > 1 else ""),
+                    kwargs.get("userid") or (args[2] if len(args) > 2 else None),
+                    kwargs.get("username") or (args[3] if len(args) > 3 else ""),
+                    text,
+                ):
+                    return None
+                return original_entry(self, *args, **kwargs)
+
+            setattr(MessageChain, _ORIG_ENTRY, original_entry)
+            MessageChain.handle_message = handle_message
+        patched = True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[PtSubscriber] 消息入口接管失败：{type(exc).__name__}: {exc}")
 
     # 第 3 步：活跃会话路由（裸数字「1」最先被这里吃掉）
     try:
@@ -167,8 +209,10 @@ def install(handler: Callable[..., bool]) -> bool:
                         _ORIG_MEDIA, None) is not None
     mem_patched = getattr(_cls_safe("app.chain.message", "MessageChain"),
                           _ORIG_MEMBER, None) is not None
-    logger.info(f"[PtSubscriber] 接管钩子安装：router={r_patched} media={m_patched} "
-                f"member={mem_patched} 处理函数={handler}")
+    entry_patched = getattr(_cls_safe("app.chain.message", "MessageChain"),
+                            _ORIG_ENTRY, None) is not None
+    logger.info(f"[PtSubscriber] 接管钩子安装：entry={entry_patched} router={r_patched} "
+                f"media={m_patched} member={mem_patched} 处理函数={handler}")
     return patched
 
 
