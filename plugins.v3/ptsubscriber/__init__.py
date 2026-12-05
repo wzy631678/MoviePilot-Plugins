@@ -289,8 +289,8 @@ def _name_tier(core: str, title: str) -> int:
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
-    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条都带年份、集数、做种、清晰度、体积和免费标记，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源固定两行（标题一行、参数一行缩进对齐），翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.40"
+    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条都带年份、集数、做种、清晰度、体积和免费标记，片名后跟两位主演，同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源固定两行（片名后带两位主演、参数一行缩进对齐），一页 12 条，翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
+    plugin_version = "1.10.41"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -3047,6 +3047,32 @@ class PtSubscriber(_PluginBase):
 
         return sorted(rows, key=_key)
 
+    @staticmethod
+    def _fill_cast(rows: List[Dict[str, Any]], name: str) -> None:
+        """给这一页资源补主演（QQ 标题行用）。
+
+        整页通常只有两三个年份（天下第一 2005 / 2021），所以按年份查、
+        不按条查；TMDB 查不到就是空，标题退化成纯片名，绝不影响列表。
+        """
+        if not rows:
+            return
+        years = []
+        for r in rows:
+            y = remote_ui.row_year(r)
+            if y and y not in years:
+                years.append(y)
+        if not years:
+            return
+        try:
+            from . import meta as _meta
+
+            mapping = _meta.cast_map(name, years)
+        except Exception as exc:  # noqa: BLE001 - 演员只是加分项
+            logger.info(f"[{PtSubscriber.plugin_name}] 主演查询跳过：{type(exc).__name__}: {exc}")
+            return
+        for r in rows:
+            r["cast"] = mapping.get(remote_ui.row_year(r) or "", [])
+
     def _dl_rows(self, pending: Dict[str, Any]) -> list:
         """待选资源的完整清单（分页只是显示层，序号始终对应这份全表）。"""
         return list(pending.get("all_rows") or pending.get("rows") or [])
@@ -3056,19 +3082,32 @@ class PtSubscriber(_PluginBase):
         rows = self._dl_rows(pending)
         offset = int(pending.get("offset") or 0)
         name = str(pending.get("name") or "")
-        size = max(1, int(remote_ui.MAX_RESOURCES))
+        size = max(1, int(remote_ui.page_limit()))
         first, last = offset + 1, min(len(rows), offset + size)
+        # QQ 档标题行带主演：只补这一页的（整表几十条全查会把回复拖很久），
+        # 同一页只补一次；cast_map 自己还有缓存，翻页碰到同一年份不再请求。
+        if remote_ui.is_qq():
+            done = pending.setdefault("cast_pages", [])
+            if [offset, size] not in done:
+                self._fill_cast(rows[offset:offset + size], name)
+                done.append([offset, size])
         remote_ui.set_buttons(remote_ui.buttons_for_resources(
             first, last, len(rows), page_size=size, plugin_id=self.__class__.__name__))
         text = remote_ui.render_resources(
-            name, rows, offset=offset, total=len(rows),
+            name, rows, offset=offset, page_size=size, total=len(rows),
             other_from=self._other_from(name, rows))
+        # QQ 正文一行只有 38 个半角，长提示会被手机折在「或」和「1,3」之间；
+        # 这里直接按句子断开，两行都短，看着是「两条提示」而不是「折坏了的一行」。
+        qq = remote_ui.is_qq()
         if pending.get("mode") == "preview":
-            text += ("\n回序号就下这条（可回 1-3 多条）；回「不用」就只挂着订阅，"
+            text += ("\n回数字就下这一条。\n回「不用」只挂着订阅，按计划自动搜。" if qq else
+                     "\n回序号就下这条（可回 1-3 多条）；回「不用」就只挂着订阅，"
                      "等计划时间自动搜。")
             extra = [[remote_ui.push_button(self.__class__.__name__, "只订阅不下", "不用")]]
         else:
-            text += "\n回「1」直接下第 1 条；多条回「1-3」或「1,3」；想改成定时追更回「订阅」。"
+            text += ("\n回数字直接下这一条；多条回「1-3」。\n想改成定时追更，回「订阅」。"
+                     if qq else
+                     "\n回「1」直接下第 1 条；多条回「1-3」或「1,3」；想改成定时追更回「订阅」。")
             extra = [[remote_ui.push_button(self.__class__.__name__, "改成订阅追更", "订阅"),
                       remote_ui.push_button(self.__class__.__name__, "取消", "取消")]]
         rows_now = remote_ui.take_buttons() or []
@@ -3117,7 +3156,7 @@ class PtSubscriber(_PluginBase):
             return ("没有待选资源了。先发「收 片名」重新搜一次。")
         rows = self._dl_rows(pending)
         total = len(rows)
-        size = max(1, int(remote_ui.MAX_RESOURCES))
+        size = max(1, int(remote_ui.page_limit()))
         if total <= size:
             return self._dl_text(pending, key) + "\n（就这些了，没有下一页）"
         offset = int(pending.get("offset") or 0)

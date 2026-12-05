@@ -10,7 +10,7 @@ import json
 import logging
 import re
 from datetime import date
-from typing import Any
+from typing import Any, Iterable
 
 logger = logging.getLogger("PtSubscriber")
 
@@ -363,6 +363,99 @@ def _tv_details(tmdb_id: int, season: int | None) -> dict:
         "is_anim": anim,
         "overview": str(data.get("overview") or ""),
     }
+
+
+# ------------------------------------------------------------ 主演（认片用）
+
+# 资源列表只有种子标题，没有演员。同名作品（天下第一 2005 郭晋安 / 2021 新版）
+# 光看年份不一定想得起来是哪部，一个主演就分得清。查询结果按 (片名, 年份) 缓存，
+# 翻页、重搜同一部不再发请求——TMDB 是外网，能少一次是一次。
+_CAST_CACHE: dict[tuple, dict[str, list[str]]] = {}
+_CAST_SEARCH: dict[str, list] = {}
+
+
+def _credits_names(kind: str, tmdb_id: Any, limit: int) -> list[str]:
+    """拉一次 credits，取前几位主演的名字；失败就返回空，列表照旧显示。"""
+    try:
+        if str(kind) == "movie":
+            from app.modules.themoviedb.tmdbv3api import Movie as _Obj
+        else:
+            from app.modules.themoviedb.tmdbv3api import TV as _Obj
+        data = _Obj().details(int(tmdb_id), append_to_response="credits") or {}
+    except Exception as exc:  # noqa: BLE001 - 演员只是加分项，不能拖垮列表
+        logger.warning(f"[PtSubscriber] TMDB credits 失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return []
+    rows = (data.get("credits") or {}).get("cast") or []
+    out: list[str] = []
+    for row in rows:
+        name = str((row or {}).get("name") or "").strip()
+        if name:
+            out.append(name)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _pick_cast_row(cands: list, title: str, year: str):
+    """从搜索结果里挑「最像这部、年份也对得上」的一条。"""
+    best, best_score = None, None
+    for row, mtype in cands:
+        if not (row or {}).get("id"):
+            continue
+        name = row.get("name") or row.get("title") or ""
+        ry = str(row.get("first_air_date") or row.get("release_date") or "")[:4]
+        score = (_match_rank(name, title),
+                 0 if (year and ry == year) else 1,
+                 0 if ry else 1)
+        if best_score is None or score < best_score:
+            best, best_score = (row, mtype), score
+    return best
+
+
+def cast_map(name: str, years: Iterable[Any] = (), limit: int = 2) -> dict[str, list[str]]:
+    """按「片名 + 年份」查主演，返回 ``{年份: [主演, ...]}``。
+
+    整屏 12 条资源通常只有两三个年份（天下第一 2005 / 2021），所以是「一次
+    搜索 + 每个年份一次详情」，不会因为每条都查把回复拖到十几秒。查不到就是
+    空字典，调用方退化成纯片名。
+    """
+    title = str(name or "").strip()
+    wanted = list(dict.fromkeys(str(y or "").strip() for y in (years or ())))
+    if not title or not wanted:
+        return {}
+    norm = _norm_title(title)
+    key = (norm, tuple(wanted), int(limit))
+    hit = _CAST_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    cands = _CAST_SEARCH.get(norm)
+    if cands is None:
+        try:
+            from app.modules.themoviedb.tmdbapi import TmdbApi
+
+            api = TmdbApi()
+            tv_rows = api.search_tvs(title, "") or []
+            mv_rows = api.search_movies(title, "") or []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[PtSubscriber] TMDB 主演搜索失败：{type(exc).__name__}: {str(exc)[:120]}")
+            _CAST_CACHE[key] = {}
+            return {}
+        cands = [(r, "tv") for r in list(tv_rows)] + [(r, "movie") for r in list(mv_rows)]
+        if cands:                     # 只有搜到东西才缓存，别把一次网络失败记成永久空
+            _CAST_SEARCH[norm] = cands
+
+    out: dict[str, list[str]] = {}
+    for want in wanted:
+        best = _pick_cast_row(cands, title, want)
+        if not best:
+            continue
+        row, mtype = best
+        names = _credits_names(mtype, row.get("id"), int(limit))
+        if names:
+            out[want] = names
+    _CAST_CACHE[key] = out
+    return out
 
 
 # ------------------------------------------------------------ 播出日期 / 媒体库补全

@@ -21,7 +21,8 @@ from typing import Any, Iterable
 
 # 一条消息里最多列几个候选 / 几个资源（QQ 长消息体验差，也不利于回复序号）
 MAX_CANDIDATES = 5
-MAX_RESOURCES = 8
+MAX_RESOURCES = 8      # 每页 8 条：飞书那排按钮一行 3 个，8 条正好排得下
+QQ_PAGE_SIZE = 12      # QQ 没有按钮，一屏能多放几条；12 条正好是一眼扫完的量
 
 # ---------------------------------------------------------------- 富文本上下文
 # 同一个插件实例会被不同渠道共用。排版分三档，按「线程」记住本次回复用哪一档，
@@ -84,6 +85,11 @@ def is_qq() -> bool:
     正文一行一条、用 ``｜`` 当列分隔——单独一档，别和另外两档混。
     """
     return reply_style() == STYLE_QQ
+
+
+def page_limit() -> int:
+    """当前渠道一页放几条：QQ 没有按钮，一屏能多放；飞书要给按钮留地方。"""
+    return QQ_PAGE_SIZE if is_qq() else MAX_RESOURCES
 
 
 def set_buttons(rows: list[list[dict]] | None) -> None:
@@ -1044,7 +1050,7 @@ def render_resources(
     rows: Iterable[dict],
     *,
     offset: int = 0,
-    page_size: int = MAX_RESOURCES,
+    page_size: int | None = None,
     total: int | None = None,
     limit: int | None = None,
     show_site: bool = True,
@@ -1069,7 +1075,7 @@ def render_resources(
             show_site=show_site, note=note, other_from=other_from)
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
-    size = int(limit or page_size or MAX_RESOURCES)
+    size = int(limit or page_size or page_limit())
     offset = max(0, int(offset))
     if offset >= total and total:
         offset = max(0, (total - 1) // size * size)
@@ -1345,13 +1351,16 @@ def _res_bits_md(r: dict, *, show_site: bool = False) -> str:
     return " · ".join(bits)
 
 
-# QQ 一条资源占固定两行：标题行、参数行。手机端一行约 26 个汉字（52 半角），
-# 序号占 4，标题留 44；参数行再缩进 4，正文压到 42。
+# QQ 一条资源占固定两行：标题行、参数行。
+# 手机端气泡一行实测约 38 个半角字符（39 就开始折），所以整行硬顶 38：
+# 序号 3 + 标题 + 「｜主演」；参数行缩进 4，正文压到 30。
 # 标题只留头、不留尾：PT 标题的尾巴多是别名/字幕组，掐出来的碎片
 # （`…友【简意`）比省略号本身更像乱码，认片要的季数集数都在前头。
-_QQ_TITLE_W = 44
+_QQ_LINE_W = 38
+_QQ_TITLE_W = 32
 _QQ_TITLE_TAIL_W = 0
-_QQ_META_W = 42
+_QQ_CAST_W = 13
+_QQ_META_W = 34
 _QQ_INDENT = "\u3000\u3000"
 
 
@@ -1369,48 +1378,119 @@ def _qq_resolution(r: dict) -> str:
     return _UI_RES.get(key, key.upper() if key else "")
 
 
+def _squash(text: str) -> str:
+    """去掉所有空白，用来判断「标题里是不是已经有这句集数」。"""
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def _qq_cast_text(r: dict, budget: int = _QQ_CAST_W) -> str:
+    """主演最多两位，塞进 ``budget`` 宽度：``郭晋安 叶璇``。
+
+    外国译名带「·」的只留姓（``玛格丽塔·马祖科`` → ``马祖科``）——一个洋名
+    就是五六个汉字宽，全留着标题就没地方了；中文习惯本来也常只称姓。
+    """
+    names = r.get("cast") or r.get("actors") or []
+    if isinstance(names, str):
+        names = [names]
+    out, used = "", 0
+    for raw in list(names)[:3]:
+        name = re.sub(r"\s+", "", str(raw or "").strip())
+        if not name:
+            continue
+        short = name.split("·")[-1] if "·" in name else name
+        add = _dw(short) + (1 if out else 0)
+        if used + add > budget:
+            break
+        out = f"{out} {short}" if out else short
+        used += add
+    return out
+
+
+def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W) -> str:
+    """一条资源的标题行：``序号. 片名｜主演``，整行卡在 ``width`` 以内。
+
+    主演算进标题行的宽度预算：放得下就带，放不下就放弃主演，片名永远优先——
+    认不出是哪一部，演员再全也没用。
+    """
+    raw = str(r.get("display_title") or r.get("title") or "").strip()
+    num = f"{idx}. "
+    room = width - _dw(num)
+    cast = _qq_cast_text(r)
+    if cast:
+        budget = room - _dw("｜") - _dw(cast)
+        if budget >= 16:                     # 至少留 8 个汉字给片名
+            return f"{num}{_fit_width(raw, head_w=budget, tail_w=0)}｜{cast}"
+    return f"{num}{_fit_width(raw, head_w=room, tail_w=0)}"
+
+
+def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W) -> str:
+    """按优先级往一行里塞，放不下就先丢低优先级的。
+
+    以前是从尾往前砍：``2019 · 第95集 · 1080p · 0.1G · 种59`` 一超宽就把
+    做种砍掉——偏偏做种是最该看的（能不能下得动）。现在做种、清晰度、年份
+    的优先级高于体积，砍也先砍体积和站点。
+    """
+    keep = list(items)
+
+    def render(rows: list[tuple[int, str]]) -> str:
+        out = ""
+        for _prio, text in rows:
+            out = f"{out} · {text}" if out else text
+        return out
+
+    for prio in sorted({p for p, _ in keep}):
+        if _dw(render(keep)) <= width:
+            break
+        keep = [it for it in keep if it[0] > prio]
+    out = render(keep)
+    if _dw(out) > width:                     # 单项就超宽：退化成按顺序塞
+        out, used = "", 0
+        for _prio, text in keep:
+            add = _dw(text) + (3 if out else 0)
+            if out and used + add > width:
+                break
+            out = f"{out} · {text}" if out else text
+            used += add
+    return out
+
+
 def _res_bits_qq(r: dict, *, show_site: bool = False) -> str:
-    """QQ 参数行：年份 · 集数 · 清晰度 · 体积 · 种N · 免，装不下就丢后面的。
+    """QQ 参数行：年份 · 集数 · 清晰度 · 体积 · 种N · 免，超宽先丢体积。
 
     以前直接把 Markdown 版那串「年份 · 集数 · 1080p·x265·BluRay · 体积 ·
     做种 · 字幕 · 音轨 · 官种免费」搬过来，一条就 30 多个汉字，加上标题必然
-    被宿主折成两三行。这里只留挑片时真正会看的几项，并按宽度预算逐项塞。
+    被宿主折成两三行。这里只留挑片时真正会看的几项，并按优先级裁剪。
     """
-    items: list[str] = []
+    items: list[tuple[int, str]] = []
     year = row_year(r)
     if year:
-        items.append(year)
+        items.append((100, year))
     ep = row_episode_text(r)
-    if ep:
-        items.append(ep)
+    if ep and _squash(ep) not in _squash(r.get("display_title") or r.get("title") or ""):
+        # 标题里已经写了「全35集」，参数行再写一遍纯属重复——那 8 个宽度
+        # 够把体积放进来了（第 1 条以前就是被这句「全35集」挤掉 41.0G 的）
+        items.append((90, ep))
     res = _qq_resolution(r)
     if res:
-        items.append(res)
+        items.append((80, res))
     size = _size_text(r)
     if size:
-        items.append(size)
+        items.append((60, size))
     if r.get("seeders") is not None:
-        items.append(f"种{r['seeders']}")
+        items.append((85, f"种{r['seeders']}"))
     free = _res_free_text(r)
     if free:
-        items.append("官免" if _is_official(r) else ("免" if "免费" in free else free))
+        items.append((70, "官免" if _is_official(r) else ("免" if "免费" in free else free)))
     if r.get("hr") or "H&R" in (r.get("badges") or []):
-        items.append("H&R")
+        items.append((55, "H&R"))
     subs = row_subs(r)
     if subs and subs not in ("中字", "简中", "简"):
-        items.append(subs)
+        items.append((50, subs))
     if show_site:
         site = str(r.get("site") or r.get("domain") or "").strip()
         if site:
-            items.append(site)
-    out, width = "", 0
-    for item in items:
-        add = _dw(item) + (3 if out else 0)      # 「 · 」占 3 个半角
-        if out and width + add > _QQ_META_W:
-            continue
-        out = f"{out} · {item}" if out else item
-        width += add
-    return out
+            items.append((40, site))
+    return _pack_qq(items)
 
 
 def _render_resources_md(
@@ -1418,7 +1498,7 @@ def _render_resources_md(
     rows: Iterable[dict],
     *,
     offset: int = 0,
-    page_size: int = MAX_RESOURCES,
+    page_size: int | None = None,
     total: int | None = None,
     limit: int | None = None,
     show_site: bool = True,
@@ -1432,7 +1512,7 @@ def _render_resources_md(
     """
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
-    size = int(limit or page_size or MAX_RESOURCES)
+    size = int(limit or page_size or page_limit())
     offset = max(0, int(offset))
     if offset >= total and total:
         offset = max(0, (total - 1) // size * size)
@@ -1580,23 +1660,27 @@ def _render_resources_qq(
     rows: Iterable[dict],
     *,
     offset: int = 0,
-    page_size: int = MAX_RESOURCES,
+    page_size: int | None = None,
     total: int | None = None,
     limit: int | None = None,
     show_site: bool = True,
     note: str = "",
     other_from: int | None = None,
 ) -> str:
-    """资源列表 QQ 版：一条**固定两行**——标题一行，参数一行（全角缩进对齐）。
+    """资源列表 QQ 版：一条**固定两行**——标题（带主演）一行，参数一行。
 
-    QQ 手机端一行约 26 个汉字。之前标题和括号参数挤成一行，标题一长就被宿主
-    自动折行：第一页碰巧标题都短，看着还行；第二页长标题一多，每条变成「两行
-    半、三行」，断点还落在单词中间，整屏就散了。现在按显示宽度主动断行，每条
-    占几行是定死的，翻到第几页都是同一个节奏。
+    QQ 手机端一行只放得下约 38 个半角字符。之前标题和括号参数挤成一行，
+    标题一长就被宿主自动折行：第一页标题都短看着还行，第二页长标题一多，
+    每条变成「两行半、三行」，断点还落在单词中间，整屏就散了。现在按显示
+    宽度主动断行，每条占几行是定死的，翻到第几页都是同一个节奏。
+
+    标题行顺带带两位主演（``天下第一｜郭晋安 叶璇``）：同名作品光看年份不一定
+    想得起来是哪部，一个主演就分得清了。主演是加分项——查不到 TMDB 就退化成
+    纯片名，不影响列表本身。
     """
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
-    size = int(limit or page_size or MAX_RESOURCES)
+    size = int(limit or page_size or page_limit())
     offset = max(0, int(offset))
     if offset >= total and total:
         offset = max(0, (total - 1) // size * size)
@@ -1620,10 +1704,8 @@ def _render_resources_qq(
         if other_from and idx == other_from and other_from > first:
             lines.append("—— 以下可能是同名其他作品 ——")
         r = all_rows[idx - 1]
-        title = _fit_width(str(r.get("display_title") or r.get("title") or "").strip(),
-                           head_w=_QQ_TITLE_W, tail_w=_QQ_TITLE_TAIL_W)
         bits = _res_bits_qq(r, show_site=multi_site)
-        lines.append(f"{idx}. {title}")
+        lines.append(_qq_title_line(idx, r))
         if bits:
             lines.append(f"{_QQ_INDENT}{bits}")
     if total > size:
@@ -1724,7 +1806,7 @@ def buttons_for_candidates(count: int, plugin_id: str) -> list[list[dict]]:
 
 
 def buttons_for_resources(first: int, last: int, total: int, *,
-                          page_size: int = MAX_RESOURCES,
+                          page_size: int | None = None,
                           plugin_id: str = "") -> list[list[dict]]:
     """资源：本页序号按钮 + 上一页 / 下一页。"""
     rows: list[list[dict]] = []
