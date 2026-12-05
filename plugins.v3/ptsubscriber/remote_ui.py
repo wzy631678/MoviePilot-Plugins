@@ -46,7 +46,7 @@ _TLS = threading.local()
 def _ctx() -> dict:
     ctx = getattr(_TLS, "ctx", None)
     if ctx is None:
-        ctx = {"style": STYLE_PLAIN, "buttons": None}
+        ctx = {"style": STYLE_PLAIN, "buttons": None, "image": ""}
         _TLS.ctx = ctx
     return ctx
 
@@ -60,13 +60,13 @@ def begin_reply(rich: bool = False, *, style: str | None = None) -> dict:
     prev = dict(_ctx())
     if style is None:
         style = STYLE_MD if rich else STYLE_PLAIN
-    _ctx().update({"style": str(style), "buttons": None})
+    _ctx().update({"style": str(style), "buttons": None, "image": ""})
     return prev
 
 
 def end_reply(prev: dict) -> None:
     _ctx().clear()
-    _ctx().update(prev or {"style": STYLE_PLAIN, "buttons": None})
+    _ctx().update(prev or {"style": STYLE_PLAIN, "buttons": None, "image": ""})
 
 
 def reply_style() -> str:
@@ -100,6 +100,22 @@ def take_buttons() -> list[list[dict]] | None:
     rows = _ctx().get("buttons")
     _ctx()["buttons"] = None
     return rows
+
+
+def set_image(url: str) -> None:
+    """给这条回复挂一张图（QQ 官方机器人走 Markdown ``![]()``，挂在正文末尾）。
+
+    一条消息只挂一张，所以只有「认片屏只有一部候选」时才用——多部时挂谁的
+    海报都会误导。飞书/TG 也能收 image，但那边有按钮卡片，不掺和。
+    """
+    _ctx()["image"] = str(url or "").strip()
+
+
+def take_image() -> str:
+    """取出并清空本次回复的图片地址。"""
+    url = str(_ctx().get("image") or "").strip()
+    _ctx()["image"] = ""
+    return url
 
 
 def push_button(plugin_id: str, text: str, data: str) -> dict:
@@ -816,14 +832,20 @@ def _snap_at(s: str, pos: int, *, slack: int = 9) -> int:
 
 
 def _title_pick_bits(c: dict) -> str:
-    """候选括号里那一段：``1999 · 剧集 · 动画/家庭``。"""
-    bits = [str(c.get("year") or "年份未知"),
-            "剧集" if str(c.get("kind")) == "series" else "电影"]
-    genres = [str(g).strip() for g in (c.get("genres") or []) if str(g).strip()][:2]
-    if c.get("is_anim") and "动画" not in genres:
-        bits.append("动画")
+    """候选括号里那一段：``1999 · 剧集 · 家庭/冒险``；动画写 ``动漫``。
+
+    动漫在站点分类里也算电视剧，认片屏是唯一能提前说清「这是动画还是真人」
+    的地方——看到「剧集」以为是真人剧、下回来才发现是动画，是最常见的选错。
+    """
+    movie = str(c.get("kind")) == "movie"
+    anim = bool(c.get("is_anim"))
+    kind = "动画电影" if (movie and anim) else ("电影" if movie else ("动漫" if anim else "剧集"))
+    bits = [str(c.get("year") or "年份未知"), kind]
+    genres = [str(g).strip() for g in (c.get("genres") or []) if str(g).strip()]
+    if anim:
+        genres = [g for g in genres if g != "动画"]
     if genres:
-        bits.append("/".join(genres))
+        bits.append("/".join(genres[:2]))
     return " · ".join(bits)
 
 
@@ -882,21 +904,94 @@ def _render_title_pick_md(query: str, cands: Iterable[dict], *,
     return "\n".join(lines)
 
 
+def _qq_meta_text(c: dict) -> str:
+    """单片卡的「评分 · 地区 · 集数/时长」一行，缺哪项就跳哪项。"""
+    bits: list[str] = []
+    rating = str(c.get("rating") or "").strip()
+    if rating and rating not in ("0", "0.0"):
+        bits.append(f"评分 {rating}")
+    country = str(c.get("country") or "").strip()
+    if country:
+        bits.append(country)
+    eps = int(c.get("total_eps") or 0)
+    runtime = int(c.get("runtime") or 0)
+    if eps > 1:
+        bits.append(f"共{eps}集")
+    elif runtime:
+        bits.append(f"{runtime}分钟")
+    return " · ".join(bits)
+
+
+def _qq_overview(text: str, *, width: int | None = None,
+                 max_lines: int = 2) -> list[str]:
+    """简介按显示宽度折成最多两行，末行加省略号；优先断在标点后。"""
+    width = _QQ_META_W if width is None else int(width)
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s:
+        return []
+    out: list[str] = []
+    for n in range(max_lines):
+        last = n == max_lines - 1
+        # 末行要加「…」，先留出 2 个半角宽度，否则正文刚好 38 再加就折行
+        cut = _cut_width(s, max(8, width - 2) if last else width)
+        if not cut:
+            break
+        if len(cut) >= len(s):
+            out.append(cut)
+            break
+        if last:
+            out.append(cut.rstrip(" ，,。.、·|") + "…")
+            break
+        pos = max(cut.rfind("，"), cut.rfind("。"), cut.rfind("、"), cut.rfind(" "))
+        if pos >= width // 2:
+            cut = cut[:pos + 1]
+        out.append(cut.rstrip())
+        s = s[len(cut):].lstrip()
+    return out
+
+
 def _render_title_pick_qq(query: str, cands: Iterable[dict], *,
                           limit: int = MAX_CANDIDATES) -> str:
-    """QQ 版：每部三行（片名 / 年份·类型·题材 / 一句简介），和资源条同一节奏。"""
+    """QQ 版认片屏：只有一部时是「单片卡」，多部时仍是一条三行。
+
+    单片卡：片名 / 年份·类型·题材 / 评分·地区·集数 / 主演 / 两行简介，
+    结尾由调用方挂一张 TMDB 海报（QQ 一条消息只能带一张图，所以只给单部）。
+    多部同名：一部三行（片名 / 年份·类型·题材 / 一句简介），靠信息认片，
+    比几张海报更省屏。
+    """
     items = list(cands)[:limit]
+    single = len(items) == 1
     # 首行是消息标题，宿主按标题字号渲染，比正文窄：写短一点才不会自己折行
-    lines = [f"「{query}」{len(items)} 个同名作品，先定哪个"]
+    if single:
+        lines = [f"「{query}」1 个结果，是这部吗"]
+    else:
+        lines = [f"「{query}」{len(items)} 个同名作品，先定哪个"]
     for i, c in enumerate(items, 1):
         title = str(c.get("title") or c.get("meta_title") or "")
         lines.append(f"{i}. {_fit_width(title, head_w=_QQ_LINE_W - 4, tail_w=0)}")
         lines.append(f"{_QQ_INDENT}{_title_pick_bits(c)}")
-        brief = _soft_line(c.get("overview") or "", _QQ_META_W)
-        if brief:
-            lines.append(f"{_QQ_INDENT}{brief}")
-    lines.append("回序号，我按它去全站搜种子。")
-    lines.append("只想搜某个站，就在指令里带站名：收 片名 站名")
+        if not single:
+            brief = _soft_line(c.get("overview") or "", _QQ_META_W)
+            if brief:
+                lines.append(f"{_QQ_INDENT}{brief}")
+            continue
+        meta = _qq_meta_text(c)
+        if meta:
+            lines.append(f"{_QQ_INDENT}{meta}")
+        cast = _qq_cast_text(c, budget=_QQ_META_W - 6)
+        if cast:
+            lines.append(f"{_QQ_INDENT}主演 {cast}")
+        for ln in _qq_overview(c.get("overview"), max_lines=2):
+            lines.append(f"{_QQ_INDENT}{ln}")
+    if single:
+        lines.append("回 1 或「是」，我去全站搜种子。")
+        lines.append("只搜某站就带站名：收 片名 站名")
+        poster = str(items[0].get("poster_url") or "").strip()
+        if poster:
+            set_image(poster)
+    else:
+        lines.append("回序号，我按它去全站搜种子。")
+        lines.append("只搜某站就带站名：收 片名 站名")
     return "\n".join(lines)
 
 
@@ -1141,6 +1236,7 @@ def render_resources(
     show_site: bool = True,
     note: str = "",
     other_from: int | None = None,
+    hint: dict | None = None,
 ) -> str:
     """列资源：每条两行（「【序号】完整标题 + 站点」+「年份 · 集数 · 做种 · 规格 …」），分页。
 
@@ -1157,7 +1253,7 @@ def render_resources(
     if is_qq():
         return _render_resources_qq(
             query, rows, offset=offset, page_size=page_size, total=total, limit=limit,
-            show_site=show_site, note=note, other_from=other_from)
+            show_site=show_site, note=note, other_from=other_from, hint=hint)
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
     size = int(limit or page_size or page_limit())
@@ -1544,15 +1640,20 @@ def _qq_detail_text(r: dict, *, width: int = _QQ_META_W) -> str:
     return ""
 
 
-def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W) -> str:
+def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W,
+                   tag: str = "") -> str:
     """一条资源的标题行：``序号. 片名``，整行卡在 ``width`` 以内。
 
     三行制之后标题不用再和主演挤一行，能吃掉整行 35 宽（约 17 个汉字），
     以前只能放 32 宽、长片名一路省略到认不出。
+
+    ``tag`` 只在「一屏里混着动漫/剧集/电影」时才给：``1.【动漫】凡人修仙传…``。
+    同类只有一种时标签提到列表头，不占每条的标题宽度。
     """
     raw = str(r.get("display_title") or r.get("title") or "").strip()
     num = f"{idx}. "
-    return f"{num}{_fit_width(raw, head_w=width - _dw(num), tail_w=0)}"
+    prefix = f"【{tag}】" if tag else ""
+    return f"{num}{prefix}{_fit_width(raw, head_w=width - _dw(num) - _dw(prefix), tail_w=0)}"
 
 
 def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W) -> str:
@@ -1584,6 +1685,40 @@ def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W) -> str:
             out = f"{out} · {text}" if out else text
             used += add
     return out
+
+
+def _row_cat(r: dict, hint: dict | None = None) -> str:
+    """这一条资源是哪一类：``动漫`` / ``剧集`` / ``电影``（认不出就空着）。
+
+    站点给的 ``category`` 只有「电影/电视剧/未知」三档，动漫站在 MP 里也被
+    归成电视剧——光看它分不出《凡人修仙传》2020 动画和 2025 真人剧。所以：
+
+    1. 站点自己报了「动漫/动画」就用它；
+    2. 认片（或一次 TMDB 快查）知道这部是动画，且年份对得上 → 动漫；
+    3. 年份对不上（同名真人版）就退回站点分类，正好把两部区分开。
+
+    ``hint`` 形如 ``{"kind": "series", "is_anim": True, "year": "2020"}``。
+    """
+    raw = str(r.get("category") or "").strip()
+    h = hint or {}
+    year = row_year(r)
+    hint_year = str(h.get("year") or "")
+    same_year = not hint_year or not year or year == hint_year
+    anim = bool(h.get("is_anim")) and same_year
+    if any(k in raw for k in ("动漫", "动画", "番")):
+        return "动画电影" if "电影" in raw else "动漫"
+    if anim:
+        return "动画电影" if "电影" in raw else "动漫"
+    if "电影" in raw:
+        return "电影"
+    if "剧" in raw:
+        return "剧集"
+    kind = str(h.get("kind") or "")
+    if kind == "movie":
+        return "电影"
+    if kind == "series":
+        return "剧集"
+    return ""
 
 
 def _res_bits_qq(r: dict, *, show_site: bool = False) -> str:
@@ -1798,6 +1933,7 @@ def _render_resources_qq(
     show_site: bool = True,
     note: str = "",
     other_from: int | None = None,
+    hint: dict | None = None,
 ) -> str:
     """资源列表 QQ 版：一条**最多三行**——标题、参数、主演·规格。
 
@@ -1826,9 +1962,16 @@ def _render_resources_qq(
     sites.discard("")
     multi_site = bool(show_site and len(sites) > 1)
 
-    head = f"「{query}」{total} 条 · 做种降序"
+    # 分类：一屏里只有一种就在表头说一次（不占每条宽度）；混着多种才在
+    # 标题前挂【动漫】/【剧集】/【电影】——名字重复时靠它认。
+    cats = [_row_cat(r, hint) for r in items]
+    uniq = [c for c in dict.fromkeys(cats) if c]
+    uniform = bool(uniq) and len(uniq) == 1 and all(cats)
+    mixed = bool(uniq) and not uniform
+    cat_note = f" · {uniq[0]}" if uniform else ""
+    head = f"「{query}」{total} 条{cat_note} · 做种降序"
     if total > size:
-        head = f"「{query}」{total} 条 · 第 {first}-{last} 条 · 做种降序"
+        head = f"「{query}」{total} 条{cat_note} · 第 {first}-{last} 条 · 做种降序"
     lines = [head]
     if note:
         lines.append(note)
@@ -1837,7 +1980,8 @@ def _render_resources_qq(
             lines.append("—— 以下可能是同名其他作品 ——")
         r = all_rows[idx - 1]
         bits = _res_bits_qq(r, show_site=multi_site)
-        lines.append(_qq_title_line(idx, r))
+        tag = cats[idx - first] if mixed else ""
+        lines.append(_qq_title_line(idx, r, tag=tag))
         if bits:
             lines.append(f"{_QQ_INDENT}{bits}")
         detail = _qq_detail_text(r)

@@ -29,6 +29,8 @@ from .meta import poster_url as meta_poster_url
 from .meta import resolve as resolve_meta
 from .meta import search as search_meta
 from .meta import search_fast as search_meta_fast
+from .meta import card as meta_card
+from .meta import identify as meta_identify
 from .meta import air_dates as meta_air_dates
 from .meta import library_eps as meta_library_eps
 from .meta import library_movie as meta_library_movie
@@ -290,7 +292,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.42"
+    plugin_version = "1.10.43"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2339,6 +2341,8 @@ class PtSubscriber(_PluginBase):
             except Exception as exc:  # noqa: BLE001 - 远程入口不能把宿主拖崩
                 logger.warning(f"[{self.plugin_name}] 远程命令处理失败：{type(exc).__name__}: {exc}")
                 text = f"处理失败：{type(exc).__name__}: {str(exc)[:120]}"
+            # 必须在 _reply_scope 里发：图片/按钮挂在本次回复的线程上下文上，
+            # 出了 with 就已经还原了。
             self._remote_post(channel, source, user, text)
 
     def _remote_post(self, channel=None, source=None, user=None, text: str = "",
@@ -2357,6 +2361,8 @@ class PtSubscriber(_PluginBase):
         """
         if not text:
             return
+        # 图片和按钮一样挂在本次回复的线程上下文里（认片屏的单张海报）
+        image = remote_ui.take_image()
         markdown, button_ok = self._chan_caps(channel)
         style = self._reply_style(channel)
         qq = style == remote_ui.STYLE_QQ
@@ -2395,6 +2401,8 @@ class PtSubscriber(_PluginBase):
 
             kwargs = dict(channel=channel, source=source, userid=user, username=username,
                           title=head, text=body or None, save_history=False)
+            if image:
+                kwargs["image"] = image
             if rows:
                 try:
                     self.chain.post_message(_Message(buttons=rows, **kwargs))
@@ -2408,6 +2416,8 @@ class PtSubscriber(_PluginBase):
         try:
             kwargs = dict(channel=channel, source=source, userid=user, username=username,
                           title=head, text=body)
+            if image:
+                kwargs["image"] = image
             if rows:
                 try:
                     self.post_message(buttons=rows, **kwargs)
@@ -2911,6 +2921,13 @@ class PtSubscriber(_PluginBase):
                 # 题材 + 一句简介：同名作品光看年份分不清时，靠这两项认片
                 "genres": [str(g) for g in (it.get("genres") or []) if str(g or "").strip()],
                 "overview": str(it.get("overview") or ""),
+                # 认片屏单片卡用的：海报、评分、地区、主演、集数/时长
+                "poster_url": str(it.get("poster_url") or ""),
+                "rating": str(it.get("rating") or ""),
+                "country": str(it.get("country") or ""),
+                "cast": [str(x) for x in (it.get("cast") or []) if str(x or "").strip()],
+                "total_eps": int(it.get("total_eps") or 0) or int(it.get("eps") or 0),
+                "runtime": int(it.get("runtime") or 0),
             })
         return cands
 
@@ -2995,6 +3012,18 @@ class PtSubscriber(_PluginBase):
             # TMDB 没收录（新片、冷门、名字打错）：别把用户卡在认片上，直接搜
             return self._dl_search(name, intent, key,
                                    note="TMDB 没收录，直接按这个名字搜")
+        if len(cands) == 1 and remote_ui.is_qq():
+            # 只有一部时给「单片卡」：海报、评分、地区、集数、主演、两行简介。
+            # 多部时一条消息只能挂一张海报，挂谁都不对，保持三行信息流。
+            try:
+                extra = meta_card(cands[0].get("tmdb_id"),
+                                  cands[0].get("kind") or "series")
+            except Exception as exc:  # noqa: BLE001 - 详情只是加分项
+                logger.info(f"[{self.plugin_name}] 认片详情跳过：{type(exc).__name__}: {exc}")
+                extra = {}
+            for k, v in (extra or {}).items():
+                if v:
+                    cands[0][k] = v
         self._pending_dl[key] = {
             "stage": "tmdb", "name": name, "candidates": cands,
             "intent": intent, "at": self._now_ts(),
@@ -3012,6 +3041,10 @@ class PtSubscriber(_PluginBase):
         pending = self._pending_dl.get(key) or {}
         cands = pending.get("candidates") or []
         picks = remote_ui.pick_rows(addr, len(cands), multi=False)
+        if not picks and len(cands) == 1 and str(addr or "").strip() in (
+                "是", "对", "好", "嗯", "是的", "没错", "就是", "这个"):
+            # 只有一部时，「是 / 对 / 好」就是「第 1 部」，别逼用户改口说数字
+            picks = [1]
         if not picks:
             return f"序号无效（1 ~ {len(cands)}），回数字就行。"
         c = cands[picks[0] - 1]
@@ -3024,12 +3057,17 @@ class PtSubscriber(_PluginBase):
         intent = dict(pending.get("intent") or {})
         intent["kind"] = "movie" if str(c.get("kind") or "") == "movie" else "series"
         self._pending_dl.pop(key, None)
+        # 认准的这部是动画还是真人，直接带给资源列表当分类标签
+        tag_hint = {"kind": intent["kind"], "is_anim": bool(c.get("is_anim")),
+                    "year": str(c.get("year") or "")}
         return self._dl_search(name, intent, key, keywords=keywords,
-                               year_hint=str(c.get("year") or ""))
+                               year_hint=str(c.get("year") or ""),
+                               tag_hint=tag_hint)
 
     def _dl_search(self, name: str, intent: Dict[str, Any], key: str, *,
                    note: str = "", keywords: Optional[List[str]] = None,
-                   year_hint: str = "") -> str:
+                   year_hint: str = "",
+                   tag_hint: Optional[Dict[str, Any]] = None) -> str:
         """真正搜站点并渲染资源页。``keywords`` 给了就按顺序试，谁先出结果用谁。"""
         intent = dict(intent or {})
         extra, msg = self._resolve_sites_or_msg(intent.get("sites") or [])
@@ -3085,12 +3123,22 @@ class PtSubscriber(_PluginBase):
                     "想让它按计划一直帮你追，就发「订阅 %s」挂个订阅。" % name
                     + self._search_fail_reason(result))
 
+        # 分类标签的线索：认片带过来的最准；带站点直搜时补一次 TMDB 快查，
+        # 否则动漫在站点里只报「电视剧」，列表分不清动画和真人剧。
+        hint = dict(tag_hint or {})
+        if not hint and remote_ui.is_qq():
+            try:
+                hint = meta_identify(name, "movie" if intent.get("kind") == "movie"
+                                     else "series") or {}
+            except Exception as exc:  # noqa: BLE001 - 认不出就退回站点分类
+                logger.info(f"[{self.plugin_name}] 分类识别跳过：{type(exc).__name__}: {exc}")
+                hint = {}
         rows = passed
         self._pending_dl[key] = {"name": name, "token": result.get("token") or "",
                                  "rows": rows, "all_rows": rows, "offset": 0,
                                  "ep_start": intent.get("ep_start"),
                                  "kind": intent.get("kind") or "series",
-                                 "year": year, "note": note,
+                                 "year": year, "note": note, "hint": hint,
                                  "errors": len(result.get("errors") or []),
                                  "at": self._now_ts()}
         return self._dl_text(self._pending_dl[key], key)
@@ -3174,7 +3222,8 @@ class PtSubscriber(_PluginBase):
         text = remote_ui.render_resources(
             name, rows, offset=offset, page_size=size, total=len(rows),
             note=str(pending.get("note") or ""),
-            other_from=self._other_from(name, rows))
+            other_from=self._other_from(name, rows),
+            hint=pending.get("hint") or {})
         # QQ 正文一行只有 38 个半角，长提示会被手机折在「或」和「1,3」之间；
         # 这里直接按句子断开，两行都短，看着是「两条提示」而不是「折坏了的一行」。
         qq = remote_ui.is_qq()

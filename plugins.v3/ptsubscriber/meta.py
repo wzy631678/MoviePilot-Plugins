@@ -227,14 +227,16 @@ def _search_rows(name: str, kind: str, limit: int, *, with_detail: bool) -> list
                 # 原名：站点上很多种子只写英文/日文原名，中文名搜不到时拿它兜底
                 "original_title": detail.get("original_title") or "",
                 "year": detail.get("year") or "",
-                # 快查（QQ / 微信纯文本）不拼图片地址，前端候选列表仍要给海报
-                "poster_path": (detail.get("poster_path") or "") if with_detail else "",
-                "poster_url": poster_url(detail.get("poster_path")) if with_detail else "",
+                # QQ 认片屏也要海报：搜索结果自带 poster_path，不用再拉详情
+                "poster_path": detail.get("poster_path") or "",
+                "poster_url": poster_url(detail.get("poster_path")),
                 "total_eps": int(detail.get("total_eps") or 0),
                 "season_count": len(seasons),
                 "seasons": seasons,
                 "genres": detail.get("genres") or [],
                 "is_anim": bool(detail.get("is_anim")),
+                "rating": str(detail.get("rating") or ""),
+                "country": str(detail.get("country") or ""),
                 "overview": str(detail.get("overview") or ""),
             })
     # 完全同名优先；再让类型与当前选择一致（剧集/电影）的靠前；同类里旧作（经典正剧）在前
@@ -268,6 +270,38 @@ def _genre_names(ids: Any) -> list[str]:
     return out
 
 
+_COUNTRY_NAMES = {
+    "CN": "中国", "HK": "中国香港", "MO": "中国澳门", "TW": "中国台湾",
+    "JP": "日本", "KR": "韩国", "US": "美国", "GB": "英国", "CA": "加拿大",
+    "AU": "澳大利亚", "NZ": "新西兰", "FR": "法国", "DE": "德国", "IT": "意大利",
+    "ES": "西班牙", "RU": "俄罗斯", "IN": "印度", "TH": "泰国", "SG": "新加坡",
+    "MY": "马来西亚", "PH": "菲律宾", "VN": "越南", "ID": "印度尼西亚",
+    "TR": "土耳其", "PL": "波兰", "NL": "荷兰", "BE": "比利时", "CH": "瑞士",
+    "AT": "奥地利", "IE": "爱尔兰", "SE": "瑞典", "DK": "丹麦", "NO": "挪威",
+    "FI": "芬兰", "BR": "巴西", "MX": "墨西哥",
+}
+
+
+def _country_name(values: Any) -> str:
+    """TMDB 的 origin_country → 中文地区名（只取第一个认识的）。"""
+    if isinstance(values, str):
+        values = [values]
+    for code in values or []:
+        name = _COUNTRY_NAMES.get(str(code or "").upper())
+        if name:
+            return name
+    return ""
+
+
+def _rating_text(value: Any) -> str:
+    """TMDB 评分 → ``8.6``；没评分/0 分返回空串，别在卡片上写「评分 0.0」。"""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return ""
+    return f"{num:.1f}" if num > 0 else ""
+
+
 def _brief(row: dict) -> dict:
     """快查版详情：只用搜索结果自带的字段，一次详情请求都不发。
 
@@ -288,11 +322,14 @@ def _brief(row: dict) -> dict:
         "meta_title": title,
         "original_title": "" if original == title else original,
         "year": date[:4],
-        "poster_path": "",
+        # 搜索结果本身就有海报；带上它，认片屏才能直接给用户看图
+        "poster_path": str(raw.get("poster_path") or ""),
         "total_eps": 0,
         "season_eps": 0,
         "seasons": [],
         "genres": _genre_names(ids),
+        "rating": _rating_text(raw.get("vote_average")),
+        "country": _country_name(raw.get("origin_country")),
         "is_anim": anim,
         "overview": str(raw.get("overview") or ""),
     }
@@ -346,6 +383,8 @@ def _movie_details(tmdb_id: int) -> dict:
         "genres": genres,
         "is_anim": anim,
         "overview": str(data.get("overview") or ""),
+        "rating": _rating_text(data.get("vote_average")),
+        "country": _country_name(data.get("origin_country")),
     }
 
 
@@ -366,6 +405,8 @@ def _tv_details(tmdb_id: int, season: int | None) -> dict:
         "genres": genres,
         "is_anim": anim,
         "overview": str(data.get("overview") or ""),
+        "rating": _rating_text(data.get("vote_average")),
+        "country": _country_name(data.get("origin_country")),
     }
 
 
@@ -398,6 +439,87 @@ def _credits_names(kind: str, tmdb_id: Any, limit: int) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+_CARD_CACHE: dict[tuple, dict] = {}
+_IDENT_CACHE: dict[tuple, dict] = {}
+
+
+def card(tmdb_id: Any, kind: str = "series", cast_limit: int = 3) -> dict:
+    """认片屏的单片信息：评分、地区、集数/时长、主演、完整简介。
+
+    认片屏只有一部候选时才会调，一次 ``details(append_to_response="credits")``
+    把要的全拿回来（评分、国家、集数、演员都在同一个响应里），不再分两次请求。
+    失败返回空字典，认片屏退回快查里那点信息。
+    """
+    try:
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return {}
+    key = ("movie" if str(kind) == "movie" else "series", tid, int(cast_limit))
+    hit = _CARD_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
+    try:
+        if str(kind) == "movie":
+            from app.modules.themoviedb.tmdbv3api import Movie as _Obj
+        else:
+            from app.modules.themoviedb.tmdbv3api import TV as _Obj
+        data = _Obj().details(tid, append_to_response="credits") or {}
+    except Exception as exc:  # noqa: BLE001 - 卡片是加分项，不能拖垮认片
+        logger.warning(f"[PtSubscriber] TMDB 认片详情失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return {}
+    names: list[str] = []
+    for row in ((data.get("credits") or {}).get("cast") or []):
+        name = str((row or {}).get("name") or "").strip()
+        if name:
+            names.append(name)
+        if len(names) >= int(cast_limit):
+            break
+    out: dict[str, Any] = {
+        "rating": _rating_text(data.get("vote_average")),
+        "country": _country_name(data.get("origin_country")),
+        "cast": names,
+        "overview": str(data.get("overview") or ""),
+    }
+    if str(kind) == "movie":
+        out["total_eps"] = 1
+        out["runtime"] = int(data.get("runtime") or 0)
+    else:
+        out["total_eps"] = int(data.get("number_of_episodes") or 0)
+    _CARD_CACHE[key] = out
+    return dict(out)
+
+
+def identify(name: str, kind: str = "series") -> dict:
+    """不带站点直搜时，用一次 TMDB 快查判断「这部是动画还是真人」。
+
+    站点给的分类只有电影/电视剧，动漫在 MP 里也算电视剧；没有这一步，
+    列表里就会把动画标成剧集。只取搜索结果里最像的第一条，按名字缓存，
+    同一部反复搜也只用查一次。查不到返回空字典——列表退回站点分类。
+    """
+    title = str(name or "").strip()
+    if not title:
+        return {}
+    key = (_norm_title(title), "movie" if str(kind) == "movie" else "series")
+    hit = _IDENT_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
+    out: dict[str, Any] = {}
+    try:
+        rows = search_fast(title, kind, limit=3) or []
+    except Exception:  # noqa: BLE001
+        rows = []
+    if rows:
+        top = rows[0]
+        out = {
+            "kind": str(top.get("kind") or ""),
+            "is_anim": bool(top.get("is_anim")),
+            "year": str(top.get("year") or ""),
+            "title": str(top.get("meta_title") or title),
+        }
+    _IDENT_CACHE[key] = out
+    return dict(out)
 
 
 def _pick_cast_row(cands: list, title: str, year: str):
