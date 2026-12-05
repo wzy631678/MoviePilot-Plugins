@@ -260,8 +260,8 @@ def _name_tier(core: str, title: str) -> int:
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
-    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，一条说全最省事：「订阅 天下第一 观众 1080P 周一5:30」（片名/站点/清晰度/周期顺序随意）；也可以只发「订阅 天才女友」先列同名作品，回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；「查资源 仙逆 馒头 1080P」只搜一轮直接下，不建订阅。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.32"
+    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，一条说全最省事：「订阅 天下第一 观众 1080P 周一5:30」（片名/站点/清晰度/周期顺序随意），口语「收 天下第一 织梦」等价（站点裸写在片尾也认）；也可以只发「订阅 天才女友」先列同名作品，回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；「查资源 仙逆 馒头 1080P」只搜一轮直接下，不建订阅。只接管收/订阅/找资源/查资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
+    plugin_version = "1.10.33"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2417,9 +2417,16 @@ class PtSubscriber(_PluginBase):
         cands = self._brief_candidates(items, name, want_kind)
 
         if not cands:
-            sub = self._remote_create(name, want_kind, None, opts)
-            return ("TMDB 没找到同名作品，已直接建订阅「%s」（按%s）。\n%s"
-                    % (name, self._kind_label(want_kind), self._remote_confirmed(sub, opts)))
+            # TMDB 没收录也别把用户卡在这儿：订阅先挂上，紧接着按资源名直接搜站点。
+            # 名字打错（「天一第一」→「天下第一」）时站点也搜不到，再把怎么救写清楚。
+            head = ("TMDB 没收录「%s」，不等它了——直接按资源名去站点搜（按%s）。"
+                    % (name, self._kind_label(want_kind)))
+            body = self._create_with_preview(
+                name, want_kind, None, opts, key,
+                miss_hint=("名字打错是最常见的原因（比如「天一第一」其实是「天下第一」）："
+                           "再发一次「收 正确片名」就行；也可以把完整种子名发我——"
+                           "「找资源 完整种子名」，我按资源名搜，不经过 TMDB。"))
+            return head + "\n" + body
         # 只认出一部、且用户没带任何参数时，也走「选集数/站点/刷新时间」那一屏：
         # 订阅本来就要定这些，别替用户默默按默认建。
         if len(cands) == 1 and not self._has_explicit_opts(opts):
@@ -2857,12 +2864,14 @@ class PtSubscriber(_PluginBase):
 
     def _create_with_preview(self, name: str, kind: str, tmdb_id: Optional[int],
                              opts: Optional[Dict[str, Any]] = None,
-                             key: str = "") -> str:
+                             key: str = "", miss_hint: str = "") -> str:
         """建订阅 + 顺手先搜一轮，把能下的资源摆出来给用户挑（回序号才下）。
 
         用户的原话是「提前把需要的查找完给我资源选择，我再告诉它要哪个」，
         所以这里不等计划到点：订阅先落库（不丢），紧接着同步搜一轮，
         把结果按做种数排好列出来；回序号就下那条，回「不用」就只挂着订阅。
+
+        ``miss_hint``：一条都没搜到时追加的补救提示（TMDB 没收录、名字可能打错时用）。
         """
         opts = dict(opts or {})
         run_now = bool(opts.pop("run_now", False))
@@ -2874,7 +2883,10 @@ class PtSubscriber(_PluginBase):
             return text + "\n\n" + preview
         if run_now:
             text += "\n" + self._run_sub_bg(str(sub.get("id") or ""))
-        return text + ("\n\n" + preview if preview else "")
+        text += "\n\n" + preview if preview else ""
+        if miss_hint:
+            text += "\n" + miss_hint
+        return text
 
     def _preview_resources(self, sub: dict, opts: Optional[Dict[str, Any]] = None,
                            key: str = "") -> Tuple[str, bool]:
