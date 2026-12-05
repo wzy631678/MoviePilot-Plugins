@@ -202,6 +202,16 @@ _PURE_PATTERN = (
 _PURE_SUFFIX_RE = re.compile(r"^(?:" + _PURE_PATTERN + r")$", re.I)
 _PURE_HEAD_RE = re.compile(r"^(?:" + _PURE_PATTERN + r")", re.I)
 _FOREIGN_WORDS = re.compile(r"[剑楼传记录史志侠之篇外传前传后传上下部]|又名|别名")
+# 只认这些「版本词」当尾巴。以前是「任意 1-4 个汉字都吞掉」，
+# 结果《天下第一拳》《天下第一情》都被判成同一部，列表里混着排、分隔线也画错。
+_PURE_CJK_WORDS = tuple(sorted((
+    "国语配音", "中文字幕", "特效字幕", "简繁字幕", "双语字幕", "导演剪辑版",
+    "国语中字", "简繁中字", "国配", "国语", "粤语", "中字", "字幕", "简繁",
+    "简中", "繁中", "双语", "无字", "生肉", "合集", "完结", "修复版", "重制版",
+    "加长版", "未删减", "收藏版", "典藏版", "高清", "超清", "蓝光", "原盘",
+    "内封", "内嵌", "无水印", "带评论", "含花絮", "国语版", "粤语版", "普通话",
+    "英语", "日语", "韩语", "泰语",
+), key=len, reverse=True))
 
 
 def _norm_name(s: str) -> str:
@@ -225,15 +235,16 @@ def _is_pure_suffix(rest: str) -> bool:
         return True
     if _FOREIGN_WORDS.search(rest):
         return False
-    # 逐个吞噬「版本词 / 短中文词」，能全部吞掉就是纯封装尾巴
+    # 再逐个吞噬已知版本词，能全部吞掉才算纯封装尾巴。
+    # 这里必须用白名单：任意中文都吞会把「拳」「情」「丑」这类异名吃掉。
     while rest:
         m = _PURE_HEAD_RE.match(rest)
         if m and m.end() > 0:
             rest = rest[m.end():]
             continue
-        m2 = re.match(r"[\u4e00-\u9fff]{1,4}", rest)
-        if m2 and not _FOREIGN_WORDS.search(m2.group(0)):
-            rest = rest[m2.end():]
+        hit = next((w for w in _PURE_CJK_WORDS if rest.startswith(w)), None)
+        if hit:
+            rest = rest[len(hit):]
             continue
         return False
     return True
@@ -276,7 +287,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条第二行带年份、集数、做种/下载、清晰度编码、体积、字幕（中字/特效/国配）和压制组，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.35"
+    plugin_version = "1.10.36"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90

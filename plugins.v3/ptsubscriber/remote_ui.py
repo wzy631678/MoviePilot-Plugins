@@ -720,13 +720,25 @@ def row_episode_text(r: dict) -> str:
 
 
 def row_subs(r: dict) -> str:
-    """字幕标记：特效 / 中字 / 无字（选片时最影响观感的一项）。"""
+    """字幕标记：特效 / 中字 / 无字（选片时最影响观感的一项）。
+
+    先信 MP 解析出来的 attrs；站点解析没给出时再退到标题/简介里看关键词——
+    真实标题里「简繁字幕」「国语 带评论 简繁字幕」这类写法很常见，
+    漏掉就等于让用户在两条几乎一样的种子里瞎猜。
+    """
     attrs = r.get("attrs") or {}
     if attrs.get("specsub"):
         return "特效字幕"
     if attrs.get("cnsub"):
         return "中字"
-    if attrs.get("nosub") and not attrs.get("cnsub"):
+    if attrs.get("nosub"):
+        return "无字"
+    hay = f"{r.get('title') or ''} {r.get('description') or ''}"
+    if re.search(r"特效字幕|特效\s*字幕", hay):
+        return "特效字幕"
+    if re.search(r"简繁|简中|繁中|中字|中文字幕|简英|双语字幕|CHS|CHT", hay, re.I):
+        return "中字"
+    if re.search(r"无字|生肉|NoSub", hay, re.I):
         return "无字"
     return ""
 
