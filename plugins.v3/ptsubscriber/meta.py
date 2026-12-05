@@ -244,6 +244,28 @@ def _search_rows(name: str, kind: str, limit: int, *, with_detail: bool) -> list
     return out
 
 
+# TMDB 题材 id → 中文名（只用于 QQ 候选列表里的一行说明，不追求全）
+_GENRE_NAMES = {
+    12: "冒险", 14: "奇幻", 16: "动画", 18: "剧情", 27: "恐怖", 28: "动作",
+    35: "喜剧", 36: "历史", 37: "西部", 53: "惊悚", 80: "犯罪", 99: "纪录",
+    878: "科幻", 9648: "悬疑", 10402: "音乐", 10749: "爱情", 10751: "家庭",
+    10752: "战争", 10759: "动作冒险", 10765: "科幻奇幻", 10768: "战争政治",
+}
+
+
+def _genre_names(ids: Any) -> list[str]:
+    """genre_ids → 中文题材名（认不出的 id 直接跳过）。"""
+    out: list[str] = []
+    for gid in ids or []:
+        try:
+            name = _GENRE_NAMES.get(int(gid))
+        except (TypeError, ValueError):
+            continue
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 def _brief(row: dict) -> dict:
     """快查版详情：只用搜索结果自带的字段，一次详情请求都不发。
 
@@ -266,7 +288,7 @@ def _brief(row: dict) -> dict:
         "total_eps": 0,
         "season_eps": 0,
         "seasons": [],
-        "genres": [],
+        "genres": _genre_names(ids),
         "is_anim": anim,
         "overview": str(raw.get("overview") or ""),
     }

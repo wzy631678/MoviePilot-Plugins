@@ -43,13 +43,22 @@ _ALIAS = {
 _NOW_WORDS = ("立即", "马上", "现在", "立刻", "现在就", "直接下")
 _YES_WORDS = ("确定", "确认", "就这个", "就这样", "默认", "都行", "可以", "ok")
 
-# 「收 片名」最省事，但「收」也最容易撞日常词：收到 / 收藏 / 收拾…
-# 这些整词直接不认领，让宿主当普通聊天处理，免得把闲聊变成订阅。
+# 「收 片名」「查 片名」最省事，但这两个字最容易撞日常词：
+# 收到 / 收藏 / 收拾、查快递 / 查话费…
+# 这些整词直接不认领，让宿主当普通聊天处理，免得把闲聊变成找资源。
 _DAILY_COLLECT = {
     "收到", "收藏", "收拾", "收费", "收钱", "收货", "收件", "收工", "收尾", "收据",
     "收银", "收视", "收容", "收敛", "收入", "收益", "收养", "收买", "收成", "收取",
     "收摊", "收车", "收网", "收线", "收声", "收手", "收口", "收尸", "收留", "收编",
     "收缴", "收集", "收获", "收心", "收山", "收兵", "收场", "收账", "收款", "收寄",
+}
+
+# 「查 XXX」同理会撞日常查询：查快递 / 查话费 / 查余额…（只比对「查」后面开头两个字）
+_DAILY_CHECK = {
+    "快递", "话费", "余额", "流量", "账单", "物流", "航班", "车次", "违章", "医保",
+    "社保", "公积金", "发票", "工资", "成绩", "分数", "天气", "气温", "限行", "油价",
+    "汇率", "股价", "基金", "彩票", "字典", "单词", "地图", "路线", "监控", "日志",
+    "记录", "资料", "电话", "地址", "身份", "户口", "学历", "证件", "体检", "报告",
 }
 
 # 分辨率口语 → 规则里的规范值（4k / 1080p / 720p / 480p）
@@ -83,6 +92,9 @@ def _looks_like_option(token: str) -> bool:
     if not t:
         return False
     if re.fullmatch(r"\d{1,3}", t):
+        return True
+    # 四位年份（2005 / 1983）也当参数：同名作品靠年份区分
+    if re.fullmatch(r"(?:19|20)\d{2}", t):
         return True
     if re.fullmatch(r"\d{1,3}\s*[-~—到]\s*\d{1,3}\s*[集话話]?", t):
         return True
@@ -164,7 +176,7 @@ def parse_intent(text: str, site_names: Iterable[str] | None = None) -> dict[str
         "name": "", "pick": None, "pick_end": None, "ep_start": None, "ep_end": None,
         "sites": [], "run_now": False, "schedule_mode": None, "schedule_time": None,
         "schedule_interval": None, "schedule_weekday": None, "season": None,
-        "kind": None, "resolution": None, "list_sites": False, "extra": raw,
+        "kind": None, "resolution": None, "year": None, "list_sites": False, "extra": raw,
     }
     if not raw:
         return out
@@ -201,7 +213,7 @@ def parse_intent(text: str, site_names: Iterable[str] | None = None) -> dict[str
             continue
         # 动词不是片名的一部分
         if tok in ("订阅", "下载", "搜索", "找", "找一下", "帮我", "添加", "来", "开始",
-                   "查资源", "查片", "搜一下", "找资源",
+                   "查资源", "查片", "搜一下", "找资源", "查询", "查一下", "查",
                    "收", "收录", "收一下", "追剧", "追番", "订上"):
             continue
 
@@ -297,11 +309,19 @@ def parse_intent(text: str, site_names: Iterable[str] | None = None) -> dict[str
         if tok in ("剧集", "剧", "series", "tv"):
             out["kind"] = "series"
             continue
+        # 四位年份：同名作品（天下第一 2005 / 1983）靠它区分，不当清晰度忽略。
+        # 片名本身叫《2012》《2046》这种，出现在片名之前时仍按片名处理。
+        if name_parts and re.fullmatch(r"(?:19|20)\d{2}", tok):
+            out["year"] = tok
+            continue
         if re.fullmatch(r"\d{1,4}", tok):
-            # 开头的裸数字当「选第几个」；出现在片名后面就当清晰度忽略（1080 之类）
-            if not name_parts and out.get("pick") is None:
+            # 开头的裸数字当「选第几个」；三位以上的（2012 这种片名）还是当片名
+            if not name_parts and out.get("pick") is None and len(tok) <= 2:
                 out["pick"] = int(tok)
                 out["pick_end"] = int(tok)
+                continue
+            if not name_parts and len(tok) > 2:
+                name_parts.append(tok)
             continue
         # 裸站名：「观众」「馒头」「馒头,岛」这些和站点清单对得上、又不是片名时当站点
         if site_norm and name_parts:
@@ -318,6 +338,12 @@ def parse_intent(text: str, site_names: Iterable[str] | None = None) -> dict[str
         name_parts = maybe_sites
 
     out["name"] = _clean(" ".join(name_parts))
+    # 「天下第一(2005)」这种把年份写在括号里的：抠出来当年份，片名保持干净（站点搜索用）
+    if not out.get("year"):
+        m = re.search(r"\(\s*((?:19|20)\d{2})\s*\)", out["name"])
+        if m:
+            out["year"] = m.group(1)
+            out["name"] = _clean(re.sub(r"\(\s*(?:19|20)\d{2}\s*\)", "", out["name"]))
     return out
 
 
@@ -518,26 +544,30 @@ def render_opts_state(
 def render_no_choice(key: str = "sub") -> str:
     """没有进行中的选择时的提示。"""
     if key == "dl":
-        return "没有待选资源。先发「找资源 片名」，我列资源给你选。"
+        return "没有待选资源。先发「收 片名」，我列资源给你选。"
     return "没有进行中的选择。先发「订阅 片名」，我列同名作品给你选。"
 
 
 def render_intent_hint(kind: str) -> str:
-    """用户只发了动词（订阅 / 找资源）没带片名时怎么用。"""
+    """用户只发了动词（收 / 查 / 订阅）没带片名时怎么用。"""
     if kind == "find":
-        return ("用法：查资源 片名 站点 清晰度 —— 列资源后回序号直接下，不建订阅。\n"
-                "例：查资源 天下第一 观众 / 查资源 仙逆 馒头 1080P")
+        return ("用法：收 片名 站点 清晰度 —— 列资源后回序号直接下，不挂订阅。\n"
+                "例：收 天下第一 织梦 / 查资源 仙逆 馒头 1080P")
     return ("用法：订阅 片名 站点 清晰度 周期 —— 一条说全，最省事。\n"
             "例：订阅 天下第一 观众 1080P 周一5:30\n"
-            "口语版：收 天下第一 剧 站点观众")
+            "只想下这一次就别订阅，直接发「收 天下第一 织梦」")
 
 
 def split_intent(text: str) -> tuple[str, str]:
-    """识别「订阅 X」「找资源 X」这类自然语言入口，返回 (类型, 片名)。
+    """识别「订阅 X」「收 X」「查 X」这类自然语言入口，返回 (类型, 片名)。
 
-    类型：sub（建订阅）/ find（只找资源）/ 空串（不是本插件的入口）。
+    类型：sub（建订阅追更）/ find（只找资源、回序号直接下载）/ 空串（不是本插件入口）。
     用户在 QQ 里不带斜杠发消息时，宿主的原生交互链会抢先吃掉，
     插件要靠这个函数把「订阅 XXX」这类句子认出来并接管。
+
+    「收 / 查」一律算 **找资源直接下**：用户说「收 天下第一 织梦」的本意是
+    「去织梦找这部，列出来我挑一个下」，不是「挂一条每天追更的订阅」。
+    要订阅请说「订阅 / 追剧 / 追番」；找资源那一屏回「订阅」也能转成追更。
     """
     s = _clean(text).strip()
     if not s:
@@ -548,8 +578,19 @@ def split_intent(text: str) -> tuple[str, str]:
     # 先去掉可能的命令前缀和礼貌词
     s = re.sub(r"^/\s*[A-Za-z]+\s*", "", s).strip()
     s = re.sub(r"^(?:帮我|帮忙|麻烦|请|给我|我要|我想|想)\s*", "", s).strip()
-    # 「收 片名」= 订阅：口语最常用，先处理（要挡掉收到/收藏这类日常词）
-    for verb in ("收一下", "收录", "收"):
+    # 先把长动词认完（「查资源」「找资源」「直接下载」），否则会被下面的单字「查」截胡
+    for verbs, kind in (
+        (("找一下资源", "搜索资源", "找资源", "找片", "查一下资源", "查资源", "查片"),
+         "find"),
+        (("直接下载", "直接下", "下载这个", "只下载"), "find"),
+        (("添加订阅", "订阅", "追剧", "追番", "追更", "订上"), "sub"),
+    ):
+        for verb in verbs:
+            if s.startswith(verb):
+                rest = s[len(verb):].strip(" ,，、:：")
+                return kind, rest
+    # 「收 片名」「查 片名」= 找资源直接下（要挡掉收到/收藏、查快递这类日常词）
+    for verb in ("收一下", "收录", "收", "查一下", "查询", "查", "搜一下", "搜片"):
         if not s.startswith(verb):
             continue
         if verb == "收" and s[:2] in _DAILY_COLLECT:
@@ -558,21 +599,13 @@ def split_intent(text: str) -> tuple[str, str]:
             return "", ""
         rest = s[len(verb):].strip(" ,，、:：")
         if not rest:
-            return "sub", ""
-        # 片名至少两个字；「收了」「收好」是聊天，不是下单
+            return "find", ""
+        # 片名至少两个字；「收了」「收好」「查了」是聊天，不是下单
         if len(rest) < 2 or rest in ("了", "到", "好", "吧", "过", "起", "下", "个"):
             return "", ""
-        return "sub", rest
-    for verbs, kind in (
-        (("找资源", "找片", "搜资源", "找一下资源", "搜索资源",
-          "查资源", "查片", "查一下资源"), "find"),
-        (("直接下载", "直接下", "下载这个", "只下载"), "find"),
-        (("订阅", "追剧", "追番", "追更", "添加订阅", "订上"), "sub"),
-    ):
-        for verb in verbs:
-            if s.startswith(verb):
-                rest = s[len(verb):].strip(" ,，、:：")
-                return kind, rest
+        if verb in ("查", "查一下", "查询") and rest[:2] in _DAILY_CHECK:
+            return "", ""
+        return "find", rest
     return "", ""
 
 
@@ -613,10 +646,11 @@ def render_candidates(
     limit: int = MAX_CANDIDATES,
     with_hint: bool = True,
 ) -> str:
-    """列候选：每部一行（标题 · 年份 · 剧集/电影 · 集数），末尾给下一步指令。
+    """列候选：每部两行（标题 · 年份 · 类型 · 集数 · 题材 + 一句简介），末尾给下一步。
 
-    刻意不带 TMDB 简介：手机聊天里一堆截断的简介只会刷屏，用户扫一眼标题
-    + 年份 + 类型就能选出要的那部。
+    同名作品光看「年份 + 剧集」经常还是分不清（《天下第一》1997/2002/2005
+    三部剧、1983/2021 两部电影），所以每部再补一行：题材 + 简介开头 30 来字。
+    简介只取一行、超长截断，5 部最多多占 5 行，不至于刷屏。
     """
     items = list(cands)[:limit]
     lines = [f"「{query}」找到 {len(items)} 个同名作品，回序号选："]
@@ -628,8 +662,15 @@ def render_candidates(
         eps = int(c.get("eps") or c.get("total_eps") or 0)
         if str(c.get("kind")) != "movie" and eps:
             bits.append(f"{eps}集")
+        genres = [str(g).strip() for g in (c.get("genres") or []) if str(g).strip()][:2]
+        if genres:
+            bits.append("/".join(genres))
         title = c.get("title") or c.get("meta_title") or ""
         lines.append(f"【{i}】{title}（{' · '.join(bits)}）")
+        # 认片的关键细节：一句简介（没有就跳过，不留空行）
+        brief = _short(c.get("overview") or c.get("description") or "", 36)
+        if brief:
+            lines.append(f"· {brief}")
     if with_hint:
         lines.append("回序号选（如 1；也能一条说全：从5集 / 站点馒头 / 每天3:00）")
     return "\n".join(lines)
@@ -641,6 +682,74 @@ _UI_SOURCE = {"webdl": "WEB-DL", "bluray": "BluRay", "remux": "REMUX",
               "hdtv": "HDTV", "dvd": "DVD", "tc": "枪版"}
 # 官组/官方发布词（与 rules.GROUP_RE 一致），用于判定「官种免费」
 _GROUP_UI_RE = re.compile(r"官组|官方|原组|\bgz\b|\bwiki\b|\bcmct\b|\bfrds\b", re.I)
+
+_YEAR_TEXT_RE = re.compile(r"(?:19|20)\d{2}")
+_EP_PACK_RE = re.compile(r"(?:全|共)\s*(\d{1,4})\s*[集话話]")
+_GROUP_TAIL_RE = re.compile(r"[-@]([A-Za-z][A-Za-z0-9@._]{1,13})$")
+_GROUP_NOISE = {
+    "1080p", "720p", "2160p", "480p", "4k", "uhd", "web", "webdl", "webrip", "dl",
+    "hdtv", "bluray", "bdrip", "remux", "x264", "x265", "h264", "h265", "hevc",
+    "avc", "aac", "ddp", "dts", "hdr", "dv", "chs", "cht", "gb", "big", "mkv", "mp4",
+}
+
+
+def row_year(r: dict) -> str:
+    """资源年份：优先结构化字段，其次从标题/简介里捞 19xx / 20xx。
+
+    PT 标题里年份是区分「同名不同版」最可靠的字段（天下第一 2005 剧集 vs
+    1983 电影），而且标题被掐中间显示时年份常常正好被掐掉，所以单独抠出来。
+    """
+    year = str(r.get("year") or "").strip()
+    if re.fullmatch(r"(?:19|20)\d{2}", year):
+        return year
+    hay = f"{r.get('title') or ''} {r.get('description') or ''}"
+    m = _YEAR_TEXT_RE.search(hay)
+    return m.group(0) if m else ""
+
+
+def row_episode_text(r: dict) -> str:
+    """「第5集」/「全35集」：单集优先，其次是标题里的合集包写法。"""
+    ep = r.get("episode")
+    if ep:
+        try:
+            return f"第{int(ep)}集"
+        except (TypeError, ValueError):
+            pass
+    m = _EP_PACK_RE.search(str(r.get("title") or ""))
+    return f"全{m.group(1)}集" if m else ""
+
+
+def row_subs(r: dict) -> str:
+    """字幕标记：特效 / 中字 / 无字（选片时最影响观感的一项）。"""
+    attrs = r.get("attrs") or {}
+    if attrs.get("specsub"):
+        return "特效字幕"
+    if attrs.get("cnsub"):
+        return "中字"
+    if attrs.get("nosub") and not attrs.get("cnsub"):
+        return "无字"
+    return ""
+
+
+def row_audio(r: dict) -> str:
+    """音轨语言：国配 / 粤语（有就带一句，没有不占位）。"""
+    hay = f"{r.get('title') or ''} {r.get('description') or ''}"
+    if re.search(r"国语|国配|普通话|国语配音", hay):
+        return "国配"
+    if re.search(r"粤语", hay):
+        return "粤语"
+    return ""
+
+
+def row_group(r: dict) -> str:
+    """压制组/发布组：标题末尾的 -FRDS / -CHD 这类，认组的人一眼就知道质量。"""
+    m = _GROUP_TAIL_RE.search(str(r.get("title") or "").strip())
+    if not m:
+        return ""
+    name = m.group(1).strip("@._")
+    if not name or name.lower() in _GROUP_NOISE or len(name) < 2:
+        return ""
+    return name
 
 
 def _is_official(r: dict) -> bool:
@@ -674,16 +783,28 @@ def _attrs_spec(r: dict) -> str:
 
 
 def _res_meta(r: dict, show_site: bool = True) -> str:
-    """一行的副信息：站点 · 做种 · 下载 · 清晰度/编码 · 体积 · 标记。
+    """一行的副信息：站点 · 年份 · 集数 · 做种/下载 · 字幕 · 规格 · 体积 · 标记。
+
+    顺序按「挑片时眼睛怎么走」排：
+
+    1. 年份 / 集数 / 字幕——**认片**用：同名作品（天下第一 2005 / 1983）光看
+       被掐过的标题分不清，这几个字最靠前，回数字前能对一眼；
+    2. 做种 / 下载——**下不下得动**；
+    3. 清晰度/编码/来源/体积/压制组——**什么货**；
+    4. 免费 / H&R / 促销——**划不划算**。
 
     站点名由调用方决定放哪（默认放参数行首，见 ``render_resources`` 里把站点
-    提到标题行时传 ``show_site=False``）；做种、下载人数放最前，扫一眼就能判断
-    「这条快不快、要不要下」；清晰度/编码（x264/x265/WEB-DL）、体积、免费标记
-    跟在后面，不抢眼。
+    提到标题行时传 ``show_site=False``）。
     """
     bits: list[str] = []
     if show_site and (r.get("site") or r.get("domain")):
         bits.append(str(r.get("site") or r.get("domain")))
+    year = row_year(r)
+    if year:
+        bits.append(year)
+    ep = row_episode_text(r)
+    if ep:
+        bits.append(ep)
     seed = r.get("seeders")
     if seed is not None:
         bits.append(f"做种 {seed}")
@@ -692,6 +813,12 @@ def _res_meta(r: dict, show_site: bool = True) -> str:
         bits.append(f"下载 {peers}")
     # 「完成 xxx」不再显示：它对「下不下得动」没有参考价值，却要占十来个字，
     # 留着会把参数行挤成两行。做种/下载两个数已经够判断资源热不热。
+    subs = row_subs(r)
+    if subs:
+        bits.append(subs)
+    audio = row_audio(r)
+    if audio:
+        bits.append(audio)
     spec = _attrs_spec(r)
     if not spec:
         # 老数据没有 attrs 时退回顶层 resolution 兜底
@@ -707,9 +834,9 @@ def _res_meta(r: dict, show_site: bool = True) -> str:
             bits.append(f"{v / 1024:.1f}T" if v >= 1024 else f"{v:.1f}G")
         except (TypeError, ValueError):
             pass
-    ep = r.get("episode")
-    if ep:
-        bits.append(f"第{ep}集")
+    group = row_group(r)
+    if group:
+        bits.append(group)
     if r.get("free") or "FREE" in (r.get("badges") or []):
         # 官种免费用下划线字符包住「官种免费」：QQ 里真正的 markdown 下划线
         # （__x__）会被 QQBot._escape_markdown 转义成字面双下划线，所以这里用
@@ -735,11 +862,16 @@ def render_resources(
     total: int | None = None,
     limit: int | None = None,
     show_site: bool = True,
+    note: str = "",
+    other_from: int | None = None,
 ) -> str:
-    """列资源：每条两行（「【序号】完整标题」+「站点 · 做种 · 下载 …」），分页展示。
+    """列资源：每条两行（「【序号】完整标题 + 站点」+「年份 · 集数 · 做种 · 规格 …」），分页。
 
     行数上限只是「一屏显示多少条」，不是搜到多少条；超出部分用「下一页」翻。
-    排序由上层 `_rank_rows` 决定（名称精准命中优先，再按做种从多到少）。
+    排序由上层 `_rank_rows` 决定（名称精准命中优先，再按免费/做种）。
+
+    ``note``：头部补充说明（例如「同名作品混着，可带年份缩小范围」）。
+    ``other_from``：从第几条开始是「标题对不上片名的其他作品」，在那里插一条分隔。
     """
     all_rows = list(rows)
     total = len(all_rows) if total is None else int(total)
@@ -758,13 +890,17 @@ def render_resources(
     else:
         head = f"「{query}」共 {total} 条（做种降序）"
     lines = [head]
+    if note:
+        lines.append(note)
     for idx in range(first, last + 1):
+        if other_from and idx == other_from and other_from > first:
+            lines.append("—— 以下标题对不上片名，可能是同名其他作品，认准再回序号 ——")
         r = all_rows[idx - 1]
         title = str(r.get("display_title") or r.get("title") or "").strip()
         site = str(r.get("site") or r.get("domain") or "").strip()
         # 标题行 = 「【序号】完整标题 + 站点名」：站点从参数行提到标题行，
         # 资源名和站点在同一行里对照，一眼看出「这条是哪个站的」；
-        # 参数行只留做种/下载/规格/体积/免费标记（show_site=False）。
+        # 参数行只留年份/集数/做种/规格/体积/标记（show_site=False）。
         meta = _res_meta(r, show_site=False if (show_site and site) else show_site)
         t = _fit_title(title)
         if show_site and site:
@@ -817,14 +953,18 @@ def render_sub_created(sub: dict, **extra: Any) -> str:
 def render_help() -> str:
     """第一次用或发错时的用法速查（尽量短）。"""
     return "\n".join([
-        "【定时订阅下载】",
+        "【找资源 · 直接下载】",
+        "收 片名 站点 —— 列资源，回 [1] 就下这条：[1-3] 下多条，不挂订阅",
+        "例：收 天下第一 织梦 / 查资源 仙逆 馒头 1080P",
+        "同名作品混在一起就带年份：收 天下第一 2005 织梦",
+        "每条资源第二行带年份/集数/做种/规格/体积/字幕，按序号挑不会挑错",
+        "【定时订阅追更】",
         "订阅 片名 站点 清晰度 周期 —— 一条说全：订阅 天下第一 观众 1080P 周一5:30",
-        "收 片名 电影/剧 —— 和订阅同义，口语省事：收 流浪地球2 电影 站点馒头",
         "建好订阅会先搜一轮，把能下的资源列出来：回 [1] 就下这条，回「不用」只挂着订阅",
         "列完候选回 [1] [从5集] [站点馒头] [每天3:00] —— 方括号可有可无",
-        "查资源 片名 站点 清晰度 —— 只列资源不下订阅，回 [1] 或 [1-3] 直接下",
+        "找资源那一屏回「订阅」＝把这部改成定时追更",
         "TMDB 没收录也能用：带上站点（收 天下第一 织梦）就按资源名搜，不靠 TMDB",
-        "一屏 8 条，排序：免费 → 同站上次的习惯 → 做种从多到少",
+        "排序：免费 → 同站上次的习惯 → 做种从多到少",
         "/ptlist 看订阅进度；/ptsub help 看这条",
     ])
 

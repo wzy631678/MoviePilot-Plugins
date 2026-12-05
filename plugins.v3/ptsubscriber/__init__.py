@@ -239,6 +239,21 @@ def _is_pure_suffix(rest: str) -> bool:
     return True
 
 
+def _rest_is_same(rest: str) -> bool:
+    """片名后面的尾巴是不是「同一部」的附加信息。
+
+    只看尾巴里的中文：纯英文/数字（英文原名、年份、S01、1080p、-FRDS 组名）
+    一律算同一部；出现中文才可能是另一部作品（天下第一**剑** / 天下第一**楼**），
+    再由 `_is_pure_suffix` 区分「全35集 / 国语中字」这种版本词。
+    """
+    if not rest:
+        return True
+    cjk = re.sub(r"[^\u4e00-\u9fff]", "", rest)
+    if not cjk:
+        return True
+    return _is_pure_suffix(cjk)
+
+
 def _name_tier(core: str, title: str) -> int:
     """命中精度分层：0=完全同名 1=标题含片名 2=片名含标题 3=勉强沾边。"""
     if not core:
@@ -260,8 +275,8 @@ def _name_tier(core: str, title: str) -> int:
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
-    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，一条说全最省事：「订阅 天下第一 观众 1080P 周一5:30」（片名/站点/清晰度/周期顺序随意），口语「收 天下第一 织梦」等价（站点裸写在片尾也认）；也可以只发「订阅 天才女友」先列同名作品，回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；「查资源 仙逆 馒头 1080P」只搜一轮直接下，不建订阅。只接管收/订阅/找资源/查资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
-    plugin_version = "1.10.34"
+    plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条第二行带年份、集数、做种/下载、清晰度编码、体积、字幕（中字/特效/国配）和压制组，同名作品（天下第一 2005 剧集 / 1983 电影）看年份就能分清；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用；回复全是纯文本不带图。"
+    plugin_version = "1.10.35"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2360,7 +2375,7 @@ class PtSubscriber(_PluginBase):
             return "好，只挂着订阅。到计划时间我自动搜并下发，不用再管。"
         if raw in self._CANCEL_WORDS:
             self._pending_dl.pop(key, None)
-            return "已取消这次下载选择。要重搜就发「找资源 片名」。"
+            return "已取消这次下载选择。要重搜就发「收 片名」。"
         if raw in ("订阅", "订阅它", "订阅这个", "追更", "改订阅"):
             return self.remote_dl_subscribe(key=key)
         # 翻页：一屏放不下时看后面的，序号全表连续，翻到哪页都能直接回数字
@@ -2599,6 +2614,8 @@ class PtSubscriber(_PluginBase):
                 "year": str(it.get("year") or ""),
                 "eps": int(it.get("total_eps") or 0),
                 "is_anim": bool(it.get("is_anim")),
+                # 题材 + 一句简介：同名作品光看年份分不清时，靠这两项认片
+                "genres": [str(g) for g in (it.get("genres") or []) if str(g or "").strip()],
                 "overview": str(it.get("overview") or ""),
             })
         return cands
@@ -2645,13 +2662,13 @@ class PtSubscriber(_PluginBase):
             return self.remote_dl_pick(intent.get("extra") or "", key=key)
         name = intent.get("name") or ""
         if not name:
-            return ("用法：/ptfind 片名 —— 只找资源直接下载，不建订阅。\n"
-                    "可加：/ptfind 天下第一 [5-8集] [站点馒头]")
+            return ("用法：收 片名 站点 —— 只找资源直接下载，不建订阅。\n"
+                    "可加：收 天下第一 织梦 1080P / 收 天下第一 2005 织梦")
         return self.remote_dl_start(name, intent, key=key)
 
     def remote_dl_start(self, name: str, intent: Optional[Dict[str, Any]] = None,
                         key: str = "") -> str:
-        """搜一轮资源，按做种数排序列出来，等用户回序号。"""
+        """搜一轮资源，按「免费 → 同站习惯 → 做种」排序列出来，等用户回序号直下。"""
         intent = dict(intent or {})
         extra, msg = self._resolve_sites_or_msg(intent.get("sites") or [])
         if msg:
@@ -2679,15 +2696,31 @@ class PtSubscriber(_PluginBase):
         passed, _ = filter_candidates(pseudo, result.get("items") or [], set(),
                                       rules_override=rules_override)
         passed = self._rank_rows(name, passed, self.store.prefs())
+
+        # 带了年份就只留那一年：同名作品（天下第一 2005 剧集 / 1983 电影）靠这一条分开
+        year = str(intent.get("year") or "").strip()
+        if year and passed:
+            kept = [r for r in passed if remote_ui.row_year(r) == year]
+            if not kept:
+                have = [y for y in (remote_ui.row_year(r) for r in passed) if y]
+                uniq = list(dict.fromkeys(have))[:5]
+                return (f"「{name}」没搜到 {year} 年的资源。\n"
+                        f"这次搜到的年份：{'/'.join(uniq) or '没标年份'}。\n"
+                        f"去掉年份再搜一次（收 {name}）就能看到全部。")
+            passed = kept
+
         if not passed:
             return (f"「{name}」没搜到可用资源。\n"
-                    "换个片名写法，或去掉集数限制，或去插件页确认站点可搜索。"
-                    f"{self._search_fail_reason(result)}")
+                    "换个片名写法，或去掉集数限制，或去插件页确认站点可搜索。\n"
+                    "想让它按计划一直帮你追，就发「订阅 %s」挂个订阅。" % name
+                    + self._search_fail_reason(result))
 
         rows = passed
         self._pending_dl[key] = {"name": name, "token": result.get("token") or "",
                                  "rows": rows, "all_rows": rows, "offset": 0,
                                  "ep_start": intent.get("ep_start"),
+                                 "kind": intent.get("kind") or "series",
+                                 "year": year,
                                  "errors": len(result.get("errors") or []),
                                  "at": self._now_ts()}
         return self._dl_text(self._pending_dl[key], key)
@@ -2731,15 +2764,61 @@ class PtSubscriber(_PluginBase):
         rows = self._dl_rows(pending)
         offset = int(pending.get("offset") or 0)
         name = str(pending.get("name") or "")
-        text = remote_ui.render_resources(name, rows, offset=offset, total=len(rows))
+        text = remote_ui.render_resources(
+            name, rows, offset=offset, total=len(rows),
+            note=self._years_note(name, rows), other_from=self._other_from(name, rows))
         if pending.get("mode") == "preview":
             text += ("\n回序号就下这条（可回 1-3 多条）；回「不用」就只挂着订阅，"
                      "等计划时间自动搜。")
         else:
-            text += "\n回「1」下第 1 条；多条回「1-3」或「1,3」；回「订阅」改成定时追更。"
+            text += "\n回「1」直接下第 1 条；多条回「1-3」或「1,3」；想改成定时追更回「订阅」。"
         if pending.get("errors"):
             text += f"\n（{pending['errors']} 个站点报错，已跳过）"
         return text
+
+    @staticmethod
+    def _years_note(name: str, rows: list) -> str:
+        """同名作品混在一起时加一句「带年份再搜」，省得回错序号。"""
+        years: List[str] = []
+        for r in rows:
+            y = remote_ui.row_year(r)
+            if y and y not in years:
+                years.append(y)
+        if len(years) < 2:
+            return ""
+        return (f"（{ '/'.join(years[:4]) } 年的都混在一起 · 只想要某一年就带上年份，"
+                f"例：收 {name} {years[0]}）")
+
+    @staticmethod
+    def _other_from(name: str, rows: list) -> Optional[int]:
+        """从第几条开始是「标题对不上片名」的其他作品（用于插一条分隔线）。"""
+        core = _norm_name(name)
+        if not core:
+            return None
+        same = 0
+        for i, r in enumerate(rows, 1):
+            title = str(r.get("display_title") or r.get("title") or "")
+            t = _norm_name(title)
+            if not t:
+                continue
+            if t == core:
+                same += 1
+                continue
+            rest: Optional[str] = None
+            if t.startswith(core):
+                rest = t[len(core):]
+            elif t.endswith(core):
+                rest = t[: len(t) - len(core)]
+            elif core in t:
+                # 片名夹在标题中间（「[某某组] 天下第一 全35集」）：算本片
+                same += 1
+                continue
+            if rest is not None and _rest_is_same(rest):
+                same += 1
+                continue
+            if same:
+                return i
+        return None
 
     def remote_dl_page(self, key: str = "", delta: int = 1,
                        page: Optional[int] = None) -> str:
@@ -2747,7 +2826,7 @@ class PtSubscriber(_PluginBase):
         self._pending_prune()
         pending = self._pending_dl.get(key)
         if not pending:
-            return ("没有待选资源了。先发「找资源 片名」重新搜一次。")
+            return ("没有待选资源了。先发「收 片名」重新搜一次。")
         rows = self._dl_rows(pending)
         total = len(rows)
         size = max(1, int(remote_ui.MAX_RESOURCES))
@@ -2771,7 +2850,7 @@ class PtSubscriber(_PluginBase):
         self._pending_prune()
         pending = self._pending_dl.get(key)
         if not pending:
-            return "没有待选资源。先发 /ptfind 片名 搜一下。"
+            return "没有待选资源。先发「收 片名」搜一下。"
         rows = self._dl_rows(pending)
         picks = remote_ui.pick_rows(addr, len(rows), multi=True)
         if not picks:
@@ -2813,7 +2892,7 @@ class PtSubscriber(_PluginBase):
         if sub_id:
             lines.append("订阅照旧挂着，按计划自动追更。")
         else:
-            lines.append("进度在 MP 的下载页看；想改成追更就发「/ptsub %s」。"
+            lines.append("进度在 MP 的下载页看；想改成追更就发「订阅 %s」。"
                          % (pending.get("name") or ""))
         return "\n".join(lines)
 
@@ -2822,11 +2901,12 @@ class PtSubscriber(_PluginBase):
         self._pending_prune()
         pending = self._pending_dl.get(key)
         if not pending:
-            return "还没有搜过资源。先发 /ptfind 片名，再回「订阅」。"
+            return "还没有搜过资源。先发「收 片名」，再回「订阅」。"
         name = pending.get("name") or ""
+        kind = "movie" if str(pending.get("kind") or "") == "movie" else "series"
         self._pending_dl.pop(key, None)
         opts = {"ep_start": pending.get("ep_start")}
-        sub = self._remote_create(name, "series", None, opts)
+        sub = self._remote_create(name, kind, None, opts)
         return self._remote_confirmed(sub, opts)
 
     # ------------------------------------------------------------------ /ptlist
