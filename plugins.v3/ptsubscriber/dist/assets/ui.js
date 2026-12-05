@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.9';
+const UI_VERSION = '1.5.11';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -49,6 +49,7 @@ const CSS = `
 .pts-pill.off{background:rgba(148,163,184,.22);color:var(--muted);font-weight:500}
 .pts-pill.tiny{font-size:10.5px;padding:1px 7px}
 .pts-muted{color:var(--muted);font-size:12.5px}
+.pts-status{display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;margin-bottom:8px}
 .pts-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:9px;padding:56px 24px;border:1px dashed var(--line);border-radius:18px;background:var(--sur)}
 .pts-empty-ico{width:66px;height:66px;border-radius:50%;display:grid;place-items:center;background:var(--sur2);color:var(--acc);margin-bottom:6px}
 .pts-empty h3{margin:0;font-size:16.5px;font-weight:700}
@@ -498,9 +499,11 @@ function textInput(value, type, placeholder) {
 }
 
 /* 保存目录：输入框 + 历史下拉。
-   在「找资源」或订阅里填过一次的目录会被记住（后端也存），下次点箭头直接选，
-   免得手打错一个字符（「观影」打成「观察」）就下到别的目录去了。 */
-function savePathInput(value, placeholder, paths) {
+   在「找资源」或订阅里填过一次的目录会被记住（后端也存），下次直接带默认值；
+   只有一个目录就静默用，多个目录时自动弹出让用户选，免得手打错一个字符
+   （「观影」打成「观察」）就下到别的目录去了。 */
+function savePathInput(value, placeholder, paths, opts) {
+  opts = opts || {};
   const wrap = el('div', 'pts-path');
   const input = textInput(value, 'text', placeholder);
   const btn = el('button', 'pts-path-btn');
@@ -541,6 +544,11 @@ function savePathInput(value, placeholder, paths) {
   document.addEventListener('mousedown', (ev) => {
     if (!wrap.contains(ev.target)) close();
   });
+  // 多个目录时自动把选择列表弹出来一次：用户不用去找那个箭头
+  if (opts.autoOpen && items().length > 1 && !state.pathPrompted) {
+    state.pathPrompted = true;
+    setTimeout(() => { if (!wrap.classList.contains('open')) open(); }, 120);
+  }
   return { node: wrap, input };
 }
 
@@ -878,6 +886,7 @@ export function mountUI(root, api, opts) {
     viewTab: 'active',
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
+    pathPrompted: false,  // 保存目录有多个时，本次打开只弹一次选择，别反复挡表单
   };
   let activeOverlay = null;
 
@@ -1369,11 +1378,17 @@ export function mountUI(root, api, opts) {
     importMp.title = '读取 MoviePilot 自带的订阅，一键复制成插件任务，并可同时删除 MP 里那条';
     // 「找资源」不放这里了：它在左侧导航栏有独立入口（#/plugin-app/PtSubscriber/search），
     // 页面里再放一个按钮就是两个一样的入口
-    bar.append(seg, add, importMp, syncMeta, el('span', 'pts-muted',
+    // 统计信息独立成行，放在工具栏上方右侧，避免与按钮挤在一起
+    const status = el('div', 'pts-status');
+    const statusEl = el('span', 'pts-muted',
       `${activeList.length} 个订阅中 · ${doneList.length} 个已完结`
       + ` · 站点 ${probe.site_count ?? (state.options.sites || []).length} 个`
       + ` · 下载器 ${(state.options.downloaders || []).length} 个`
-      + ` · 调度器${probe.scheduler_running ? '运行中' : '未运行'}`));
+      + ` · 调度器${probe.scheduler_running ? '运行中' : '未运行'}`);
+    status.append(statusEl);
+    p.append(status);
+
+    bar.append(seg, add, importMp, syncMeta);
     p.append(bar);
 
     const list = state.viewTab === 'done' ? doneList : activeList;
@@ -2022,9 +2037,12 @@ export function mountUI(root, api, opts) {
     const fDownloader = select([{ value: '', label: 'MP 默认下载器' }].concat(
       dlOptions.map((d) => ({ value: d.name, label: d.name + '（' + d.type + '）' }))),
       sub ? sub.downloader_id : '');
-    const fSavePath = savePathInput(sub ? sub.save_path : '',
+    // 新建订阅默认带上上次用过的目录；有多个目录时自动弹出来让用户挑
+    const lastDir = (state.options && state.options.default_save_path) || '';
+    const fSavePath = savePathInput(sub ? sub.save_path : lastDir,
       '留空用下载器默认目录；填目录名=默认目录下建子文件夹',
-      () => (state.options && state.options.save_paths) || []);
+      () => (state.options && state.options.save_paths) || [],
+      { autoOpen: !sub });
     g1c.append(field('下载器', fDownloader), field('保存目录', fSavePath.node));
     sec1.append(g1c);
 
@@ -2469,6 +2487,7 @@ export function mountUI(root, api, opts) {
         if (payload.save_path && state.options) {
           const list = state.options.save_paths || (state.options.save_paths = []);
           if (!list.includes(payload.save_path)) list.unshift(payload.save_path);
+          state.options.default_save_path = payload.save_path;
         }
         if (!thenRun) {
           closeForm();
@@ -2637,8 +2656,12 @@ export function mountUI(root, api, opts) {
     const dlOptions = [{ value: '', label: 'MP 默认下载器' }].concat(
       (state.options.downloaders || []).map((d) => ({ value: d.name, label: d.name })));
     const fDownloader = select(dlOptions, '');
-    const fSavePath = savePathInput('', '留空用下载器默认目录；填目录名=默认目录下建子文件夹',
-      () => (state.options && state.options.save_paths) || []);
+    // 直接下载和订阅共用同一份目录记忆：默认上次用过的，多个目录自动弹出选
+    const lastDir = (state.options && state.options.default_save_path) || '';
+    const fSavePath = savePathInput(lastDir,
+      '留空用下载器默认目录；填目录名=默认目录下建子文件夹',
+      () => (state.options && state.options.save_paths) || [],
+      { autoOpen: true });
     g.append(field('关键词', fKeyword), field('下载器', fDownloader), field('保存目录', fSavePath.node));
     card.append(g);
 
@@ -2731,6 +2754,7 @@ export function mountUI(root, api, opts) {
         if (ok && usedPath && state.options) {
           const list = state.options.save_paths || (state.options.save_paths = []);
           if (!list.includes(usedPath)) list.unshift(usedPath);
+          state.options.default_save_path = usedPath;
         }
         await reloadAll();
       } catch (e) { status.textContent = String(e && e.message ? e.message : e); }
