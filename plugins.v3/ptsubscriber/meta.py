@@ -14,8 +14,14 @@ from typing import Any, Iterable
 
 logger = logging.getLogger("PtSubscriber")
 
-# TMDB 图片地址前缀；w342 足够卡片清晰度，又不至于太大
-IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+# TMDB 图片地址前缀。网页端用 w500（卡片要清晰），聊天里另换 w185。
+_POSTER_CDN = "https://image.tmdb.org/t/p/"
+IMAGE_BASE = _POSTER_CDN + "w500"
+# 聊天里的海报：QQ 的 Markdown 图片是按「原图像素」当宽高用的，
+# w500（500×750）会被压成 341×512，一条消息就占掉大半屏；五部同名连发时
+# 还要同时去外网图床拉五张大图，个别拉不动就只剩一个灰块。
+# 换成 w185（185×278）后一张图只有原来的三成大小，加载快、也不再刷屏。
+IMAGE_THUMB = _POSTER_CDN + "w185"
 
 # 落库的元数据字段（upsert 时沿用旧值，避免编辑一次就丢海报）
 META_KEYS = ("tmdb_id", "meta_title", "year", "poster_path",
@@ -54,11 +60,27 @@ def pick_total(seasons: list[dict], season: int | None = None) -> int:
     return sum(int(x["eps"]) for x in seasons)
 
 
-def poster_url(path: str | None) -> str:
+def poster_url(path: str | None, size: str = "w500") -> str:
+    """TMDB poster_path → 完整地址；path 不像 TMDB 路径就返回空。"""
     text = str(path or "").strip()
     if not text.startswith("/"):
         return ""
-    return IMAGE_BASE + text
+    base = IMAGE_BASE if str(size) == "w500" else _POSTER_CDN + str(size)
+    return base + text
+
+
+def thumb(url: str) -> str:
+    """把 w500 的海报地址换成 w185（聊天用），其余地址原样返回。
+
+    QQ 官方机器人的图片是 ``![image #{宽}px #{高}px](url)``，宽高直接拿原图
+    像素算——图有多大，消息里就占多大。认片屏一次要发好几张，500 宽的竖图
+    在手机上占掉大半屏，还会让客户端同时去拉几张大图（拉不动的只剩灰块）。
+    w185 是 TMDB 自带的最小竖版尺寸，缩小后仍认得出是哪部。
+    """
+    text = str(url or "").strip()
+    if text.startswith(IMAGE_BASE + "/"):
+        return IMAGE_THUMB + text[len(IMAGE_BASE):]
+    return text
 
 
 def genre_info(data: Any) -> tuple[list[str], bool]:
@@ -481,6 +503,8 @@ def card(tmdb_id: Any, kind: str = "series", cast_limit: int = 3) -> dict:
         "country": _country_name(data.get("origin_country")),
         "cast": names,
         "overview": str(data.get("overview") or ""),
+        # 搜索结果里偶尔没有 poster_path（有些条目只挂在详情里），补一份兜底
+        "poster_path": str(data.get("poster_path") or ""),
     }
     if str(kind) == "movie":
         out["total_eps"] = 1
