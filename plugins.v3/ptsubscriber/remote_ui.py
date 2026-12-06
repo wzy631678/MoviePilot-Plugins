@@ -4,12 +4,13 @@
 
 1. `parse_intent`：把 `/ptsub 天下第一 从3集 站点馒头 立即` 拆成
    「片名 / 选第几个候选 / 从第几集 / 用哪个站点 / 什么时候执行」。
-2. `render_*`：把候选、资源列表、订阅回执排版成**不带图片、尽量短**的纯文本，
-   手机上看一眼就能回个数字。
+2. `render_*`：把候选、资源列表、订阅回执排版成**尽量短、手机上看得清**的文本；
+   认片屏会按渠道能力挂海报（QQ 走消息图片，一条一张）。
 3. `pick_rows`：把「3、1-5」这类用户输入翻成序号集合。
 
 设计约束（都是为 QQ 交互服务）：
-- 不输出图片 / Markdown 表格，只输出短行 + 序号。
+- 不用 Markdown 表格；QQ 只靠换行与「｜」分列，加粗只有消息标题那行。
+- 一条消息只带一张图，多部作品要点名时就一条一部地发（`set_outbox`）。
 - 每条消息末尾都写清楚「下一条该发什么」，用户不用记命令。
 - 数量上限固定，避免一条消息刷屏被渠道截断。
 """
@@ -46,7 +47,7 @@ _TLS = threading.local()
 def _ctx() -> dict:
     ctx = getattr(_TLS, "ctx", None)
     if ctx is None:
-        ctx = {"style": STYLE_PLAIN, "buttons": None, "image": ""}
+        ctx = {"style": STYLE_PLAIN, "buttons": None, "image": "", "outbox": []}
         _TLS.ctx = ctx
     return ctx
 
@@ -60,13 +61,13 @@ def begin_reply(rich: bool = False, *, style: str | None = None) -> dict:
     prev = dict(_ctx())
     if style is None:
         style = STYLE_MD if rich else STYLE_PLAIN
-    _ctx().update({"style": str(style), "buttons": None, "image": ""})
+    _ctx().update({"style": str(style), "buttons": None, "image": "", "outbox": []})
     return prev
 
 
 def end_reply(prev: dict) -> None:
     _ctx().clear()
-    _ctx().update(prev or {"style": STYLE_PLAIN, "buttons": None, "image": ""})
+    _ctx().update(prev or {"style": STYLE_PLAIN, "buttons": None, "image": "", "outbox": []})
 
 
 def reply_style() -> str:
@@ -105,8 +106,8 @@ def take_buttons() -> list[list[dict]] | None:
 def set_image(url: str) -> None:
     """给这条回复挂一张图（QQ 官方机器人走 Markdown ``![]()``，挂在正文末尾）。
 
-    一条消息只挂一张，所以只有「认片屏只有一部候选」时才用——多部时挂谁的
-    海报都会误导。飞书/TG 也能收 image，但那边有按钮卡片，不掺和。
+    一条消息只能挂一张，所以单片卡就直接挂在这一条上；多部同名要让每部各带
+    一张海报时，用 ``set_outbox`` 把后面几条排进队列，由发送层依次发出去。
     """
     _ctx()["image"] = str(url or "").strip()
 
@@ -116,6 +117,39 @@ def take_image() -> str:
     url = str(_ctx().get("image") or "").strip()
     _ctx()["image"] = ""
     return url
+
+
+def set_outbox(items: Iterable[dict] | None) -> None:
+    """把「还要接着发的几条消息」排进队列，每条自带图片。
+
+    QQ 一条消息只能带一张图。多部同名时把五部挤在一条里，就只能挂一张海报
+    （挂谁都不对）或者一张不挂——用户还是得从片名猜。改成一条一部之后，
+    每部都能带自己的海报、评分、地区、集数、主演和简介，认片准确率高得多。
+
+    每项形如 ``{"text": "首行标题\\n正文…", "image": "https://…jpg"}``；
+    ``text`` 的第一行照旧会被发送层当成消息标题（QQ 上会加粗）。
+    """
+    rows: list[dict] = []
+    for one in items or []:
+        if not isinstance(one, dict):
+            continue
+        text = str(one.get("text") or "").strip("\n")
+        if not text.strip():
+            continue
+        rows.append({"text": text, "image": str(one.get("image") or "").strip()})
+    _ctx()["outbox"] = rows
+
+
+def take_outbox() -> list[dict]:
+    """取出并清空待发队列。"""
+    rows = list(_ctx().get("outbox") or [])
+    _ctx()["outbox"] = []
+    return rows
+
+
+def peek_outbox() -> list[dict]:
+    """看一眼待发队列还有没有货（不清空）。"""
+    return list(_ctx().get("outbox") or [])
 
 
 def push_button(plugin_id: str, text: str, data: str) -> dict:
@@ -922,76 +956,155 @@ def _qq_meta_text(c: dict) -> str:
     return " · ".join(bits)
 
 
+def _last_punct(s: str, width: int) -> int:
+    """``s`` 里「按显示宽度不超过 ``width``」能容纳的最后一个标点的下标，没有返回 -1。
+
+    注意不能用 ``s.rfind("，", 0, width)``：那是**字符**下标，中文一个字占 2 宽，
+    按字符数找会把 38 宽的预算当成 76 宽，切出来的行直接超宽折行（实测过一次）。
+    """
+    best, used = -1, 0
+    for i, ch in enumerate(s):
+        used += _dw(ch)
+        if used > width:
+            break
+        if ch in "，。、；":
+            best = i
+    return best
+
+
 def _qq_overview(text: str, *, width: int | None = None,
                  max_lines: int = 2) -> list[str]:
-    """简介按显示宽度折成最多两行，末行加省略号；优先断在标点后。"""
+    """简介按显示宽度折成最多两行：优先断在标点后，末行还剩字才加省略号。
+
+    两个坑都在这函数里：贪心按满宽切，第二行可能只剩「坤。」这种孤字；
+    而切点刚好落在逗号前，下一行就会以「，」开头。所以先按「需要几行」把
+    宽度平均分（两行时各占一半），再优先断到标点后面；实在没有合适的标点，
+    就把最后一个字让给下一行，别让逗号跑到行首。
+    """
     width = _QQ_META_W if width is None else int(width)
     s = re.sub(r"\s+", " ", str(text or "")).strip()
-    if not s:
+    if not s or max_lines <= 0:
         return []
+    total = _dw(s)
+    if total <= width:
+        return [s]
+    if max_lines == 1:
+        return [_cut_width(s, max(8, width - 2)).rstrip(" ，,。.、·|") + "…"]
+
+    # 需要几行就按几行平均分：一次能装下两行时，别让第二行只剩一两个字
+    need = max(1, (total + width - 1) // width)
+    if total <= width * max_lines:
+        target = max(10, (total + need - 1) // need)
+    else:
+        target = width
+
     out: list[str] = []
-    for n in range(max_lines):
-        last = n == max_lines - 1
-        # 末行要加「…」，先留出 2 个半角宽度，否则正文刚好 38 再加就折行
-        cut = _cut_width(s, max(8, width - 2) if last else width)
+    while s and len(out) < max_lines:
+        last = len(out) == max_lines - 1
+        cap = width if last else min(target, width)
+        cut = _cut_width(s, cap)
         if not cut:
             break
-        if len(cut) >= len(s):
-            out.append(cut)
-            break
         if last:
-            out.append(cut.rstrip(" ，,。.、·|") + "…")
+            # 末行还有剩余才加「…」；刚好装下就原样给。加省略号时先留 2 宽，
+            # 否则「38 宽 + …」就变成 40，手机又折一行。
+            if len(cut) < len(s):
+                cut = _cut_width(s, max(8, width - 2))
+                out.append(cut.rstrip(" ，,。.、·|") + "…")
+            else:
+                out.append(cut)
             break
-        pos = max(cut.rfind("，"), cut.rfind("。"), cut.rfind("、"), cut.rfind(" "))
-        if pos >= width // 2:
-            cut = cut[:pos + 1]
+        # 往后找一个标点（不超过整行宽），断在那里最自然；
+        # 但别短到不像一行，也别把剩下的挤到下一行放不下
+        p = _last_punct(s, width)
+        if (p + 1 > len(cut) and _dw(s[:p + 1]) >= cap * 0.5
+                and _dw(s[p + 1:]) <= width):
+            cut = s[:p + 1]
+        elif s[len(cut):len(cut) + 1] in ("，", "。", "、", "；") and len(cut) > 3:
+            # 切点正好卡在标点前：把最后一个字让下去，别让下一行以「，」开头
+            cut = cut[:-1].rstrip()
         out.append(cut.rstrip())
         s = s[len(cut):].lstrip()
+        # 剩下的只有一个句号这种，不值得为它单开一行
+        if not s.strip("，,。.、·|！!？?…—"):
+            break
     return out
+    return out
+
+
+def _qq_card_lines(c: dict, *, width: int | None = None,
+                   indent: str = "") -> list[str]:
+    """一部作品的信息块：类型行 / 评分·地区·集数 / 主演 / 两行简介。
+
+    单片卡和「多部逐条发」共用同一套字段，两处看到的东西才一致。``width``
+    是整行上限（含 ``indent``）；单条消息不用缩进，就多出 4 个半角宽度。
+    """
+    width = _QQ_LINE_W if width is None else int(width)
+    pad = _dw(indent)
+    avail = max(12, width - pad)
+    out: list[str] = []
+    bits = _title_pick_bits(c)
+    if bits:
+        out.append(f"{indent}{_fit_width(bits, head_w=avail, tail_w=0)}")
+    meta = _qq_meta_text(c)
+    if meta:
+        out.append(f"{indent}{_fit_width(meta, head_w=avail, tail_w=0)}")
+    cast = _qq_cast_text(c, budget=max(6, avail - 7))
+    if cast:
+        out.append(f"{indent}主演 {cast}")
+    for ln in _qq_overview(c.get("overview"), width=avail, max_lines=2):
+        out.append(f"{indent}{ln}")
+    return out
+
+
+def _title_pick_cards_qq(query: str, items: list[dict]) -> str:
+    """多部同名：先发一句总述，再一条一部连发（每条自带海报）。
+
+    一条消息只能挂一张图，五部挤在一起就只能挂一张、或者一张不挂，用户还是
+    得从片名猜。拆成「一条一部」之后，每部都能带自己的海报、评分、地区、
+    集数、主演和两行简介；序号写成 ``2/5``，回数字就是选那部。
+
+    返回总述那一条，其余卡片挂在上下文的待发队列上，由发送层依次发出。
+    """
+    total = len(items)
+    lines = [f"「{query}」{total} 个同名作品"]
+    lines.append(f"每条一张海报，回序号（1-{total}）就行。")
+    lines.append("只搜某站就带站名：收 片名 站名")
+    cards: list[dict] = []
+    for i, c in enumerate(items, 1):
+        title = str(c.get("title") or c.get("meta_title") or "")
+        head = f"{i}/{total} {_fit_width(title, head_w=_QQ_LINE_W - 6, tail_w=0)}"
+        cards.append({"text": "\n".join([head] + _qq_card_lines(c)),
+                      "image": str(c.get("poster_url") or "").strip()})
+    set_outbox(cards)
+    return "\n".join(lines)
 
 
 def _render_title_pick_qq(query: str, cands: Iterable[dict], *,
                           limit: int = MAX_CANDIDATES) -> str:
-    """QQ 版认片屏：只有一部时是「单片卡」，多部时仍是一条三行。
+    """QQ 版认片屏：一部是「单片卡」，多部是「总述 + 一条一部」。
 
     单片卡：片名 / 年份·类型·题材 / 评分·地区·集数 / 主演 / 两行简介，
-    结尾由调用方挂一张 TMDB 海报（QQ 一条消息只能带一张图，所以只给单部）。
-    多部同名：一部三行（片名 / 年份·类型·题材 / 一句简介），靠信息认片，
-    比几张海报更省屏。
+    海报直接挂在这一条消息上（``set_image``）。
+    多部同名：QQ 一条消息只能带一张图，所以先发一句「N 个同名作品」，
+    其余每部各占一条、各带自己的海报（``set_outbox``）。
     """
     items = list(cands)[:limit]
-    single = len(items) == 1
+    if not items:
+        return f"「{query}」没找到对得上的作品，带上站点直接搜：收 片名 站名"
+    if len(items) > 1:
+        return _title_pick_cards_qq(query, items)
+    c = items[0]
+    title = str(c.get("title") or c.get("meta_title") or "")
     # 首行是消息标题，宿主按标题字号渲染，比正文窄：写短一点才不会自己折行
-    if single:
-        lines = [f"「{query}」1 个结果，是这部吗"]
-    else:
-        lines = [f"「{query}」{len(items)} 个同名作品，先定哪个"]
-    for i, c in enumerate(items, 1):
-        title = str(c.get("title") or c.get("meta_title") or "")
-        lines.append(f"{i}. {_fit_width(title, head_w=_QQ_LINE_W - 4, tail_w=0)}")
-        lines.append(f"{_QQ_INDENT}{_title_pick_bits(c)}")
-        if not single:
-            brief = _soft_line(c.get("overview") or "", _QQ_META_W)
-            if brief:
-                lines.append(f"{_QQ_INDENT}{brief}")
-            continue
-        meta = _qq_meta_text(c)
-        if meta:
-            lines.append(f"{_QQ_INDENT}{meta}")
-        cast = _qq_cast_text(c, budget=_QQ_META_W - 6)
-        if cast:
-            lines.append(f"{_QQ_INDENT}主演 {cast}")
-        for ln in _qq_overview(c.get("overview"), max_lines=2):
-            lines.append(f"{_QQ_INDENT}{ln}")
-    if single:
-        lines.append("回 1 或「是」，我去全站搜种子。")
-        lines.append("只搜某站就带站名：收 片名 站名")
-        poster = str(items[0].get("poster_url") or "").strip()
-        if poster:
-            set_image(poster)
-    else:
-        lines.append("回序号，我按它去全站搜种子。")
-        lines.append("只搜某站就带站名：收 片名 站名")
+    lines = [f"「{query}」1 个结果，是这部吗"]
+    lines.append(f"1. {_fit_width(title, head_w=_QQ_LINE_W - 4, tail_w=0)}")
+    lines.extend(_qq_card_lines(c, indent=_QQ_INDENT))
+    lines.append("回 1 或「是」，我去全站搜种子。")
+    lines.append("只搜某站就带站名：收 片名 站名")
+    poster = str(c.get("poster_url") or "").strip()
+    if poster:
+        set_image(poster)
     return "\n".join(lines)
 
 
