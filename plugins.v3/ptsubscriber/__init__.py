@@ -24,7 +24,7 @@ except ImportError:  # 兼容旧版宿主
     logger = logging.getLogger("PtSubscriber")
 
 from . import intercept, remote, remote_ui
-from .core import Store, filter_candidates, pref_score, pref_summary, sort_candidates
+from .core import Store, filter_candidates, pref_score, pref_summary, pubdate_hhmm, sort_candidates
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
 from .meta import resolve as resolve_meta
@@ -191,6 +191,27 @@ def build_trigger(sub: dict, tz: str):
     return CronTrigger(hour=hour, minute=minute, start_date=start, timezone=tz)
 
 
+def pick_calibrated_time(pubdates, schedule_mode: str, current: str) -> str:
+    """按本轮下到种子的发布时间，算出下一次该几点去下载（返回 HH:MM 或空串）。
+
+    用户规则：这次 19:00 去下，种子其实 18:00 就发布了 → 下次提前到 18:00 守候；
+    下次 18:00 去下，种子 18:30 发布 → 再顺延到 18:30；发布时间和设定时间一致就保持。
+    就这么简单——直接把下载时间对齐到种子实际发布时刻，不做额外提前量。
+
+    - interval 模式没有固定时间点，跳过；
+    - 一次下多条时取最早发布的那个（出种越早，越该早点去等）；
+    - 发布时间只有日期、解析不出时分时跳过，免得把时间改坏；
+    - 算出来和现在一样就返回空串，调用方据此不重建 job（省一次写盘/调度抖动）。
+    """
+    if str(schedule_mode or "") == "interval":
+        return ""
+    times = sorted(t for t in (pubdate_hhmm(x) for x in (pubdates or [])) if t)
+    if not times:
+        return ""
+    new = times[0]
+    return "" if new == str(current or "").strip() else new
+
+
 # ---- 资源名精准匹配（排序用） ------------------------------------------------
 # 搜「天下第一」时 PT 站会混进《天下第一剑》《天下第一楼》《安居·又名天下第一难》
 # 这类同名前缀/同名的杂项。下面先把「片名」归一化，再按命中精度分层排序。
@@ -293,7 +314,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.45"
+    plugin_version = "1.10.46"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -626,6 +647,30 @@ class PtSubscriber(_PluginBase):
                     self.store.set_next_run(sub["id"], run_at.strftime("%Y-%m-%d %H:%M"))
             except Exception as exc:
                 logger.warning(f"[{self.plugin_name}] 订阅 {sub.get('name')} 计划注册失败：{exc}")
+
+    def _reschedule_sub_job(self, sid: str) -> None:
+        """只重建这一条订阅的 cron job，让改过的 schedule_time 立即生效。
+
+        不用 ``_rebuild_jobs``：那会连带清掉其它订阅正在进行的 retry 状态、
+        把它们的下次执行时间也重置一遍。时间校准只动这一条。
+        """
+        if not self._scheduler:
+            return
+        sub = self.store.get_sub(sid)
+        if not sub or not sub.get("enabled") or sub.get("archived"):
+            return
+        try:
+            trigger = build_trigger(sub, TZ)
+            job = self._scheduler.add_job(
+                self._run_sub, trigger, args=[sid],
+                id=f"sub:{sid}", name=f"补搜：{sub.get('name')}",
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+            run_at = getattr(job, "next_run_time", None)
+            if run_at:
+                self.store.set_next_run(sid, run_at.strftime("%Y-%m-%d %H:%M"))
+        except Exception as exc:
+            logger.warning(f"[{self.plugin_name}] 订阅 {sub.get('name')} 校准后计划重建失败：{exc}")
 
     def _next_run_text(self, sid: str) -> str:
         """实时读调度器里的下次执行时间，读不到就返回空。"""
@@ -1222,6 +1267,7 @@ class PtSubscriber(_PluginBase):
             done_eps: list[int] = []
             titles: list[str] = []
             details: list[dict] = []
+            pubdates: list[str] = []  # 本轮下到的种子发布时间，用来校准下一次的下载时间
             for pick in picks:
                 row = ok_map.get(pick["key"])
                 if not row:
@@ -1246,9 +1292,12 @@ class PtSubscriber(_PluginBase):
                 if pick.get("episode"):
                     done_eps.append(int(pick["episode"]))
                 titles.append(title)
+                pub = str(pick.get("pubdate") or "").strip()
+                if pub:
+                    pubdates.append(pub)
                 details.append({"title": title, "site": site, "resolution": res,
                                 "episode": pick.get("episode"),
-                                "size_gb": pick.get("size_gb")})
+                                "size_gb": pick.get("size_gb"), "pubdate": pub})
             entry["submitted"] = len(titles)
             entry["items"] = details
             entry["site"] = "、".join(dict.fromkeys(d["site"] for d in details if d["site"]))
@@ -1261,6 +1310,17 @@ class PtSubscriber(_PluginBase):
                 self._retry_state.pop(sid, None)
                 self._cancel_retry(sid)
                 cur = self.store.get_sub(sid) or sub
+                # 按这次下到的种子发布时间，自动校准下一次的下载时间点。
+                # 例：19:00 去下、种子 18:00 就发了 → 下次提前到 18:00 守候；
+                # 再下到 18:30 发的 → 顺延到 18:30。只动这一条订阅，不动别的。
+                new_time = pick_calibrated_time(
+                    pubdates, cur.get("schedule_mode") or "", cur.get("schedule_time") or "")
+                if new_time:
+                    old_time = str(cur.get("schedule_time") or "")
+                    self.store.set_sub_fields(sid, schedule_time=new_time)
+                    cur = self.store.get_sub(sid) or cur
+                    self._reschedule_sub_job(sid)
+                    entry["time_calibrated"] = f"{old_time} → {new_time}"
                 # 这一轮下完后再看还剩哪些「已播没下」：同一天连播两集、或积压几集时，
                 # 常常是其中一集站点还没出种，剩下的隔 2 分钟自动再补一轮。
                 left = self._pending_episodes(cur, self._now_dt()) if one_by_one else []
@@ -1361,6 +1421,13 @@ class PtSubscriber(_PluginBase):
                 f"{item['size_gb']} GB" if item.get("size_gb") else "",
             ] if b]
             lines.append(f"资源：{item.get('title') or ''}" + (f"（{' · '.join(bits)}）" if bits else ""))
+        # 种子发布时间：一眼看清这次下的是几点发出来的（MP 原生下载通知也有这一行）
+        pub = next((str(it.get("pubdate") or "").strip()
+                    for it in (entry.get("items") or []) if it.get("pubdate")), "")
+        if pub:
+            lines.append(f"发布时间：{pub}")
+        if entry.get("time_calibrated"):
+            lines.append(f"下载时间已自动校准：{entry['time_calibrated']}（下次按新时间守候）")
         if entry.get("message"):
             lines.append(f"结果：{entry['message']}")
         nxt = self._next_check_text(str(sub.get("id") or ""))

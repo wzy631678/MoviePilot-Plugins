@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -430,6 +431,34 @@ def enrich_item(domain: str, site_name: str, raw: dict) -> dict:
         "badges": clean_labels,
         "attrs": attrs.public(),
     }
+
+
+_PUBDATE_HHMM = re.compile(r"(?<![0-9:])([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?!\d)")
+
+
+def pubdate_hhmm(value: Any) -> str:
+    """从种子发布时间里取出 HH:MM，取不到返回空串。
+
+    MP 站点返回的 ``pubdate`` 是字符串（多数 ``YYYY-MM-DD HH:MM:SS``，也见于
+    ``YYYY-MM-DD`` 只有日期、或 ``HH:MM`` 只有时分）；个别适配器直接给 datetime。
+    只有日期（没有时分）时返回空——这种没法校准下载时间，调用方会跳过。
+    """
+    if value is None:
+        return ""
+    # datetime / date：直接取时分（date 没有 hour，会因为 AttributeError 落到下面）
+    try:
+        hour, minute = value.hour, value.minute
+        return f"{int(hour):02d}:{int(minute):02d}"
+    except (AttributeError, TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    # 纯日期 YYYY-MM-DD 没有时分，别把 "2026-11-10" 误读成 11:10
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return ""
+    m = _PUBDATE_HHMM.search(text)
+    if not m:
+        return ""
+    return f"{m.group(1)}:{m.group(2)}"
 
 
 _CJK = __import__("re").compile(r"[\u4e00-\u9fff]")
