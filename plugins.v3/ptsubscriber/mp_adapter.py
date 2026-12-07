@@ -9,6 +9,13 @@ import threading
 import time
 from typing import Any
 
+try:  # 宿主日志；单测环境没有 app 包时降级
+    from app.runtime.log import logger
+except Exception:  # pragma: no cover
+    import logging
+
+    logger = logging.getLogger("PtSubscriber")
+
 from .core import enrich_item
 
 
@@ -427,6 +434,104 @@ class MPBridge:
             return ""
 
     @staticmethod
+    def _bind_download_history(*, info: Any, content: Any, download_dir: str,
+                               downloader: str, download_hash: str,
+                               media: dict | None,
+                               episodes: list[int] | None) -> None:
+        """给直连下载器提交的任务补一条 DownloadHistory。
+
+        MP 原生订阅在 add_torrent 之前就把「哪部剧 / 哪一季哪一集 / TMDB ID」
+        写进下载历史，整理链靠这条记录认媒体。插件以前直接 add_torrent，
+        下载历史是空的，MP 只能拿种子文件名重新猜——《天赋》下的
+        ``Gift 2026 S01E01`` 就被猜成了另一部《礼物 (2026)》，硬链进错目录。
+        这里把订阅已经认准的 TMDB 身份补写回去，让整理按 ID 走。
+        """
+        if not media or not download_hash:
+            return
+        try:
+            tid = int(media.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        if not tid:
+            return
+        try:
+            from app.application.history import DownloadFileWrite, DownloadHistoryWrite
+            from app.application.torrent.download import TorrentHelper
+            from app.chain.download import DownloadChain
+        except Exception as exc:  # pragma: no cover - 老宿主没有这些模块
+            logger.debug(f"[PtSubscriber] 下载历史绑定跳过：{type(exc).__name__}: {exc}")
+            return
+        try:
+            chain = DownloadChain()
+            repo = getattr(chain, "download_history_repository", None)
+            if repo is None or repo.get_by_hash(download_hash):
+                return  # MP 自己写过就不重复补
+            folder_name, file_list = TorrentHelper().get_fileinfo_from_torrent_content(content)
+        except Exception as exc:  # pragma: no cover - 绑定失败不能影响下载
+            logger.debug(f"[PtSubscriber] 读取种子文件清单失败：{type(exc).__name__}: {exc}")
+            return
+
+        from pathlib import Path
+
+        root = str(download_dir or "").strip()
+        base = Path(root) / folder_name if folder_name else Path(root)
+        if not folder_name and file_list:
+            path = Path(root) / file_list[0]
+        else:
+            path = base
+        kind = str(media.get("kind") or "series")
+        is_movie = kind == "movie"
+        try:
+            season = int(media.get("season") or 0)
+        except (TypeError, ValueError):
+            season = 0
+        seasons = "" if is_movie else f"S{season or 1:02d}"
+        eps = sorted({int(e) for e in (episodes or []) if str(e).strip()})
+        episode_text = "" if is_movie or not eps else ",".join(f"E{e:02d}" for e in eps)
+        title = str(media.get("meta_title") or media.get("name") or "").strip()
+        year = str(media.get("year") or "")[:4]
+        poster_path = str(media.get("poster_path") or "").strip()
+        poster = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else ""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        history = DownloadHistoryWrite(
+            path=path.as_posix(),
+            type="电影" if is_movie else "电视剧",
+            title=title,
+            year=year or None,
+            media_source="themoviedb",
+            media_id=str(tid),
+            seasons=seasons or None,
+            episodes=episode_text or None,
+            image="",
+            poster=poster or None,
+            downloader=downloader or None,
+            download_hash=download_hash,
+            torrent_name=str(getattr(info, "title", "") or ""),
+            torrent_description=str(getattr(info, "description", "") or "")[:500],
+            torrent_site=str(getattr(info, "site_name", "") or ""),
+            date=now,
+            note={"source": "ptsubscriber"},
+        )
+        files = []
+        for name in file_list or []:
+            suffix = Path(str(name)).suffix.lower()
+            if suffix not in (".mp4", ".mkv", ".avi", ".mov", ".rmvb", ".ts", ".m4v", ".flv", ".webm"):
+                continue
+            files.append(DownloadFileWrite(
+                downloader=downloader or None,
+                download_hash=download_hash,
+                fullpath=(base / str(name)).as_posix(),
+                savepath=base.as_posix(),
+                filepath=str(name),
+                torrentname=str(getattr(info, "title", "") or ""),
+            ))
+        try:
+            repo.add(history, tuple(files))
+            logger.info(f"[PtSubscriber] 下载历史已绑定 TMDB：{title or tid} / {seasons} {episode_text} / {download_hash[:12]}")
+        except Exception as exc:  # pragma: no cover
+            logger.debug(f"[PtSubscriber] 补写下载历史失败：{type(exc).__name__}: {exc}")
+
+    @staticmethod
     def _build_kwargs(inst: Any, *, content: Any, download_dir: str,
                       tag: str, category: str, cookie: str | None,
                       is_qb: bool) -> dict[str, Any]:
@@ -506,7 +611,9 @@ class MPBridge:
         return base.rstrip("/") + "/" + p.strip("/")
 
     def submit(self, token: str, keys: list[str], downloader: str,
-               category: str, save_path: str) -> dict:
+               category: str, save_path: str,
+               media: dict | None = None,
+               episodes_by_key: dict[str, list[int]] | None = None) -> dict:
         from app.chain.download import DownloadChain
         from app.sdk.services import DownloaderHelper
 
@@ -547,9 +654,17 @@ class MPBridge:
                     hashes = result[1] if len(result) > 1 else []
                 else:
                     ok, hashes = bool(result), []
+                torrent_hash = (hashes[0] if isinstance(hashes, (list, tuple)) and hashes else "")
+                if ok:
+                    self._bind_download_history(
+                        info=info, content=content, download_dir=save_path,
+                        downloader=downloader, download_hash=str(torrent_hash),
+                        media=media,
+                        episodes=(episodes_by_key or {}).get(key) if episodes_by_key else None,
+                    )
                 results.append({
                     "key": key, "ok": ok,
-                    "hash": (hashes[0] if isinstance(hashes, (list, tuple)) and hashes else ""),
+                    "hash": torrent_hash,
                     "message": "已提交下载器" if ok else "下载器拒绝添加",
                 })
             except Exception as exc:

@@ -314,7 +314,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.47"
+    plugin_version = "1.10.49"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -509,9 +509,9 @@ class PtSubscriber(_PluginBase):
                 "default": 50, "help": "站点搜索时每个站点最多取多少条资源，10-200。",
             },
             {
-                "name": "qq_image_proxy", "label": "QQ 通知图片走代理", "type": "switch",
+                "name": "qq_image_proxy", "label": "QQ 通知图片换可达域名", "type": "switch",
                 "default": True,
-                "help": "QQ 在外网拉 image.tmdb.org 常失败只剩破图；开启后通知里的海报改走 wsrv.nl 公共代理。若你的网络本来就能正常显示 TMDB 图，可关掉。",
+                "help": "QQ 在外网拉老图床 image.tmdb.org 常失败只剩破图；开启后通知里的海报改走 TMDB 官网现用的 media.themoviedb.org（同一张图、路径不变，且没有代理 query）。若你的网络本来就能正常显示 TMDB 图，可关掉。",
             },
         ]
         return form, {
@@ -1291,10 +1291,31 @@ class PtSubscriber(_PluginBase):
                         seen_eps.add(ep)
                     uniq.append(row)
                 picks = uniq
+            # 把订阅认准的 TMDB 身份随下载一起交给 MP：以前直连下载器只写
+            # save_path/tag，下载历史是空的，整理时只能靠 `Gift 2026` 这种
+            # 英文种子名重认，结果把《天赋》硬链成另一部《礼物 (2026)》。
+            eps_by_key: dict[str, list[int]] = {}
+            for pick in picks:
+                ep = pick.get("episode")
+                if ep:
+                    try:
+                        eps_by_key.setdefault(str(pick["key"]), []).append(int(ep))
+                    except (TypeError, ValueError):
+                        pass
+            media = {
+                "tmdb_id": sub.get("tmdb_id"),
+                "meta_title": sub.get("meta_title") or sub.get("name"),
+                "name": sub.get("name"),
+                "year": sub.get("year"),
+                "kind": sub.get("kind") or "series",
+                "season": sub.get("season"),
+                "poster_path": sub.get("poster_path"),
+            }
             submit = self.bridge.submit(
                 result["token"], [p["key"] for p in picks],
                 sub.get("downloader_id") or "", sub.get("qb_category") or "",
                 sub.get("save_path") or "",
+                media=media, episodes_by_key=eps_by_key,
             )
             ok_map = {r["key"]: r for r in submit.get("results", []) if r.get("ok")}
             done_eps: list[int] = []
