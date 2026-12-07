@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.11';
+const UI_VERSION = '1.5.12';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1061,12 +1061,19 @@ export function mountUI(root, api, opts) {
   async function reloadAll() {
     // 找资源独立页不重画自己：刚搜出来的列表不能因为下完一条就被清掉
     if (searchOnly) return;
-    const [subs, logs] = await Promise.all([call('GET', 'subs'), call('GET', 'logs')]);
+    // 任务墙模式只创建了 subs 面板，没有 logs 面板。以前这里无条件拉日志并
+    // renderLogs()，会去写 undefined.innerHTML —— 下载明明成功了，前端却弹「执行失败」。
+    const [subs, logs] = await Promise.all([
+      call('GET', 'subs'),
+      wallOnly ? Promise.resolve(null) : call('GET', 'logs'),
+    ]);
     state.subs = subs.items || [];
-    state.logs = logs.logs || [];
-    state.hits = logs.hits || [];
+    if (logs) {
+      state.logs = logs.logs || [];
+      state.hits = logs.hits || [];
+    }
     renderSubs();
-    renderLogs();
+    if (!wallOnly) renderLogs();
   }
 
   // 后台自动刷新：下载完 → 做种 → 转移 → 媒体库同步，插件里一直在变，
