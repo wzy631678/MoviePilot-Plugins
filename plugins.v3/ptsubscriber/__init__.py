@@ -314,7 +314,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.49"
+    plugin_version = "1.10.50"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2256,6 +2256,11 @@ class PtSubscriber(_PluginBase):
         之前这里同步调 _run_sub，站点多/搜索慢时请求可能几十秒，浏览器或
         网关等不到响应就断开，页面提示「执行失败」，但服务端实际跑完并
         提交成功（用户反馈：点立即执行提示失败，实际却下下去了）。
+
+        特别注意：绝不能把 store.logs()[0] 当「本轮结果」回给前端。后台线程才
+        刚启动，日志里最新一条几乎必然是别的订阅上一轮的记录，弹窗会串台
+        （用户反馈：新建「空枪」保存并执行，却弹出「第 23 集还没更新…」）。
+        本轮真正的结果由 _run_sub 写日志并走订阅通知，这里只回执状态。
         """
         sid = str((payload or {}).get("id") or "")
         sub = self.store.get_sub(sid)
@@ -2265,12 +2270,13 @@ class PtSubscriber(_PluginBase):
             # 已完结的不会再去下：拦在这里给个明确提示，别让用户以为点了没用
             return {"ok": False,
                     "message": "这条订阅已完结归档，不会再去下载。要重新补请先在「已完结」里点「恢复到订阅中」"}
-        if not self._start_sub_bg(sid):
-            return {"ok": True, "message": "该订阅已在执行中，稍候按订阅通知看结果"}
-        logs = self.store.logs()
-        return {"ok": True, "message": "已在后台执行一轮，完成后会按订阅通知发送结果",
-                "last": logs[0] if logs else {},
-                "item": next((s for s in self.store.public_subs() if s.get("id") == sid), {})}
+        item = next((s for s in self.store.public_subs() if s.get("id") == sid), {})
+        running = self._start_sub_bg(sid)
+        if not running:
+            return {"ok": True, "running": False, "name": sub.get("name") or "",
+                    "message": "该订阅已在执行中，稍候按订阅通知看结果", "item": item}
+        return {"ok": True, "running": True, "name": sub.get("name") or "",
+                "message": "已在后台执行一轮，完成后会按订阅通知发送结果", "item": item}
 
     def api_sub_reset(self, payload: dict = Body(default={})) -> dict:
         """清空「已下载集数」台账，让订阅从起始集重新补。"""

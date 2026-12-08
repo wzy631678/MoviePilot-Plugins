@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.13';
+const UI_VERSION = '1.5.14';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1492,9 +1492,10 @@ export function mountUI(root, api, opts) {
     try {
       const r = await call('POST', 'sub/run', { id: sub.id });
       await reloadAll();
-      const last = r.last || {};
+      // 后台执行刚启动，本轮结果还没产生；r.last 是全局最新日志，
+      // 用了就会弹成别的订阅的记录（串台），这里只用本次回执 message。
       alert(r.ok
-        ? (r.message || last.message || '已执行完成')
+        ? (r.message || '已在后台执行一轮，结果按订阅通知发送')
         : '执行失败：' + (r.message || '未知错误'));
     } catch (e) {
       alert('执行失败：' + String(e && e.message ? e.message : e));
@@ -2506,11 +2507,18 @@ export function mountUI(root, api, opts) {
         closeForm();
         await reloadAll();
         switchTab('subs');
-        const last = rr.last || {};
-        alert(rr.ok
-          ? '已保存并立即执行：' + (last.message || '完成')
-            + (last.target ? '\n本轮目标：' + last.target : '')
-          : '已保存，但执行失败：' + (rr.message || '未知错误'));
+        // 立即执行是后台跑的，请求回来时本轮结果还没产生。以前这里拿
+        // rr.last（全局最新一条日志）当结果弹，会串成别的订阅的记录。
+        // 现在只回执「已开始」，真正结果走订阅通知 / 运行记录。
+        const runName = (rr.item || {}).name || payload.name || '';
+        if (!rr.ok) {
+          alert('已保存，但执行失败：' + (rr.message || '未知错误'));
+        } else if (rr.running === false) {
+          alert('已保存「' + runName + '」；这条订阅已有一轮在执行中，结果稍后按订阅通知发送。');
+        } else {
+          alert('已保存「' + runName + '」，已在后台开始执行一轮。\n'
+            + '本轮结果完成后会通过订阅通知发给你，运行记录里也会留痕。');
+        }
       } catch (e) {
         showErr(String(e && e.message ? e.message : e));
       } finally {
