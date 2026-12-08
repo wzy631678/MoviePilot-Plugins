@@ -311,10 +311,20 @@ def _name_tier(core: str, title: str) -> int:
     return 3
 
 
+# 只是「规格不合」而不是「片名不对」的淘汰原因：立即执行时可以放宽。
+# 用户点「保存并执行」就是「马上给我下」，站点明明有资源却因为 1080p/H.265
+# 这种规则一条都不下，体验上就是「点了没反应」。
+_SOFT_RULE_REASONS = {
+    "分辨率不符", "编码不符", "来源不符", "无中文字幕", "无特效字幕", "字幕不全",
+    "无字幕", "非促销", "H&R", "无 HDR", "含 HDR", "体积未知", "体积过小",
+    "体积过大", "做种未知", "做种不足",
+}
+
+
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.50"
+    plugin_version = "1.10.51"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1200,6 +1210,8 @@ class PtSubscriber(_PluginBase):
                        (f"第 {target_text} 集" if targets
                         else ("全部未下集" if not one_by_one else "已补齐"))),
             "found": 0, "submitted": 0, "status": "ok", "message": "",
+            # 手动「立即执行」标记：没下到时也要回一条通知，不能只写运行记录
+            "force": bool(force),
             # 明细：站点 / 分辨率 / 集数 / 每条资源，运行记录里直接展示
             "site": "", "resolution": "", "episode": "", "items": [],
         }
@@ -1226,8 +1238,8 @@ class PtSubscriber(_PluginBase):
             return
         try:
             result = self.bridge.search(domains, keyword, self._max_results)
-            passed, _ = filter_candidates(sub, result["items"], self.store.hit_keys(),
-                                          target_ep=(targets or None))
+            passed, rejected = filter_candidates(sub, result["items"], self.store.hit_keys(),
+                                                 target_ep=(targets or None))
             # 补老剧（没填集数区间）也要跳过台账里下过的集：
             # 否则把 1-10 删了腾空间，下一轮又会把 1-10 重新下回来
             if not one_by_one and not is_movie:
@@ -1235,12 +1247,30 @@ class PtSubscriber(_PluginBase):
                 if done_eps:
                     passed = [r for r in passed
                               if not (r.get("episode") and int(r["episode"]) in done_eps)]
+            # 立即执行放宽：严格规则 0 命中时，退回「片名/集数对得上、只是规格不符」
+            # 的候选（例如用户要 1080p·H.265，站点这版只有 2160p·H.265）。
+            # 只在 force（手动点立即执行）时放宽，计划任务仍严格按规则，不乱下。
+            relaxed_note = ""
+            if not passed and force:
+                soft = [r for r in rejected
+                        if not r.get("duplicate")
+                        and str(r.get("reason") or "") in _SOFT_RULE_REASONS]
+                if soft:
+                    passed = soft
+                    relaxed_note = "（规则未命中，已按最接近的一条提交）"
             # 同一集可能有多个版本（H.264 / H.265 / 不同小组）：先按「这个站点上次用的规则」
             # 排（用户要求同站统一），同规则内再看做种数，挑最稳的
             passed = sort_candidates(passed, self.store.prefs())
             entry["found"] = len(passed)
             if not passed:
-                wait = self._schedule_retry(sid, sub)
+                if force:
+                    # 立即执行不进入守候窗口：用户点一次就跑一次，别的订阅照常按计划走。
+                    # 以前这里会排 10 分钟重试、占 120 分钟窗口，看起来像「被别的任务占用」。
+                    self._retry_state.pop(sid, None)
+                    self._cancel_retry(sid)
+                    wait = "本次为立即执行，不进入守候；要再试请再点一次「立即执行」"
+                else:
+                    wait = self._schedule_retry(sid, sub)
                 level = self.bridge.auth_level()
                 auth_note = ("（MP 用户认证临时未通过，站点功能被禁用，会自动重试）"
                              if 0 <= level < 2 else "")
@@ -1257,6 +1287,19 @@ class PtSubscriber(_PluginBase):
                         seen_note = f"；站点已搜到第 {head} 集，{want}有资源但被规则/去重挡掉了"
                     else:
                         seen_note = f"；站点只搜到第 {head} 集，没有{want}"
+                # 搜到资源却被规则挡掉：写清「几条、什么规格」，别让用户以为站点没资源。
+                # 用户实测「空枪」时站点有 4 条，记录却只写「电影还没更新」，看不出原因。
+                total = len(result.get("items") or [])
+                if total:
+                    brief = "；".join(
+                        f"{str(r.get('title') or '')[:28]}（{r.get('reason') or '不符'}）"
+                        for r in rejected[:3])
+                    seen_note += f"；站点搜到 {total} 条，都不符合当前规则：{brief}"
+                    entry["items"] = [
+                        {"title": r.get("title"), "reason": r.get("reason"),
+                         "resolution": resolution_of(r.get("attrs"))}
+                        for r in rejected[:5]
+                    ]
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 self._finish(sub, entry)
@@ -1381,7 +1424,7 @@ class PtSubscriber(_PluginBase):
                 nxt = next_episode(cur) if not is_movie else None
                 # 补跑触发的那一轮（reason 非空）自带接力，这里不重复排，避免两个 job 抢同一集。
                 chained = False
-                if one_by_one and left and not reason:
+                if one_by_one and left and not reason and not force:
                     chained = self._schedule_catchup(sid, 120, "追更接续", min(3, len(left)))
                 head = f"已提交 {len(titles)} 条"
                 if len(done_eps) > 1:
@@ -1394,6 +1437,10 @@ class PtSubscriber(_PluginBase):
                     tail = (f"；下一集等第 {nxt} 集" if nxt
                             else ("；区间内已补齐" if one_by_one else ""))
                 entry["message"] = f"{head}：{titles[0][:40]}" + tail
+                if relaxed_note:
+                    spec = " / ".join(dict.fromkeys(
+                        str(d.get("resolution") or "") for d in details if d.get("resolution")))
+                    entry["message"] += f"\n{relaxed_note}" + (f"，实际规格：{spec}" if spec else "")
             else:
                 msg = (submit.get("results") or [{}])[0].get("message") or "下载器未接受"
                 wait = self._schedule_retry(sid, sub)
@@ -1458,9 +1505,13 @@ class PtSubscriber(_PluginBase):
             return
         submitted = int(entry.get("submitted") or 0)
         is_error = entry.get("status") == "error"
-        if not submitted and not is_error:
+        # 手动「立即执行」没下到也要回一条：用户点完就在等结果，
+        # 只写进运行记录他会以为「点了没反应」。
+        manual_wait = bool(entry.get("force")) and not submitted and not is_error
+        if not submitted and not is_error and not manual_wait:
             return
-        head = "✅ 已提交下载" if submitted else "⚠️ 补搜出错"
+        head = ("✅ 已提交下载" if submitted
+                else ("⚠️ 补搜出错" if is_error else "⚠️ 立即执行没下到"))
         lines = [
             f"订阅：{sub.get('name')}",
             f"目标：{entry.get('target') or '—'}",
@@ -1473,6 +1524,7 @@ class PtSubscriber(_PluginBase):
                 item.get("resolution") or "",
                 item.get("site") or "",
                 f"{item['size_gb']} GB" if item.get("size_gb") else "",
+                item.get("reason") or "",
             ] if b]
             lines.append(f"资源：{item.get('title') or ''}" + (f"（{' · '.join(bits)}）" if bits else ""))
         # 种子发布时间：一眼看清这次下的是几点发出来的（MP 原生下载通知也有这一行）
