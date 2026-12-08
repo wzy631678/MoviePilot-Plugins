@@ -23,7 +23,7 @@ except ImportError:  # 兼容旧版宿主
 
     logger = logging.getLogger("PtSubscriber")
 
-from . import intercept, notify_image, remote, remote_ui
+from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import Store, filter_candidates, pref_score, pref_summary, pubdate_hhmm, sort_candidates
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
@@ -319,7 +319,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.52"
+    plugin_version = "1.10.53"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -403,6 +403,9 @@ class PtSubscriber(_PluginBase):
             # 入库状态也要自己跟上：下载完 → 转移 → 媒体库同步有十几分钟延迟，
             # 界面不能等用户手动点「同步海报」才刷新
             self._install_lib_job()
+            # 整理不对（失败 / 认成别的片）也要自己回头：MP 只自动重试「失败」，
+            # 认错片的记录在它那儿是「成功」，不盯就永远停在下载中
+            self._install_fix_job()
         except Exception as exc:
             logger.error(f"[{self.plugin_name}] 调度器启动失败：{type(exc).__name__}: {exc}")
             self._scheduler = None
@@ -1092,6 +1095,178 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 装不上就只靠手动同步
             logger.warning(f"[{self.plugin_name}] 入库状态巡检注册失败：{type(exc).__name__}: {exc}")
 
+    # ------------------------------------- 整理自检：认错片 / 整理失败 → 自动重新整理
+    # 用户明确要的：「整理不对的时候自动重新整理」，不是再让他去整理记录里点重试。
+    # MP 自己的自动重试只认 status=False；认错片（《空枪》→《V星入侵》）它是当成功
+    # 存进历史的，永远不会回头，所以这两种都得插件自己盯。
+    FIX_MINUTES = 5        # 巡检间隔：只读本地库，5 分钟一轮很轻
+    FIX_GAP_MINUTES = 10   # 同一条两次重整至少隔 10 分钟：重整要清旧文件、再硬链
+    FIX_FRESH_DAYS = 7     # 只盯最近 7 天的提交，老账不再翻
+    FIX_MAX_TRIES = transferfix.MAX_FIX_TRIES
+
+    def _now_text(self) -> str:
+        try:
+            return self._now_dt().strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:  # noqa: BLE001 - 时间格式化不该让巡检挂掉
+            return time.strftime("%Y-%m-%d %H:%M:%S")
+
+    def _install_fix_job(self) -> None:
+        """装整理自检：开机 100 秒后先跑一遍，之后每 5 分钟一次。"""
+        if not self._scheduler:
+            return
+        from datetime import timedelta
+
+        from apscheduler.triggers.interval import IntervalTrigger
+
+        try:
+            self._scheduler.add_job(
+                self._auto_fix_transfers, "date",
+                run_date=self._now_dt() + timedelta(seconds=100),
+                id="fix:boot", name="整理自检：开机对齐",
+                replace_existing=True, max_instances=1,
+            )
+            self._scheduler.add_job(
+                self._auto_fix_transfers, IntervalTrigger(minutes=self.FIX_MINUTES, timezone=TZ),
+                id="fix:watch", name="整理自检：定时巡检",
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - 装不上只是少了自动重整
+            logger.warning(f"[{self.plugin_name}] 整理自检注册失败：{type(exc).__name__}: {exc}")
+
+    def _fix_since(self, hit: dict) -> str:
+        """这条提交的前两天：老台账没 hash 时，按 TMDB 编号反查下载历史的起点。"""
+        raw = str(hit.get("at") or "")[:19]
+        try:
+            from datetime import datetime, timedelta
+
+            at = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+            return (at - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _fix_too_soon(self, hit: dict) -> bool:
+        """这条是不是刚重整过：重整本身要拷/链文件，太密会自己踩自己。"""
+        raw = str(hit.get("fix_at") or "").strip()
+        if not raw:
+            return False
+        try:
+            from datetime import datetime
+
+            last = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+            now = self._now_dt().replace(tzinfo=None)
+            return (now - last).total_seconds() / 60 < self.FIX_GAP_MINUTES
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _auto_fix_transfers(self) -> int:
+        """回读提交过的下载：整理失败、或整理成别的片，按订阅身份自动重整。
+
+        身份永远用订阅自己的 TMDB 编号，不再让 MP 拿种子名猜；同一条最多
+        ``FIX_MAX_TRIES`` 次，成功/放弃都会推一条通知，不刷屏。
+        """
+        try:
+            hits = self.store.hits()
+            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
+        except Exception as exc:  # noqa: BLE001 - 台账读不到就下轮再来
+            logger.debug(f"[{self.plugin_name}] 整理自检读取台账失败：{type(exc).__name__}: {exc}")
+            return 0
+        if not hits or not subs:
+            return 0
+        from datetime import timedelta
+
+        try:
+            cut = (self._now_dt() - timedelta(days=self.FIX_FRESH_DAYS)).strftime("%Y-%m-%d %H:%M")
+        except Exception:  # noqa: BLE001
+            cut = ""
+        fixed = 0
+        for hit in hits:
+            if hit.get("status") != "submitted":
+                continue
+            if hit.get("fix_state") in ("ok", "fixed", "gave_up", "gone"):
+                continue
+            at = str(hit.get("at") or "")[:16]
+            if cut and at and at < cut:
+                continue
+            sub = subs.get(str(hit.get("sub_id") or ""))
+            if not sub:
+                continue
+            try:
+                tid = int(sub.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tid = 0
+            if not tid:
+                continue
+            # v1.10.51 之前的老台账没记 hash / 源目录：inspect 会按订阅 TMDB 编号
+            # 反查下载历史，找到了照样能盯（这里不再把这类记录直接丢掉）
+            h = str(hit.get("hash") or "")
+            p = str(hit.get("path") or "")
+            name = str(sub.get("name") or "").strip() or "订阅"
+            kind = sub.get("kind") or "series"
+            info = transferfix.inspect(download_hash=h, path=p, tmdb_id=tid, kind=kind,
+                                       since=self._fix_since(hit))
+            state = info.get("state")
+            key = str(hit.get("dedup_key") or h or p)
+            if state == "ok":
+                if not hit.get("fix_state"):
+                    # 第一次就读到「对」：记一笔就不再反复查库，台账轻一点
+                    self.store.update_hit(key, fix_state="ok")
+                elif hit.get("fix_state") in ("failed", "wrong", "retrying"):
+                    self.store.update_hit(key, fix_state="fixed", fix_at=self._now_text())
+                    logger.info(f"[{self.plugin_name}] 「{name}」整理已自动修正（TMDB {tid}）")
+                    self._notify("✅ 整理已自动修正｜" + name,
+                                 f"订阅：{name}\n"
+                                 f"《{info.get('title') or sub.get('meta_title') or name}》"
+                                 f"已按订阅的 TMDB {tid} 重新整理，这次进的是对的媒体库。\n"
+                                 "卡片稍后会从「下载中」变成「已完成」。")
+                continue
+            if state not in ("failed", "wrong"):
+                continue
+            tries = int(hit.get("fix_tries") or 0)
+            if tries >= self.FIX_MAX_TRIES:
+                if hit.get("fix_state") != "gave_up":
+                    self.store.update_hit(key, fix_state="gave_up")
+                    logger.warning(f"[{self.plugin_name}] 「{name}」自动重整 {tries} 次仍失败，停止重试")
+                    self._notify("⚠️ 自动重新整理没成功｜" + name,
+                                 f"订阅：{name}\n"
+                                 f"已按订阅身份自动重整 {tries} 次仍未成功"
+                                 f"（最近一次：{info.get('errmsg') or info.get('title') or '原因未知'}）。\n"
+                                 "请到「整理记录」看这条的失败原因，必要时手动「重新生成计划」。")
+                continue
+            if self._fix_too_soon(hit):
+                continue        # 上一轮可能还在拷文件，等下一轮
+            ok, msg = transferfix.reorganize(
+                history_id=info.get("history_id"), src=str(info.get("src") or p or ""),
+                tmdb_id=tid, kind=kind, season=int(sub.get("season") or 0),
+                download_hash=h,
+                downloader=str(hit.get("downloader") or sub.get("downloader_id") or ""),
+            )
+            self.store.update_hit(key, fix_tries=tries + 1, fix_at=self._now_text(),
+                                  fix_state="wrong" if state == "wrong" else "failed")
+            fixed += 1
+            if state == "wrong":
+                got = str(info.get("title") or "别的片")
+                if info.get("media_id"):
+                    got += f"（TMDB {info['media_id']}）"
+                logger.warning(f"[{self.plugin_name}] 「{name}」整理认错：{got} → 按 TMDB {tid} 自动重整")
+                if tries == 0:
+                    self._notify("🔧 整理认错了，已自动重整｜" + name,
+                                 f"订阅：{name}\n"
+                                 f"MP 把这次下载认成了《{got}》，不是订阅的"
+                                 f"《{sub.get('meta_title') or name}》。\n"
+                                 f"已按订阅身份（TMDB {tid}）重新整理，不用你手动点重试。")
+            else:
+                logger.warning(f"[{self.plugin_name}] 「{name}」整理失败："
+                               f"{info.get('errmsg') or '原因未知'} → 自动重整第 {tries + 1} 次")
+                if tries == 0:
+                    self._notify("🔧 整理失败，已自动重整｜" + name,
+                                 f"订阅：{name}\n"
+                                 f"整理失败：{info.get('errmsg') or '原因未知'}。\n"
+                                 f"已按订阅的 TMDB {tid} 自动重新整理（第 {tries + 1} 次），"
+                                 "成功后会再通知你一次。")
+            if not ok:
+                logger.warning(f"[{self.plugin_name}] 「{name}」自动重整未发起：{msg}")
+        return fixed
+
     def _downloader_ready(self, sub: dict) -> tuple[bool, str]:
         """补跑前先确认下载器实例在（刚开机时 qb / transmission 可能还没就绪）。
 
@@ -1380,6 +1555,8 @@ class PtSubscriber(_PluginBase):
                     "size_gb": pick.get("size_gb"),
                     "downloader": submit.get("downloader"),
                     "hash": row.get("hash", ""),
+                    # 源目录：整理自检按它找整理记录（认错片时凭它重新整理）
+                    "path": row.get("path", ""),
                     "episode": pick.get("episode"),
                     "status": "submitted",
                 })
@@ -2536,6 +2713,8 @@ class PtSubscriber(_PluginBase):
                     "sub_id": str(data.get("sub_id") or ""), "sub": src,
                     "dedup_key": row["key"], "title": title,
                     "downloader": result.get("downloader"), "status": "submitted",
+                    # 手动挑的也要能被整理自检盯上（认错片一样自动重整）
+                    "hash": row.get("hash") or "", "path": row.get("path") or "",
                 })
             if accepted:
                 lines = [f"来源：{src}",
@@ -3670,10 +3849,12 @@ class PtSubscriber(_PluginBase):
             )
         except Exception as exc:  # noqa: BLE001
             return f"提交下载器失败：{type(exc).__name__}: {str(exc)[:140]}"
-        ok_keys = {r.get("key") for r in (result.get("results") or []) if r.get("ok")}
+        rows_by_key = {str(r.get("key")): r for r in (result.get("results") or [])}
+        ok_keys = {k for k, r in rows_by_key.items() if r.get("ok")}
         done = [c for c in chosen if (c.get("key") or "") in ok_keys]
         sub_id = str(pending.get("sub_id") or "")
         for c in done:
+            got = rows_by_key.get(str(c.get("key"))) or {}
             self.store.add_hit({
                 "sub_id": sub_id, "sub": "远程直下" if not sub_id else "订阅先手",
                 "dedup_key": c.get("key") or "",
@@ -3682,6 +3863,7 @@ class PtSubscriber(_PluginBase):
                 "resolution": resolution_of(c.get("attrs")),
                 "size_gb": c.get("size_gb"),
                 "downloader": result.get("downloader"), "status": "submitted",
+                "hash": got.get("hash") or "", "path": got.get("path") or "",
             })
             # 远程直下也记偏好：QQ/微信里挑过 H.265，网页订阅下一轮就跟着用 H.265
             self.store.remember_pref(c.get("domain") or c.get("site"),

@@ -250,6 +250,24 @@ class Store:
         items.insert(0, {**hit, "at": _now()})
         self.backend.save("hits", items[: self.hit_limit])
 
+    def update_hit(self, key: str, **fields) -> bool:
+        """按去重键（或 hash）更新一条提交台账。
+
+        整理自检要记住「这条已经自动重整过几次、什么时候试的」，
+        写在 hits 里而不是另开一张表：清运行记录时一起清，不会留下对不上的孤儿状态。
+        """
+        key = str(key or "")
+        if not key or not fields:
+            return False
+        items = self.hits()
+        for item in items:
+            if key not in (str(item.get("dedup_key") or ""), str(item.get("hash") or "")):
+                continue
+            item.update(fields)
+            self.backend.save("hits", items)
+            return True
+        return False
+
     # ---------------------------------------------- 站点资源偏好（上次用的编码/分辨率等）
     def prefs(self) -> dict:
         raw = self.backend.load("prefs", {}) or {}

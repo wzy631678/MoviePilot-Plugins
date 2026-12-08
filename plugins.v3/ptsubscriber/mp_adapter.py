@@ -437,7 +437,7 @@ class MPBridge:
     def _bind_download_history(*, info: Any, content: Any, download_dir: str,
                                downloader: str, download_hash: str,
                                media: dict | None,
-                               episodes: list[int] | None) -> None:
+                               episodes: list[int] | None) -> str:
         """给直连下载器提交的任务补一条 DownloadHistory。
 
         MP 原生订阅在 add_torrent 之前就把「哪部剧 / 哪一季哪一集 / TMDB ID」
@@ -451,32 +451,34 @@ class MPBridge:
             # 用户实测猜成了《V星入侵》，所以这里必须留痕，下次看日志能直接定位。
             logger.warning(f"[PtSubscriber] 下载历史未绑定：缺少 {'TMDB 身份' if not media else '任务 hash'}"
                            f"（{getattr(info, 'title', '')[:60]}）")
-            return
+            return ""
         try:
             tid = int(media.get("tmdb_id") or 0)
         except (TypeError, ValueError):
             tid = 0
         if not tid:
-            return
+            return ""
         try:
             from app.application.history import DownloadFileWrite, DownloadHistoryWrite
             from app.application.torrent.download import TorrentHelper
             from app.chain.download import DownloadChain
         except Exception as exc:  # pragma: no cover - 老宿主没有这些模块
             logger.warning(f"[PtSubscriber] 下载历史绑定跳过（宿主 API 不可用）：{type(exc).__name__}: {exc}")
-            return
+            return ""
         try:
             chain = DownloadChain()
             repo = getattr(chain, "download_history_repository", None)
             if repo is None:
                 logger.warning("[PtSubscriber] 下载历史绑定跳过：宿主没有 download_history_repository")
-                return
-            if repo.get_by_hash(download_hash):
-                return  # MP 自己写过就不重复补
+                return ""
+            existed = repo.get_by_hash(download_hash)
+            if existed:
+                # MP 自己写过就不重复补；但要把源目录交回去，整理自检要用它查整理记录
+                return str(getattr(existed, "path", "") or "")
             folder_name, file_list = TorrentHelper().get_fileinfo_from_torrent_content(content)
         except Exception as exc:  # pragma: no cover - 绑定失败不能影响下载
             logger.warning(f"[PtSubscriber] 读取种子文件清单失败：{type(exc).__name__}: {exc}")
-            return
+            return ""
 
         from pathlib import Path
 
@@ -535,8 +537,10 @@ class MPBridge:
         try:
             repo.add(history, tuple(files))
             logger.info(f"[PtSubscriber] 下载历史已绑定 TMDB：{title or tid} / {seasons} {episode_text} / {download_hash[:12]}")
+            return path.as_posix()
         except Exception as exc:  # pragma: no cover
             logger.warning(f"[PtSubscriber] 补写下载历史失败：{type(exc).__name__}: {exc}")
+            return ""
 
     @staticmethod
     def _build_kwargs(inst: Any, *, content: Any, download_dir: str,
@@ -676,16 +680,19 @@ class MPBridge:
                     if not torrent_hash:
                         logger.warning("[PtSubscriber] 下载器没有返回任务 hash，种子里也没解析出来："
                                        "这条下载的整理只能按文件名猜，可能认错片")
+                item_path = ""
                 if ok:
-                    self._bind_download_history(
+                    item_path = self._bind_download_history(
                         info=info, content=content, download_dir=save_path,
                         downloader=downloader, download_hash=str(torrent_hash),
                         media=media,
                         episodes=(episodes_by_key or {}).get(key) if episodes_by_key else None,
-                    )
+                    ) or ""
                 results.append({
                     "key": key, "ok": ok,
                     "hash": torrent_hash,
+                    # 源目录带回去写进台账：整理自检靠它找整理记录（认错片时要按它重整）
+                    "path": item_path,
                     "message": "已提交下载器" if ok else "下载器拒绝添加",
                 })
             except Exception as exc:
