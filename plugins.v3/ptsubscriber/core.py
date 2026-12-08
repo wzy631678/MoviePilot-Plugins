@@ -251,7 +251,7 @@ class Store:
         self.backend.save("hits", items[: self.hit_limit])
 
     def update_hit(self, key: str, **fields) -> bool:
-        """按去重键（或 hash）更新一条提交台账。
+        """按去重键（或 hash / 下载目录）更新一条提交台账。
 
         整理自检要记住「这条已经自动重整过几次、什么时候试的」，
         写在 hits 里而不是另开一张表：清运行记录时一起清，不会留下对不上的孤儿状态。
@@ -261,7 +261,12 @@ class Store:
             return False
         items = self.hits()
         for item in items:
-            if key not in (str(item.get("dedup_key") or ""), str(item.get("hash") or "")):
+            # path 也要认：老台账（v1.10.51 之前）没 dedup_key / hash，
+            # 只有下载目录，不认它的话「重整次数」写不回去——那条就会被
+            # 每 5 分钟重整一次，永远到不了上限。
+            if key not in (str(item.get("dedup_key") or ""),
+                           str(item.get("hash") or ""),
+                           str(item.get("path") or "")):
                 continue
             item.update(fields)
             self.backend.save("hits", items)

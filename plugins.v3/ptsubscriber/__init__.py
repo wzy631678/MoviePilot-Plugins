@@ -319,7 +319,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.54"
+    plugin_version = "1.10.55"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1103,6 +1103,7 @@ class PtSubscriber(_PluginBase):
     FIX_GAP_MINUTES = 10   # 同一条两次重整至少隔 10 分钟：重整要清旧文件、再硬链
     FIX_FRESH_DAYS = 7     # 只盯最近 7 天的提交，老账不再翻
     FIX_MAX_TRIES = transferfix.MAX_FIX_TRIES
+    FIX_MAX_PER_RUN = 2    # 一轮最多重整 2 条：一口气硬链 10 部会把 NAS IO 打满
 
     def _now_text(self) -> str:
         try:
@@ -1172,6 +1173,11 @@ class PtSubscriber(_PluginBase):
             return 0
         if not hits or not subs:
             return 0
+        # 写不回次数的台账（连 dedup_key / hash / path 都没有）：本次运行不再碰，
+        # 否则它会每 5 分钟重整一次，永远到不了上限
+        deny = self.__dict__.get("_fix_unwritable")
+        if deny is None:
+            deny = self.__dict__["_fix_unwritable"] = set()
         from datetime import timedelta
 
         try:
@@ -1196,16 +1202,20 @@ class PtSubscriber(_PluginBase):
                 tid = 0
             if not tid:
                 continue
-            # v1.10.51 之前的老台账没记 hash / 源目录：inspect 会按订阅 TMDB 编号
-            # 反查下载历史，找到了照样能盯（这里不再把这类记录直接丢掉）
+            # 台账必须有一个能写回去的键：没有键就记不住「重整过几次」，
+            # 那这条会被每 5 分钟重整一次没有尽头，索性不动它
+            # （v1.10.51 之前的老台账没 hash：inspect 会按订阅 TMDB 编号反查
+            #   下载历史，找到了照样能盯，只是次数得能写回 path 上）
             h = str(hit.get("hash") or "")
             p = str(hit.get("path") or "")
+            key = str(hit.get("dedup_key") or h or p or "")
+            if not key or key in deny:
+                continue
             name = str(sub.get("name") or "").strip() or "订阅"
             kind = sub.get("kind") or "series"
             info = transferfix.inspect(download_hash=h, path=p, tmdb_id=tid, kind=kind,
                                        since=self._fix_since(hit))
             state = info.get("state")
-            key = str(hit.get("dedup_key") or h or p)
             if state == "ok":
                 if hit.get("fix_state") in ("failed", "wrong"):
                     self.store.add_log({
@@ -1248,14 +1258,22 @@ class PtSubscriber(_PluginBase):
                 continue
             if self._fix_too_soon(hit):
                 continue        # 上一轮可能还在拷文件，等下一轮
+            if fixed >= self.FIX_MAX_PER_RUN:
+                # 剩下的留给下一轮（5 分钟后）：硬链很吃 IO，不在一轮里扎堆
+                logger.debug(f"[{self.plugin_name}] 本轮已重整 {fixed} 条，其余下轮继续")
+                break
             ok, msg = transferfix.reorganize(
                 history_id=info.get("history_id"), src=str(info.get("src") or p or ""),
                 tmdb_id=tid, kind=kind, season=int(sub.get("season") or 0),
                 download_hash=h,
                 downloader=str(hit.get("downloader") or sub.get("downloader_id") or ""),
             )
-            self.store.update_hit(key, fix_tries=tries + 1, fix_at=self._now_text(),
-                                  fix_state="wrong" if state == "wrong" else "failed")
+            if not self.store.update_hit(key, fix_tries=tries + 1, fix_at=self._now_text(),
+                                         fix_state="wrong" if state == "wrong" else "failed"):
+                # 次数写不回去 = 上限失效，这条会被无限重整：本次运行直接拉黑
+                deny.add(key)
+                logger.warning(f"[{self.plugin_name}] 「{name}」重整次数写不回台账"
+                               f"（key={key[:40]}），本次运行不再自动重整它")
             fixed += 1
             if state == "wrong":
                 got = str(info.get("title") or "别的片")
