@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.15';
+const UI_VERSION = '1.5.16';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1080,7 +1080,8 @@ export function mountUI(root, api, opts) {
   // 但用户不会一直点刷新。每 45 秒静默拉一次卡片数据，真有变化才重画（不打断操作、不跳动）。
   function subsSignature(list) {
     return JSON.stringify((list || []).map((s) => [s.id, s.enabled, s.lib_in, s.lib_count,
-      s.done_eps, s.scope_done, s.next_run_at, s.last_run_at, s.poster_url, s.last_status]));
+      s.done_eps, s.scope_done, s.next_run_at, s.last_run_at, s.poster_url, s.last_status,
+      s.archived, s.dl_state]));
   }
   let tickBusy = false;
   async function autoRefresh() {
@@ -1720,8 +1721,11 @@ export function mountUI(root, api, opts) {
     // 主数字改成集号口径「下到第 21 集」，集数总量放到第二行小字，两边互补不打架。
     const scHigh = Number(sub.scope_high || 0) || Math.min(high || 0, scEnd || high || 0);
     if (sub.kind === 'movie') {
-      // 电影只有「入了没入」两种状态：入库了就直接写在主数字上，别只留个「电影」
-      prog.append(el('b', '', sub.lib_in ? '已入库' : (done ? '已下载' : '电影')));
+      // 电影只有三种状态：下好了（入库）、正在下载、还没开始。
+      // 不再写「待补 1 集」——电影就一集，没有「下次」也没有进度条。
+      const mtext = sub.lib_in ? '已完成'
+        : (sub.dl_state === 'downloading' ? '下载中' : '待下载');
+      prog.append(el('b', '', mtext));
     } else if (scHigh) {
       // 「下到 21 集」而不是「下到第 21 集」：430px 手机两列时卡片内容只有 ~170px，
       // 多一个「第」字就会被挤成「下到第 21 / 集」两行，完整说法放悬停提示里
@@ -1760,6 +1764,14 @@ export function mountUI(root, api, opts) {
       whenTitle = sub.kind === 'movie'
         ? '这部电影已经在媒体库里了，不会再下载'
         : `订阅的第 ${scStart}~${scEnd} 集已全部下完（${scDone}/${scTotal}），TMDB 这一季也没有新集了，不会再补`;
+    } else if (sub.dl_state === 'downloading') {
+      // 已经提交、还在下载 / 等整理入库：这一行写「下载中」比「待补 3 集」有用得多，
+      // 一眼看得出「系统真的动了」，不用去翻运行记录。
+      whenText = '下载中';
+      whenTitle = (sub.kind === 'movie'
+        ? '电影已提交下载，正在下载 / 等待整理入库；入库后自动进入「已完结」'
+        : '已提交下载，正在下载 / 等待整理入库；这一集进媒体库后就变成「已完成」')
+        + (sub.next_run_at ? `（下次检查 ${sub.next_run_at}）` : '');
     } else if (sub.air_next_date && !sub.air_done && (nextInScope || !nextEp)) {
       // 优先显示「下一集真正播出的日期」：这是下次需要下载的日子。
       // 订阅区间已到最后一集但还没下完时（区间 > 实际集数），air_next_date
@@ -1779,11 +1791,17 @@ export function mountUI(root, api, opts) {
         + (sub.air_done ? 'TMDB 这一季已播完，' : '')
         + '到点会自动再去站点补搜'
         + (sub.next_run_at ? `（下次 ${sub.next_run_at}）` : '');
-    } else if (sub.next_run_at) {
+    } else if (sub.next_run_at && sub.kind !== 'movie') {
       whenText = nextLabel(sub.next_run_at);
       const t = Date.parse(String(sub.next_run_at).replace(' ', 'T'));
       whenTitle = '下次更新 ' + sub.next_run_at
         + (isFinite(t) ? '（' + WEEK[new Date(t).getDay()] + '）' : '');
+    } else if (sub.kind === 'movie') {
+      // 电影没提交过：不谈「下次更新」，只说还没下
+      whenText = sub.enabled ? '待下载' : '已停用';
+      whenTitle = sub.enabled
+        ? '还没提交下载：点「立即执行」马上搜一轮，或到点自动去站点搜'
+        : '订阅已停用';
     } else if (sub.last_run_at) {
       whenText = ago(sub.last_run_at);
       whenTitle = '上次执行 ' + sub.last_run_at;
@@ -1808,10 +1826,12 @@ export function mountUI(root, api, opts) {
       if (sub.lib_in) {
         info.append(el('span', 'pts-libtag', '媒体库已入库'));
         info.title = '媒体库里（或转移记录里）已经有这部电影了，不用再下';
+      } else if (sub.dl_state === 'downloading') {
+        info.append(el('span', '', '下载器已收 · 等待转移入库'));
+        info.title = '下载器已经收下这部电影，等 MP 刮削转移进媒体库；入库后自动移入「已完结」';
       } else {
-        info.append(el('span', '', done ? '下载器已收 · 等待转移入库' : '还没下载'));
-        info.title = done ? '下载器已收，等 MP 刮削转移进媒体库'
-          : '还没搜到或还没提交，到点会自动去站点找';
+        info.append(el('span', '', '还没下载'));
+        info.title = '还没搜到或还没提交，点「立即执行」马上搜一轮，或到点自动去站点找';
       }
       card.append(info);
     } else if (scTotal) {

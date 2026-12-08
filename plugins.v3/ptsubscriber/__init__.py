@@ -311,20 +311,15 @@ def _name_tier(core: str, title: str) -> int:
     return 3
 
 
-# 只是「规格不合」而不是「片名不对」的淘汰原因：立即执行时可以放宽。
-# 用户点「保存并执行」就是「马上给我下」，站点明明有资源却因为 1080p/H.265
-# 这种规则一条都不下，体验上就是「点了没反应」。
-_SOFT_RULE_REASONS = {
-    "分辨率不符", "编码不符", "来源不符", "无中文字幕", "无特效字幕", "字幕不全",
-    "无字幕", "非促销", "H&R", "无 HDR", "含 HDR", "体积未知", "体积过小",
-    "体积过大", "做种未知", "做种不足",
-}
+# 资源规则是硬要求：写 1080p 就只下 1080p，写 H.265 就只下 H.265。
+# 曾经有过「立即执行时放宽规格」的做法，结果给用户下了 4K，已经撤掉。
+# 0 命中时宁可不下载，把站点实际有什么写进记录和通知，由用户决定改不改规则。
 
 
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.51"
+    plugin_version = "1.10.52"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1219,15 +1214,28 @@ class PtSubscriber(_PluginBase):
             entry.update(status="skipped", message="未勾选站点")
             self._finish(sub, entry)
             return
-        # 电影已经入库了就别再搜一遍：媒体库里有、下载器里还留着种子，很容易又下一遍。
+        # 电影就一集：下过一轮就不再重复搜。
+        #   · 已入库 → 直接归档进「已完结」，之后连计划任务都不会再跑；
+        #   · 已提交还在下载 / 等整理 → 也跳过，别把同一部电影下第二遍。
         # 想换版本时用顶部「找资源」手动挑一条，比让计划任务盲搜更准。
-        if is_movie and sub.get("lib_in"):
-            self._retry_state.pop(sid, None)
-            self._cancel_retry(sid)
-            entry.update(status="skipped",
-                         message="媒体库里已经有这部电影，不再重复下载（想换版本用「找资源」手动挑一条）")
-            self._finish(sub, entry)
-            return
+        if is_movie:
+            if sub.get("lib_in"):
+                self._retry_state.pop(sid, None)
+                self._cancel_retry(sid)
+                archived = self._maybe_archive(self.store.get_sub(sid) or sub)
+                entry.update(status="skipped",
+                             message=("媒体库里已经有这部电影，已移入「已完结」，不会再下第二次"
+                                      if archived else
+                                      "媒体库里已经有这部电影，不再重复下载（想换版本用「找资源」手动挑一条）"))
+                self._finish(sub, entry)
+                return
+            if self._dl_state(self.store.get_sub(sid) or sub) == "downloading":
+                self._retry_state.pop(sid, None)
+                self._cancel_retry(sid)
+                entry.update(status="skipped",
+                             message="上一轮已经提交，正在下载 / 等待入库，电影只下一轮，不重复再搜")
+                self._finish(sub, entry)
+                return
         if one_by_one and not targets:
             self._retry_state.pop(sid, None)
             self._cancel_retry(sid)
@@ -1247,19 +1255,10 @@ class PtSubscriber(_PluginBase):
                 if done_eps:
                     passed = [r for r in passed
                               if not (r.get("episode") and int(r["episode"]) in done_eps)]
-            # 立即执行放宽：严格规则 0 命中时，退回「片名/集数对得上、只是规格不符」
-            # 的候选（例如用户要 1080p·H.265，站点这版只有 2160p·H.265）。
-            # 只在 force（手动点立即执行）时放宽，计划任务仍严格按规则，不乱下。
-            relaxed_note = ""
-            if not passed and force:
-                soft = [r for r in rejected
-                        if not r.get("duplicate")
-                        and str(r.get("reason") or "") in _SOFT_RULE_REASONS]
-                if soft:
-                    passed = soft
-                    relaxed_note = "（规则未命中，已按最接近的一条提交）"
-            # 同一集可能有多个版本（H.264 / H.265 / 不同小组）：先按「这个站点上次用的规则」
-            # 排（用户要求同站统一），同规则内再看做种数，挑最稳的
+            # 只提交严格符合规则的资源。曾经为了「点了立即执行必须下到点东西」
+            # 在 0 命中时放宽到「片名对、只是规格不符」，结果用户规则写的是
+            # 1080p·H.265，实际给他下了 4K —— 规格是硬要求，宁可不下载也不能下错版本。
+            # 0 命中时把站点有什么、为什么被挡写清楚，让人自己决定要不要改规则。
             passed = sort_candidates(passed, self.store.prefs())
             entry["found"] = len(passed)
             if not passed:
@@ -1410,8 +1409,11 @@ class PtSubscriber(_PluginBase):
                 # 按这次下到的种子发布时间，自动校准下一次的下载时间点。
                 # 例：19:00 去下、种子 18:00 就发了 → 下次提前到 18:00 守候；
                 # 再下到 18:30 发的 → 顺延到 18:30。只动这一条订阅，不动别的。
-                new_time = pick_calibrated_time(
-                    pubdates, cur.get("schedule_mode") or "", cur.get("schedule_time") or "")
+                # 电影没有「下一集」，下完这一条就结束了，校准时间毫无意义，直接跳过。
+                new_time = ("" if is_movie else
+                            pick_calibrated_time(
+                                pubdates, cur.get("schedule_mode") or "",
+                                cur.get("schedule_time") or ""))
                 if new_time:
                     old_time = str(cur.get("schedule_time") or "")
                     self.store.set_sub_fields(sid, schedule_time=new_time)
@@ -1433,14 +1435,16 @@ class PtSubscriber(_PluginBase):
                     tail = f"；第 {'、'.join(str(x) for x in left)} 集还没种子，2 分钟后自动再补"
                 elif left:
                     tail = f"；下一轮再补第 {'、'.join(str(x) for x in left)} 集"
+                elif is_movie:
+                    # 电影只有这一轮：没有「下一集」，也没有「下次检查」。
+                    # 提交完就等下载 + 入库，入库后由 _check_movie_import 自动归档。
+                    tail = "；电影只下这一轮，入库后自动进「已完结」"
                 else:
                     tail = (f"；下一集等第 {nxt} 集" if nxt
                             else ("；区间内已补齐" if one_by_one else ""))
                 entry["message"] = f"{head}：{titles[0][:40]}" + tail
-                if relaxed_note:
-                    spec = " / ".join(dict.fromkeys(
-                        str(d.get("resolution") or "") for d in details if d.get("resolution")))
-                    entry["message"] += f"\n{relaxed_note}" + (f"，实际规格：{spec}" if spec else "")
+                if is_movie:
+                    self._schedule_movie_check(sid)
             else:
                 msg = (submit.get("results") or [{}])[0].get("message") or "下载器未接受"
                 wait = self._schedule_retry(sid, sub)
@@ -1536,9 +1540,13 @@ class PtSubscriber(_PluginBase):
             lines.append(f"下载时间已自动校准：{entry['time_calibrated']}（下次按新时间守候）")
         if entry.get("message"):
             lines.append(f"结果：{entry['message']}")
-        nxt = self._next_check_text(str(sub.get("id") or ""))
-        if nxt:
-            lines.append(f"下次检查：{nxt}")
+        if (sub.get("kind") or "series") == "movie":
+            # 电影就一集，没有「下次检查」：写个时间只会让人以为明天还会再下一遍
+            lines.append("说明：电影只有一集，下载入库后自动移入「已完结」，不再定时检查")
+        else:
+            nxt = self._next_check_text(str(sub.get("id") or ""))
+            if nxt:
+                lines.append(f"下次检查：{nxt}")
         self._notify(f"{head}｜{sub.get('name')}", "\n".join(lines))
 
     def _next_check_text(self, sid: str) -> str:
@@ -1623,6 +1631,110 @@ class PtSubscriber(_PluginBase):
                 pass
         logger.info(f"[{self.plugin_name}] 「{sub.get('name')}」区间已下完且 TMDB 已播完，移入「已完结」")
         return True
+
+    # ------------------------------------------------- 卡片状态：下载中 / 已完成
+    # 用户要的是「回读确认在下载了就显示下载中，完成了就显示完成」：
+    # 卡片不只要能看「还差几集」，还要看得出这一轮到底有没有动起来。
+    DL_FRESH_HOURS = 72   # 「下载中」只认最近 3 天提交的：下载器删了任务也不会永远挂着
+
+    def _dl_hits(self, hits: list[dict], sid: str, sub: dict) -> list[dict]:
+        """这条订阅最近提交、还没确认入库的下载记录。"""
+        from datetime import timedelta
+
+        try:
+            cut = (self._now_dt() - timedelta(hours=self.DL_FRESH_HOURS)).strftime("%Y-%m-%d %H:%M")
+        except Exception:  # noqa: BLE001 - 时间算不出来就不过滤
+            cut = ""
+        out: list[dict] = []
+        lib = {int(x) for x in (sub.get("library_eps") or [])}
+        for hit in hits or []:
+            if str(hit.get("sub_id") or "") != str(sid):
+                continue
+            if hit.get("status") != "submitted":
+                continue
+            at = str(hit.get("at") or "")[:16]
+            if cut and at and at < cut:
+                continue
+            ep = hit.get("episode")
+            if ep is not None:
+                try:
+                    if int(ep) in lib:
+                        continue      # 这一集已经在媒体库里了，这单下完了
+                except (TypeError, ValueError):
+                    pass
+            out.append(hit)
+        return out
+
+    def _dl_state(self, sub: dict, hits: list[dict] | None = None) -> str:
+        """卡片状态：``downloading`` 有下载在跑，``done`` 已完成，空串表示没在动。
+
+        只看本插件自己的提交台账 + 媒体库存量，不额外打 TMDB / 数据库：
+        提交过、但那一集（电影是整部）还没进媒体库，就是「下载中」。
+        """
+        if not sub or sub.get("archived"):
+            return ""
+        sid = str(sub.get("id") or "")
+        if (sub.get("kind") or "series") == "movie":
+            if sub.get("lib_in"):
+                return "done"
+            return "downloading" if self._dl_hits(hits if hits is not None else self.store.hits(),
+                                                  sid, sub) else ""
+        pend = self._dl_hits(hits if hits is not None else self.store.hits(), sid, sub)
+        for hit in pend:
+            if hit.get("episode") is None:
+                continue   # 补老剧那种整包提交没有集号，判断不了就按「没在动」
+            return "downloading"
+        return ""
+
+    def _schedule_movie_check(self, sid: str, delay: int = 60) -> None:
+        """电影提交后回读媒体库：入库了就归档，没入库过 5 分钟再看。"""
+        if not self._scheduler:
+            return
+        from datetime import timedelta
+
+        try:
+            self._scheduler.add_job(
+                self._check_movie_import, "date",
+                run_date=self._now_dt() + timedelta(seconds=delay),
+                args=[sid, 0], id=f"moviecheck:{sid}",
+                name="电影入库检查", replace_existing=True, max_instances=1,
+            )
+        except Exception as exc:  # noqa: BLE001 - 排不上也不影响下载
+            logger.debug(f"[{self.plugin_name}] 电影入库检查排程失败：{type(exc).__name__}: {exc}")
+
+    def _check_movie_import(self, sid: str, tries: int = 0) -> None:
+        """电影只有一轮：入库了就自动进「已完结」，没入库就等下一轮再看。
+
+        电影的「已完成」唯一标准是媒体库里有没有这部，而 MP 是下载完才转移、
+        转移完才同步媒体库，所以下完那一刻还得回读一次，不能等人打开页面才更新。
+        """
+        sub = self.store.get_sub(sid)
+        if not sub or sub.get("archived") or (sub.get("kind") or "series") != "movie":
+            return
+        try:
+            self._refresh_schedule_cache(sub)
+        except Exception as exc:  # noqa: BLE001 - 读不到媒体库下轮再试
+            logger.debug(f"[{self.plugin_name}] 电影入库回读失败：{type(exc).__name__}: {exc}")
+        cur = self.store.get_sub(sid) or sub
+        if cur.get("lib_in"):
+            if self._maybe_archive(cur):
+                self._notify("✅ 电影已入库｜" + str(cur.get("name") or ""),
+                             f"订阅：{cur.get('name')}\n"
+                             "电影已下载并入库，任务自动移入「已完结」，不会再重复下载。")
+            return
+        if tries >= 12 or not self._scheduler:
+            return       # 一小时还没入库就不再盯，等用户打开页面时再看
+        from datetime import timedelta
+
+        try:
+            self._scheduler.add_job(
+                self._check_movie_import, "date",
+                run_date=self._now_dt() + timedelta(minutes=5),
+                args=[sid, tries + 1], id=f"moviecheck:{sid}",
+                name="电影入库检查", replace_existing=True, max_instances=1,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _air_stale(self, sub: dict) -> bool:
         """播出日缓存过期没有：从没查过、还是「下一集」的日期已经过去了。
@@ -1771,25 +1883,35 @@ class PtSubscriber(_PluginBase):
             from datetime import datetime as _dt
             now_ts = _dt.now()
             stale = []
+            movies = []
             for s in self.store.subs():
-                if not s.get("tmdb_id") or (s.get("kind") or "series") == "movie":
-                    continue
-                if not s.get("lib_synced") or not s.get("air_state"):
-                    stale.append((0, s))
+                if not s.get("tmdb_id") or s.get("archived"):
                     continue
                 raw = str(s.get("lib_at") or "")
                 try:
                     age = (now_ts - _dt.strptime(raw, "%Y-%m-%d %H:%M:%S")).total_seconds()
                 except (TypeError, ValueError):
                     age = 1e9   # 没有时间戳的当「很久没刷」
+                if (s.get("kind") or "series") == "movie":
+                    # 电影只有「入了没入」一个状态：下完转移进库就该立刻翻成已完成，
+                    # 所以在订阅中的电影 2 分钟回读一次媒体库（每请求最多 1 条）。
+                    if age > 120:
+                        movies.append(s)
+                    continue
+                if not s.get("lib_synced") or not s.get("air_state"):
+                    stale.append((0, s))
+                    continue
                 if age > 600:   # 10 分钟以上才重刷，避免刷新页面就重复查
                     stale.append((age, s))
             stale.sort(key=lambda x: -x[0])
             for _, sub in stale[:2]:
                 self._refresh_schedule_cache(sub)
+            for sub in movies[:1]:
+                self._refresh_schedule_cache(sub)
         except Exception as exc:  # noqa: BLE001 - 补缓存失败不能影响列表加载
             logger.debug(f"[{self.plugin_name}] 列表接口补媒体库缓存失败：{type(exc).__name__}: {exc}")
         items = self.store.public_subs()
+        hits = self.store.hits()
         # 下次执行时间直接问调度器，避免重启后库里存的是旧值
         for item in items:
             text = self._next_run_text(item.get("id", ""))
@@ -1814,6 +1936,9 @@ class PtSubscriber(_PluginBase):
             # 满足就自动挪进「已完结」（只用缓存字段，不打 TMDB）
             if self._maybe_archive(item):
                 item["archived"] = True
+            # 卡片状态：提交过但还没进媒体库 = 下载中；入库了 = 已完成。
+            # 电影归档后一律没有「下载中」，避免「已完结」里还挂着进度。
+            item["dl_state"] = self._dl_state(item, hits)
         return {"ok": True, "items": items}
 
     def api_notify_test(self, payload: dict = Body(default={})) -> dict:

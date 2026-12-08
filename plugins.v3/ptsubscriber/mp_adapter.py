@@ -447,6 +447,10 @@ class MPBridge:
         这里把订阅已经认准的 TMDB 身份补写回去，让整理按 ID 走。
         """
         if not media or not download_hash:
+            # 没有 hash 就没法把「这次下载」和「哪部片」对上：整理阶段只能按种子名猜。
+            # 用户实测猜成了《V星入侵》，所以这里必须留痕，下次看日志能直接定位。
+            logger.warning(f"[PtSubscriber] 下载历史未绑定：缺少 {'TMDB 身份' if not media else '任务 hash'}"
+                           f"（{getattr(info, 'title', '')[:60]}）")
             return
         try:
             tid = int(media.get("tmdb_id") or 0)
@@ -459,16 +463,19 @@ class MPBridge:
             from app.application.torrent.download import TorrentHelper
             from app.chain.download import DownloadChain
         except Exception as exc:  # pragma: no cover - 老宿主没有这些模块
-            logger.debug(f"[PtSubscriber] 下载历史绑定跳过：{type(exc).__name__}: {exc}")
+            logger.warning(f"[PtSubscriber] 下载历史绑定跳过（宿主 API 不可用）：{type(exc).__name__}: {exc}")
             return
         try:
             chain = DownloadChain()
             repo = getattr(chain, "download_history_repository", None)
-            if repo is None or repo.get_by_hash(download_hash):
+            if repo is None:
+                logger.warning("[PtSubscriber] 下载历史绑定跳过：宿主没有 download_history_repository")
+                return
+            if repo.get_by_hash(download_hash):
                 return  # MP 自己写过就不重复补
             folder_name, file_list = TorrentHelper().get_fileinfo_from_torrent_content(content)
         except Exception as exc:  # pragma: no cover - 绑定失败不能影响下载
-            logger.debug(f"[PtSubscriber] 读取种子文件清单失败：{type(exc).__name__}: {exc}")
+            logger.warning(f"[PtSubscriber] 读取种子文件清单失败：{type(exc).__name__}: {exc}")
             return
 
         from pathlib import Path
@@ -529,7 +536,7 @@ class MPBridge:
             repo.add(history, tuple(files))
             logger.info(f"[PtSubscriber] 下载历史已绑定 TMDB：{title or tid} / {seasons} {episode_text} / {download_hash[:12]}")
         except Exception as exc:  # pragma: no cover
-            logger.debug(f"[PtSubscriber] 补写下载历史失败：{type(exc).__name__}: {exc}")
+            logger.warning(f"[PtSubscriber] 补写下载历史失败：{type(exc).__name__}: {exc}")
 
     @staticmethod
     def _build_kwargs(inst: Any, *, content: Any, download_dir: str,
@@ -655,6 +662,20 @@ class MPBridge:
                 else:
                     ok, hashes = bool(result), []
                 torrent_hash = (hashes[0] if isinstance(hashes, (list, tuple)) and hashes else "")
+                if ok and not torrent_hash:
+                    # qB 旧版只回一句 "Ok."、部分下载器也不回任务 ID：这时以前 hash 是空的，
+                    # 下载历史就写不进去，整理只能拿种子名重新猜——《空枪》的
+                    # `[空枪].V.2026...` 被猜成美剧《V星入侵》又找不到集数，入库直接失败。
+                    # 种子里本来就带 info hash，自己算一遍，别指望下载器的返回值。
+                    try:
+                        from app.application.torrent.download import TorrentHelper
+
+                        torrent_hash = str(TorrentHelper.get_torrent_hash(content) or "")
+                    except Exception as exc:  # noqa: BLE001 - 算不出来只是少了绑定
+                        logger.warning(f"[PtSubscriber] 计算种子 hash 失败：{type(exc).__name__}: {exc}")
+                    if not torrent_hash:
+                        logger.warning("[PtSubscriber] 下载器没有返回任务 hash，种子里也没解析出来："
+                                       "这条下载的整理只能按文件名猜，可能认错片")
                 if ok:
                     self._bind_download_history(
                         info=info, content=content, download_dir=save_path,

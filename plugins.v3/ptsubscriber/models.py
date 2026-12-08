@@ -231,6 +231,10 @@ def episode_scope(sub: dict) -> dict:
     分母取「区间集数」而不是整季总集数：订阅《仙逆》165-200 时，
     卡片该显示「3/36」，不是「5/200」——200 是整季的总集数，跟这次任务无关。
     """
+    # 电影没有集数：TMDB 给的 total_eps 是 1，照算就会得出「区间 1 集、还差 1 集」，
+    # 卡片上挂一句「待补 1 集」并画一条永远填不满的进度条——电影就一集，没有「下次」。
+    if (sub.get("kind") or "series") == "movie":
+        return {"start": 0, "end": 0, "total": 0, "done": 0, "high": 0, "left": 0}
     start = int(sub.get("ep_start") or 0) or 1
     end = int(sub.get("ep_end") or 0) or int(sub.get("total_eps") or 0) or 0
     span = end - start + 1 if (end and end >= start) else 0
