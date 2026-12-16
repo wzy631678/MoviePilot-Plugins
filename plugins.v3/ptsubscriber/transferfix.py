@@ -225,13 +225,19 @@ def _redo_by_item(src: str, *, tmdb_id: int, kind: str, season: int = 0,
 
 def reorganize(*, history_id: int | None, src: str = "", tmdb_id: int = 0,
                kind: str = "series", season: int = 0,
-               download_hash: str = "", downloader: str = "") -> tuple[bool, str]:
+               download_hash: str = "", downloader: str = "",
+               state: str = "") -> tuple[bool, str]:
     """按订阅身份重新整理一次。返回 ``(是否已发起, 说明)``。"""
     if not tmdb_id:
         return False, "订阅没有 TMDB 编号"
     src = _norm(src)
     try:
-        if history_id:
+        # 「认错片」的整理记录是成功（status=1），_re_transfer 会把任务交给
+        # do_transfer(manual=True)，但整理链的历史门禁只放行失败记录，成功记录
+        # 直接回「已整理过，如需重新处理请删除整理记录」——旧文件删了却没重新入库。
+        # 所以 wrong 必须走下面 reorganize=True 的手动整理：先清旧记录/旧目标文件，
+        # 再按订阅身份重建。
+        if state != "wrong" and history_id:
             ok, msg = _redo_by_history(int(history_id), tmdb_id=tmdb_id, kind=kind)
             if ok:
                 return True, msg or ""
