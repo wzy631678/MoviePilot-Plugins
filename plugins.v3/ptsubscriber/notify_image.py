@@ -201,14 +201,31 @@ def _upload_media(url: str, token: str) -> dict:
     return {"ref": ref, "image_id": str(done.get("image_id") or ""), "used": time.time()}
 
 
+def _cache_key(url: str) -> str:
+    """缓存键归一到原始 TMDB 图床域名。
+
+    补丁会先把 image 换成 ``media.themoviedb.org`` 兜底，再对 Markdown 正文做
+    替换。如果直接用换过的 URL 当缓存键，同一张海报会存两份、往素材库传两次
+    （实测同一张图产生了两个 image_id）。这里把可达域名还原成 ``image.tmdb.org``
+    做键；下载原图仍用传进来的 URL（新域名更稳），只是不再重复占素材配额。
+    """
+    text = str(url or "").strip()
+    low = text.lower()
+    for base in ("https://media.themoviedb.org", "http://media.themoviedb.org"):
+        if low.startswith(base):
+            return "https://image.tmdb.org" + text[len(base):]
+    return text
+
+
 def qq_media_ref(url: str) -> str:
     """把一个公网图片 URL 变成 QQ 官方素材引用；失败返回空串（调用方保留原 URL）。"""
     text = str(url or "").strip()
     if not text.startswith("http"):
         return ""
+    key = _cache_key(text)
     with _lock:
         cache = _load_cache()
-        item = cache.get(text)
+        item = cache.get(key)
         if isinstance(item, dict) and item.get("ref"):
             item["used"] = time.time()
             _save_cache(cache)
@@ -221,16 +238,16 @@ def qq_media_ref(url: str) -> str:
         except Exception as exc:  # noqa: BLE001 - 上传失败不能影响通知
             logger.warning(f"[PtSubscriber] QQ 素材上传失败，本次沿用原图 URL：{type(exc).__name__}: {exc}")
             return ""
-        cache[text] = entry
+        cache[key] = entry
         if len(cache) > _CACHE_LIMIT:
             oldest = sorted(cache.items(), key=lambda kv: float(kv[1].get("used") or 0))
-            for key, old in oldest[:len(cache) - _CACHE_LIMIT]:
+            for old_key, old in oldest[:len(cache) - _CACHE_LIMIT]:
                 try:
                     if old.get("image_id"):
                         _api_delete(str(old["image_id"]), token)
                 except Exception:  # noqa: BLE001
                     pass
-                cache.pop(key, None)
+                cache.pop(old_key, None)
         _save_cache(cache)
         logger.info(f"[PtSubscriber] QQ 通知图片已上传素材库：{text[:70]} -> {entry['ref'][:50]}")
         return str(entry["ref"])
