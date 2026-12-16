@@ -434,6 +434,50 @@ class MPBridge:
             return ""
 
     @staticmethod
+    def _mp_download_root(download_dir: str) -> str:
+        """下载器侧保存目录 → MP 目录监控使用的绝对路径。
+
+        目录监控式整理时，MP 拿 fileitem.path（MP 容器里的绝对路径）去
+        ``DownloadHistory.path`` / ``DownloadFiles.fullpath`` 做**精确相等**
+        回查（见 app/chain/transfer/records.py::_resolve_download_history）。
+        下载器侧给的保存目录常常只是「观影」这种相对名，直接写进下载历史
+        两边对不上，整理链拿不到订阅的 TMDB 身份，只能按文件名猜——
+        《天赋》的 ``Gift 2026 S01E04`` 就是这么被认成《礼物 (2026)》的。
+        """
+        p = str(download_dir or "").strip().rstrip("/")
+        if not p:
+            return ""
+        tail = p.rsplit("/", 1)[-1]
+        try:
+            import json
+
+            from app.db import models as M
+
+            from .meta import _db
+
+            with _db() as db:
+                row = (db.query(M.SystemConfig)
+                       .filter(M.SystemConfig.key == "Directories").first())
+                dirs = json.loads(row.value) if row and row.value else []
+        except Exception as exc:  # noqa: BLE001 - 取不到就保持原样，不影响下载
+            logger.debug(f"[PtSubscriber] 读取监控目录失败：{type(exc).__name__}: {exc}")
+            return ""
+        if not isinstance(dirs, list):
+            return ""
+        for monitor_only in (True, False):
+            for d in dirs:
+                if not isinstance(d, dict):
+                    continue
+                path = str(d.get("download_path") or "").strip().rstrip("/")
+                if not path.startswith("/"):
+                    continue
+                if monitor_only and str(d.get("monitor_type") or "") != "monitor":
+                    continue
+                if path.rsplit("/", 1)[-1] == tail or path.endswith("/" + p.lstrip("/")):
+                    return path
+        return ""
+
+    @staticmethod
     def _bind_download_history(*, info: Any, content: Any, download_dir: str,
                                downloader: str, download_hash: str,
                                media: dict | None,
@@ -483,6 +527,11 @@ class MPBridge:
         from pathlib import Path
 
         root = str(download_dir or "").strip()
+        # 目录监控整理按绝对路径精确回查下载历史，这里换成 MP 侧监控根目录，
+        # 否则写进去的相对路径对不上，整理时又会退回按文件名猜。
+        mp_root = MPBridge._mp_download_root(root)
+        if mp_root:
+            root = mp_root
         base = Path(root) / folder_name if folder_name else Path(root)
         if not folder_name and file_list:
             path = Path(root) / file_list[0]

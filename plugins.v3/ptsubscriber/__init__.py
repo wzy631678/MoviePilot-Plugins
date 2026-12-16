@@ -319,7 +319,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.55"
+    plugin_version = "1.10.56"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -375,8 +375,8 @@ class PtSubscriber(_PluginBase):
             notify_image.uninstall()
             return
         self._self_check()
-        # QQ 入库通知的图片走公共代理：QQ 客户端在外网拉 image.tmdb.org 经常失败，
-        # 只剩破图方块。只换图片域名，不动正文/别的渠道；可用表单开关关掉。
+        # QQ 入库通知的图片改用官方素材库引用：换公网域名解决不了破图，
+        # 因为 QQ 开放平台要自己下载转存公网图。只处理图片 URL，不动正文/别的渠道。
         if self._qq_image_proxy:
             try:
                 notify_image.install()
@@ -517,9 +517,9 @@ class PtSubscriber(_PluginBase):
                 "default": 50, "help": "站点搜索时每个站点最多取多少条资源，10-200。",
             },
             {
-                "name": "qq_image_proxy", "label": "QQ 通知图片换可达域名", "type": "switch",
+                "name": "qq_image_proxy", "label": "QQ 通知图片走官方素材库", "type": "switch",
                 "default": True,
-                "help": "QQ 在外网拉老图床 image.tmdb.org 常失败只剩破图；开启后通知里的海报改走 TMDB 官网现用的 media.themoviedb.org（同一张图、路径不变，且没有代理 query）。若你的网络本来就能正常显示 TMDB 图，可关掉。",
+                "help": "QQ 的 Markdown 图片由开放平台去下载转存公网 URL，TMDB 图床在它那侧常拉不到，只剩破图。开启后插件把图片上传到 QQ 官方素材库，通知里改用 qqbot-media:// 引用（发送时由平台转存，不依赖外部网络）；同一张图会缓存复用。上传失败时才回退到 media.themoviedb.org 域名。",
             },
         ]
         return form, {
@@ -1159,6 +1159,17 @@ class PtSubscriber(_PluginBase):
         except Exception:  # noqa: BLE001
             return False
 
+    @staticmethod
+    def _hit_episode_hint(hit: dict) -> str:
+        """从台账的资源名里取集号（E04），用来在同一目录下锁定那条整理记录。"""
+        import re
+
+        m = re.search(r"(?i)E(\d{1,3})", str(hit.get("title") or ""))
+        try:
+            return f"E{int(m.group(1)):02d}" if m else ""
+        except (TypeError, ValueError):
+            return ""
+
     def _auto_fix_transfers(self) -> int:
         """回读提交过的下载：整理失败、或整理成别的片，按订阅身份自动重整。
 
@@ -1171,8 +1182,8 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 台账读不到就下轮再来
             logger.debug(f"[{self.plugin_name}] 整理自检读取台账失败：{type(exc).__name__}: {exc}")
             return 0
-        if not hits or not subs:
-            return 0
+        if not hits:
+            return 0  # 订阅台账可以为空：订阅删掉后已提交的下载仍要被自检盯上
         # 写不回次数的台账（连 dedup_key / hash / path 都没有）：本次运行不再碰，
         # 否则它会每 5 分钟重整一次，永远到不了上限
         deny = self.__dict__.get("_fix_unwritable")
@@ -1193,33 +1204,35 @@ class PtSubscriber(_PluginBase):
             at = str(hit.get("at") or "")[:16]
             if cut and at and at < cut:
                 continue
+            # 订阅可能已经被删/归档（实测「天赋」就是这样）：身份优先用台账里
+            # 自带的 TMDB ID，台账没写就由 inspect 从 DownloadHistory 反查。
             sub = subs.get(str(hit.get("sub_id") or ""))
-            if not sub:
-                continue
             try:
-                tid = int(sub.get("tmdb_id") or 0)
+                tid = int(hit.get("tmdb_id") or (sub or {}).get("tmdb_id") or 0)
             except (TypeError, ValueError):
                 tid = 0
-            if not tid:
-                continue
-            # 台账必须有一个能写回去的键：没有键就记不住「重整过几次」，
-            # 那这条会被每 5 分钟重整一次没有尽头，索性不动它
-            # （v1.10.51 之前的老台账没 hash：inspect 会按订阅 TMDB 编号反查
-            #   下载历史，找到了照样能盯，只是次数得能写回 path 上）
             h = str(hit.get("hash") or "")
             p = str(hit.get("path") or "")
+            # 台账必须有一个能写回去的键：没有键就记不住「重整过几次」，
+            # 那这条会被每 5 分钟重整一次没有尽头，索性不动它
             key = str(hit.get("dedup_key") or h or p or "")
             if not key or key in deny:
                 continue
-            name = str(sub.get("name") or "").strip() or "订阅"
-            kind = sub.get("kind") or "series"
+            name = str(hit.get("sub") or (sub or {}).get("name") or "").strip() or "订阅"
+            kind = hit.get("kind") or (sub or {}).get("kind") or "series"
             info = transferfix.inspect(download_hash=h, path=p, tmdb_id=tid, kind=kind,
-                                       since=self._fix_since(hit))
+                                       since=self._fix_since(hit),
+                                       hint=self._hit_episode_hint(hit))
+            if not tid:
+                try:
+                    tid = int(info.get("tmdb_id") or 0)
+                except (TypeError, ValueError):
+                    tid = 0
             state = info.get("state")
             if state == "ok":
                 if hit.get("fix_state") in ("failed", "wrong"):
                     self.store.add_log({
-                        "sub": name, "sub_id": str(sub.get("id") or ""),
+                        "sub": name, "sub_id": str((sub or {}).get("id") or ""),
                         "target": f"整理已修正：{info.get('title') or name}",
                         "status": "ok", "submitted": 0,
                         "message": "已按订阅的 TMDB 身份重新整理，这次入库正确",
@@ -1232,7 +1245,7 @@ class PtSubscriber(_PluginBase):
                     logger.info(f"[{self.plugin_name}] 「{name}」整理已自动修正（TMDB {tid}）")
                     self._notify("✅ 整理已自动修正｜" + name,
                                  f"订阅：{name}\n"
-                                 f"《{info.get('title') or sub.get('meta_title') or name}》"
+                                 f"《{info.get('title') or (sub or {}).get('meta_title') or name}》"
                                  f"已按订阅的 TMDB {tid} 重新整理，这次进的是对的媒体库。\n"
                                  "卡片稍后会从「下载中」变成「已完成」。")
                 continue
@@ -1244,7 +1257,7 @@ class PtSubscriber(_PluginBase):
                     self.store.update_hit(key, fix_state="gave_up")
                     logger.warning(f"[{self.plugin_name}] 「{name}」自动重整 {tries} 次仍失败，停止重试")
                     self.store.add_log({
-                        "sub": name, "sub_id": str(sub.get("id") or ""),
+                        "sub": name, "sub_id": str((sub or {}).get("id") or ""),
                         "target": f"自动重整未成功：{info.get('title') or name}",
                         "status": "error", "submitted": 0,
                         "message": f"已尝试 {tries} 次仍未成功，需要手动看整理记录"
@@ -1264,9 +1277,9 @@ class PtSubscriber(_PluginBase):
                 break
             ok, msg = transferfix.reorganize(
                 history_id=info.get("history_id"), src=str(info.get("src") or p or ""),
-                tmdb_id=tid, kind=kind, season=int(sub.get("season") or 0),
+                tmdb_id=tid, kind=kind, season=int((sub or {}).get("season") or 0),
                 download_hash=h,
-                downloader=str(hit.get("downloader") or sub.get("downloader_id") or ""),
+                downloader=str(hit.get("downloader") or (sub or {}).get("downloader_id") or ""),
             )
             if not self.store.update_hit(key, fix_tries=tries + 1, fix_at=self._now_text(),
                                          fix_state="wrong" if state == "wrong" else "failed"):
@@ -1281,7 +1294,7 @@ class PtSubscriber(_PluginBase):
                     got += f"（TMDB {info['media_id']}）"
                 logger.warning(f"[{self.plugin_name}] 「{name}」整理认错：{got} → 按 TMDB {tid} 自动重整")
                 self.store.add_log({
-                    "sub": name, "sub_id": str(sub.get("id") or ""),
+                    "sub": name, "sub_id": str((sub or {}).get("id") or ""),
                     "target": f"整理认错：{got}",
                     "status": "fixing", "submitted": 0,
                     "message": f"MP 认成了《{got}》，已按订阅 TMDB {tid} 自动重新整理",
@@ -1290,13 +1303,13 @@ class PtSubscriber(_PluginBase):
                     self._notify("🔧 整理认错了，已自动重整｜" + name,
                                  f"订阅：{name}\n"
                                  f"MP 把这次下载认成了《{got}》，不是订阅的"
-                                 f"《{sub.get('meta_title') or name}》。\n"
+                                 f"《{(sub or {}).get('meta_title') or name}》。\n"
                                  f"已按订阅身份（TMDB {tid}）重新整理，不用你手动点重试。")
             else:
                 logger.warning(f"[{self.plugin_name}] 「{name}」整理失败："
                                f"{info.get('errmsg') or '原因未知'} → 自动重整第 {tries + 1} 次")
                 self.store.add_log({
-                    "sub": name, "sub_id": str(sub.get("id") or ""),
+                    "sub": name, "sub_id": str((sub or {}).get("id") or ""),
                     "target": f"整理失败：{info.get('title') or name}",
                     "status": "fixing", "submitted": 0,
                     "message": f"{info.get('errmsg') or '原因未知'}；已按订阅 TMDB {tid} 自动重整第 {tries + 1} 次",
@@ -1601,6 +1614,9 @@ class PtSubscriber(_PluginBase):
                     "hash": row.get("hash", ""),
                     # 源目录：整理自检按它找整理记录（认错片时凭它重新整理）
                     "path": row.get("path", ""),
+                    # 身份随台账走：订阅后来被删了，自检仍能按这个 TMDB ID 判认错
+                    "tmdb_id": sub.get("tmdb_id") or 0,
+                    "kind": sub.get("kind") or "series",
                     "episode": pick.get("episode"),
                     "status": "submitted",
                 })

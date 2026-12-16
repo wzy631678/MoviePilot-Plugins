@@ -33,20 +33,37 @@ def _db():
     return ctx()
 
 
-def _pick_latest(db, model, *, download_hash: str, src: str):
-    """按 hash 优先、路径兜底，取最近一条记录。"""
+def _pick_rows(db, model, *, download_hash: str, src: str, hint: str = "") -> list:
+    """按 hash 优先、路径兜底，取最近的若干条整理记录。
+
+    这台 MP 走「目录监控」整理，TransferHistory 里 download_hash 一律是 None，
+    而 DownloadHistory.path 以前写的是下载器侧相对路径（「观影/Gift...」）。
+    整理记录里的 src 却是 MP 容器里的绝对文件路径，所以：
+    1) hash 查不到时必须按路径找；2) 路径要用「后缀包含」而不是相等；
+    3) 同一个种子目录下有 E03/E04 多条记录，用 hit 的集数提示挑对应那条。
+    """
     from sqlalchemy import or_
 
-    rows = []
+    rows: list = []
     if download_hash:
         rows = (db.query(model)
                 .filter(model.download_hash == download_hash)
-                .order_by(model.id.desc()).limit(5).all())
+                .order_by(model.id.desc()).limit(20).all())
     if not rows and src:
+        s = src.rstrip("/")
         rows = (db.query(model)
-                .filter(or_(model.src == src, model.src.like(src.rstrip("/") + "/%")))
-                .order_by(model.id.desc()).limit(5).all())
-    return rows[0] if rows else None
+                .filter(or_(model.src == s,
+                            model.src.like(f"%{s}/%"),
+                            model.src.like(f"%{s}")))
+                .order_by(model.id.desc()).limit(20).all())
+    if hint and rows:
+        key = hint.lower()
+        matched = [r for r in rows
+                   if key in str(getattr(r, "src", "") or "").lower()
+                   or key in str(getattr(r, "title", "") or "").lower()]
+        if matched:
+            rows = matched
+    return rows
 
 
 def _judge(row, *, tmdb_id: int, kind: str, out: dict) -> str:
@@ -85,7 +102,7 @@ def _judge(row, *, tmdb_id: int, kind: str, out: dict) -> str:
 
 
 def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
-            kind: str = "series", since: str = "") -> dict:
+            kind: str = "series", since: str = "", hint: str = "") -> dict:
     """回读一条下载的整理结果。
 
     返回 ``state``：
@@ -104,6 +121,7 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
         "state": "none", "history_id": None, "src": "", "dest": "",
         "media_id": "", "media_source": "", "type": "", "title": "",
         "errmsg": "", "has_fileitem": False, "retry_count": 0,
+        "tmdb_id": tmdb_id, "kind": kind,
     }
     try:
         from app.db import models as M
@@ -126,12 +144,31 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
                 dl = q.order_by(M.DownloadHistory.id.desc()).first()
             if dl is not None:
                 src = src or _norm(getattr(dl, "path", ""))
-            row = _pick_latest(db, M.TransferHistory,
-                               download_hash=download_hash, src=src)
+                # 订阅已被删掉时调用方给不出身份：下载历史里那条就是我们自己
+                # 提交时写进去的 TMDB ID，拿它继续判「有没有认错片」
+                if not tmdb_id:
+                    try:
+                        tmdb_id = int(_norm(getattr(dl, "media_id", "")))
+                        out["tmdb_id"] = tmdb_id
+                    except (TypeError, ValueError):
+                        pass
+                dl_type = _norm(getattr(dl, "type", ""))
+                if dl_type == "电影":
+                    kind = out["kind"] = "movie"
+            rows = _pick_rows(db, M.TransferHistory,
+                              download_hash=download_hash, src=src, hint=hint)
+            row = rows[0] if rows else None
             if row is None:
                 out["state"] = "pending" if (dl is not None or src) else "none"
                 out["src"] = src
                 return out
+            # 整理记录里的 src 是 MP 容器里的绝对文件路径；重整要用它的父目录，
+            # 相对路径（下载器侧）在 MP 进程里根本不存在
+            row_src = _norm(getattr(row, "src", ""))
+            if row_src.startswith("/"):
+                # 用字符串截父目录，不用 Path：Windows 上跑单测时 Path 会
+                # 把 posix 路径改写成反斜杠，宿主里是 Linux 但校验要一致
+                src = row_src.rsplit("/", 1)[0] or "/"
             out["src"] = src
     except Exception as exc:  # noqa: BLE001 - 读不到就当作不知道，不能影响订阅
         logger.debug(f"[PtSubscriber] 整理结果回读失败：{type(exc).__name__}: {exc}")
