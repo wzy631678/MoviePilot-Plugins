@@ -908,6 +908,18 @@ export function mountUI(root, api, opts) {
   const verTag = el('span', 'pts-ver', 'v' + UI_VERSION);
   verTag.title = '界面版本；如果不是最新版，按 Ctrl+F5 强制刷新';
   headMid.append(verTag);
+  // QQ 图片链路自检角标：破图时先分清「补丁没装」还是「素材上传失败」
+  const qqTag = el('span', 'pts-ver', 'QQ图片·检测中');
+  headMid.append(qqTag);
+  state.qqTag = qqTag;
+  function refreshQqTag() {
+    const qi = (state.probe || {}).qq_image;
+    if (!qi) return;
+    qqTag.textContent = qi.patched ? 'QQ图片·素材库已启用' : 'QQ图片·补丁未启用';
+    qqTag.title = `素材缓存 ${qi.cache || 0} 张`
+      + (qi.last_error ? `；最近失败：${qi.last_error}` : '')
+      + (qi.has_method ? '' : '；当前 MP 的 QQBot 缺少 _format_message_markdown');
+  }
   const btnRefresh = el('button', 'pts-icon-btn');
   btnRefresh.type = 'button';
   btnRefresh.title = '刷新';
@@ -1027,6 +1039,7 @@ export function mountUI(root, api, opts) {
         banner(homePanel(), '插件接口未就绪：请确认插件已启用，并在 MoviePilot 里重新打开本页。', 'bad');
         return;
       }
+      refreshQqTag();
       // 找资源页只要站点/下载器配置，订阅和日志都不需要（少两次查询）
       if (searchOnly) {
         state.options = await call('GET', 'options');
