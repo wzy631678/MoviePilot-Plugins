@@ -1062,8 +1062,11 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
     """全季完结、站点里「主规则规格」的种子不全时，找集数更全的另一规格。
 
     这是用户说的「完结变通」：订阅写 1080p，整季完结后先读站点数据，看
-    1080p 齐不齐、4K 齐不齐，自动切到集数全的那个规格下整季；切过去后仍
+    1080p 齐不齐、4K 齐不齐，自动切到集数更全的那个规格下整季；切过去后仍
     缺 ≤3 集，再交给 :func:`pick_gap_fill` 按同一发布组补零头。
+    主规格几乎没种（0 命中 / 远低于一半）而另一规格明显更多时，即使还缺很
+    多集也先切过去把站点现有的集数下了，剩下的继续等——否则一刀切的
+    「缺集 >3 就不切」会把站点几十集资源也挡掉，变成完结了却一集不下。
     只适用于全季完结（由调用方判定），新剧追更不进这里。
 
     - ``all_rows``：不限规格、但关键词/季/集数都合规的站点候选（含整季包）
@@ -1097,6 +1100,12 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
         return None  # 主规则规格本来就齐，没必要变规则
 
     limit = max(1, int(gap_limit or GAP_FILL_MAX))
+    # 主规格在站点几乎没种时，「缺集 > limit 就不切」会把另一规格明明有的
+    # 几十集也一起挡掉，完结了却一集不下。放宽条件：主规格覆盖远低于一半
+    # （0 命中也算）且另一规格覆盖明显更多，就先切过去下能下的，缺口只在
+    # 通知里说明，不再拦着不下。主规格还有相当覆盖（如 7/12）时维持原样，
+    # 避免为了多几集把整季混成好几种规格。
+    main_thin = len(main_cov) * 2 < len(wanted)
     plans: list[dict] = []
     for spec in SEASON_SWITCH_SPECS:
         if spec == main_spec:
@@ -1105,9 +1114,10 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
         if len(cov) <= len(main_cov):
             continue
         missing = wanted - cov
-        # 切过去还是缺一大半集数，就别整季混规格了，仍按主规则守候
         if len(missing) > limit:
-            continue
+            # 只在主规格薄、另一规格确实更全时才放宽；否则仍守候主规格
+            if not (main_thin and len(cov) >= max(2, len(wanted) // 2)):
+                continue
         plans.append({"spec": spec, "covered": cov, "missing": missing,
                       "rows": [r for r in all_rows if candidate_spec(r) == spec]})
     if not plans:
@@ -1117,9 +1127,15 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
     best = plans[0]
     label_best = _SPEC_LABEL.get(best["spec"], best["spec"])
     label_main = _SPEC_LABEL.get(main_spec, "主规则规格")
-    tail = ("；已自动改用 " + label_best + " 下载整季"
-            if not best["missing"] else
-            f"；已自动改用 {label_best} 下载，剩下 {len(best['missing'])} 集再按同一发布组补齐")
+    if not best["missing"]:
+        tail = "；已自动改用 " + label_best + " 下载整季"
+    elif len(best["missing"]) <= limit:
+        tail = (f"；已自动改用 {label_best} 下载，剩下 "
+                f"{len(best['missing'])} 集再按同一发布组补齐")
+    else:
+        # 主规格几乎没种：站点有多少就先下多少，缺集是站点本身就缺，只能提示继续等
+        tail = (f"；站点种子不全，已先自动改用 {label_best} 下载现有的 "
+                f"{len(best['covered'])} 集，剩下 {len(best['missing'])} 集站点暂无、继续等更新")
     text = (f"全季完结·规格变通：站点里订阅规则 {label_main} 只有 "
             f"{len(main_cov)}/{len(wanted)} 集，{label_best} "
             f"{len(best['covered'])}/{len(wanted)}"
