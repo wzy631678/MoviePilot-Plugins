@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from .meta import META_KEYS, poster_url
 from .models import (
     SubscriptionIn,
+    episode_coverage,
     episode_progress,
     episode_scope,
     match_title,
@@ -71,6 +72,9 @@ class Store:
             body["recommend_date"] = old.get("recommend_date") or ""
         if old and "air_state" not in payload:
             body["air_state"] = old.get("air_state") or ""
+        # 前端没传这个开关时沿用旧值，别把用户关掉的「优先整季包」又打开
+        if old and "pack_first" not in payload:
+            body["pack_first"] = old.get("pack_first", True)
         # 已完结归档标记不由表单提交，编辑订阅时原样沿用，避免一保存就掉回订阅中
         if old and "archived" not in payload:
             body["archived"] = bool(old.get("archived"))
@@ -540,21 +544,66 @@ def filter_candidates(
     *,
     rules_override: RuleSet | dict | None = None,
     target_ep: int | Iterable[int] | None = None,
+    allow_pack: bool = True,
 ) -> tuple[list[dict], list[dict]]:
-    """关键词/季/集数 → 规则 → 去重。返回 (通过, 淘汰含原因)。"""
+    """关键词/季/集数 → 规则 → 去重。返回 (通过, 淘汰含原因)。
+
+    整季包单独走一套集数识别：它不对应某一集，而是覆盖一段集数，所以不能被
+    ``target_ep`` 的「只认这几集」挡掉；覆盖集数写在 ``episodes`` 里交给选种器。
+    ``allow_pack=False`` 表示媒体库里已经有单集资源了，没必要再下整季包。
+    """
     passed: list[dict] = []
     rejected: list[dict] = []
     rules = parse_rules(rules_override if rules_override is not None else sub.get("rules"))
     seen: set[str] = set()
+    if isinstance(target_ep, int):
+        wants = {int(target_ep)}
+    elif target_ep:
+        try:
+            wants = {int(x) for x in target_ep}
+        except (TypeError, ValueError):
+            wants = set()
+    else:
+        wants = set()
+    kind = sub.get("kind", "series")
     for item in items:
         key = item.get("key") or ""
         if key in seen:
             continue
         seen.add(key)
         text = f"{item.get('title') or ''} {item.get('description') or ''}"
+        duplicate = key in known
+
+        pack, covered = (episode_coverage(text, sub.get("ep_start"), sub.get("ep_end"),
+                                          sub.get("total_eps"))
+                         if kind != "movie" else (False, []))
+        if pack and covered:
+            # 关键词/季照常校验，集数交给 episode_coverage
+            ok, _ = match_title(
+                text, sub.get("include_words", ""), sub.get("exclude_words", ""),
+                None, None, kind, sub.get("season"), None,
+            )
+            reason = ""
+            if not ok:
+                reason = "关键词/集数不符"
+            elif wants and not (set(covered) & wants):
+                ok, reason = False, "整季包不含待补集"
+            elif not allow_pack:
+                ok, reason = False, "媒体库已有单集，跳过整季包"
+            else:
+                ok, reason = match_rules(
+                    item.get("attrs") or {}, rules,
+                    size_gb=item.get("size_gb"), seeders=item.get("seeders"),
+                )
+            row = {**item, "reason": reason or ("已下载过" if (ok and duplicate) else ""),
+                   "duplicate": duplicate, "episode": None,
+                   "episodes": covered, "pack": True}
+            (passed if ok else rejected).append(row)
+            continue
+
         ok, episode = match_title(
             text, sub.get("include_words", ""), sub.get("exclude_words", ""),
-            sub.get("ep_start"), sub.get("ep_end"), sub.get("kind", "series"),
+            sub.get("ep_start"), sub.get("ep_end"), kind,
             sub.get("season"), target_ep,
         )
         reason = ""
@@ -565,10 +614,10 @@ def filter_candidates(
                 item.get("attrs") or {}, rules,
                 size_gb=item.get("size_gb"), seeders=item.get("seeders"),
             )
-        row = {**item, "reason": reason, "duplicate": key in known,
+        row = {**item, "reason": reason, "duplicate": duplicate,
                "episode": episode}
         (passed if ok else rejected).append(row)
-        if ok and key in known:
+        if ok and duplicate:
             row["reason"] = "已下载过"
     return passed, rejected
 
@@ -698,14 +747,95 @@ def candidate_group(row: dict) -> str:
     return name
 
 
+_SPEC_ORDER = ("4k", "1080p", "720p", "480p")
+_SPEC_LABEL = {"4k": "4K", "1080p": "1080p", "720p": "720p", "480p": "480p/SD"}
+_SPEC_TEXT = {
+    "4k": re.compile(r"2160\s*[pi]|\b4\s*k\b|\buhd\b", re.I),
+    "1080p": re.compile(r"1080\s*[pi]|\bfhd\b|全高清", re.I),
+    "720p": re.compile(r"720\s*[pi]", re.I),
+    "480p": re.compile(r"480\s*[pi]|\bsd\b|\bdvd\b", re.I),
+}
+
+
+def candidate_spec(row: dict) -> str:
+    """一条资源的分辨率规格：4k / 1080p / 720p / 480p，认不出返回空串。
+
+    先看 attrs.resolutions（MP 结构化字段），没有时从标题补猜——站点偶尔不给
+    结构化标签，只有标题里写了 1080p，规格齐全度照样要算得出来。
+    """
+    attrs = row.get("attrs") or {}
+    got = {str(x).lower() for x in (attrs.get("resolutions") or [])}
+    if not got:
+        text = f"{row.get('title') or ''} {row.get('description') or ''}"
+        got = {k for k, pattern in _SPEC_TEXT.items() if pattern.search(text)}
+    for key in _SPEC_ORDER:
+        if key in got:
+            return key
+    return ""
+
+
+def row_episodes(row: dict) -> set[int]:
+    """一条候选覆盖的集数：整季包用 episodes，单集用 episode。"""
+    raw = row.get("episodes")
+    if raw:
+        try:
+            return {int(x) for x in raw}
+        except (TypeError, ValueError):
+            pass
+    try:
+        ep = row.get("episode")
+        return {int(ep)} if ep is not None else set()
+    except (TypeError, ValueError):
+        return set()
+
+
+def spec_readiness(rows: list[dict], targets: Iterable[int] = ()) -> list[dict]:
+    """先过滤一遍：1080p 齐不齐、4K 齐不齐，各规格能盖住多少待补集。
+
+    返回按覆盖率倒序的列表，供运行记录/通知展示，也是选主规格的依据。
+    """
+    try:
+        wanted = {int(e) for e in (targets or [])}
+    except (TypeError, ValueError):
+        wanted = set()
+    groups: dict[str, set[int]] = {}
+    for row in rows or []:
+        groups.setdefault(candidate_spec(row), set()).update(row_episodes(row))
+    out: list[dict] = []
+    for spec, eps in groups.items():
+        covered = len(eps & wanted) if wanted else len(eps)
+        out.append({"spec": spec, "label": _SPEC_LABEL.get(spec, "未标注"),
+                    "covered": covered, "total": len(wanted),
+                    "full": bool(wanted) and wanted <= eps})
+    out.sort(key=lambda x: (-x["covered"], -int(x["full"]), x["spec"]))
+    return out
+
+
+def spec_readiness_text(rows: list[dict], targets: Iterable[int] = ()) -> str:
+    """「规格齐全度：4K 12/12 齐全、1080p 10/12；优先 4K」这种人能读的一行。"""
+    data = spec_readiness(rows, targets)
+    if not data:
+        return ""
+    bits = [f"{d['label']} {d['covered']}/{d['total']}" + (" 齐全" if d["full"] else "")
+            for d in data[:3] if d["total"]]
+    if not bits:
+        return ""
+    top = data[0]
+    return "规格齐全度：" + "、".join(bits) + (f"；本轮优先 {top['label']}" if top["spec"] else "")
+
+
 def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
                       prefs: dict | None = None, prefer_site: str = "",
-                      prefer_group: str = "", limit: int = 0) -> list[dict]:
-    """一轮要提交的候选：免费/官种优先，然后收敛到单站点、发布组尽量统一。
+                      prefer_group: str = "", prefer_spec: str = "",
+                      prefer_pack: bool = True, limit: int = 0) -> list[dict]:
+    """一轮要提交的候选：免费/官种 → 单站点 → 同发布组 → 整季包 → 同一种规格。
 
-    只排序不筛——主站/主组恰好这集没有时，其它版本照样能下，不会把结果筛没。
-    ``prefer_site`` / ``prefer_group`` 传上一条订阅上次实际下到的站点和发布组，
-    让跨轮次的种子格式也保持一致。
+    只排序不筛——主站/主组/主规格恰好这集没有时，其它版本照样能下，不会把结果筛没。
+    集数按「集合覆盖」挑：整季包一次盖住多个缺口就先拿它，剩下 1、2 集用同组单集补，
+    这样同部剧的种子格式一致，MP 刮削不容易认成好几个条目。
+
+    ``prefer_site`` / ``prefer_group`` / ``prefer_spec`` 传上一条订阅实际下到的
+    站点、发布组和分辨率，让跨轮次的格式也保持一致。
     """
     rows = list(passed or [])
     if not rows:
@@ -715,18 +845,38 @@ def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
         eps = [int(e) for e in (targets or []) if str(e).strip()]
     except (TypeError, ValueError):
         eps = []
+    wanted = set(eps)
     prefer_site = str(prefer_site or "").strip().lower()
     prefer_group = str(prefer_group or "").strip().lower()
+    prefer_spec = str(prefer_spec or "").strip().lower()
 
     # 优质池：免费或官种。主站只从这个池里选，保证「先免费官种」这一层
     quality = [r for r in rows if candidate_free(r) or candidate_official(r)]
     pool = quality or rows
 
     def _cover(rs: list[dict]) -> int:
-        return len({int(r["episode"]) for r in rs if r.get("episode") is not None})
+        covered: set[int] = set()
+        for r in rs:
+            covered |= row_episodes(r)
+        return len(covered & wanted) if wanted else len(covered)
+
+    # 规格齐全度预检：先按分辨率分组，挑能盖住最多待补集的那一组当主规格。
+    # 多种规格并存时只在主规格池里继续挑主站/主组，避免 1080p 与 4K 混着下。
+    by_spec: dict[str, list[dict]] = {}
+    for r in pool:
+        by_spec.setdefault(candidate_spec(r), []).append(r)
+    main_spec = ""
+    if by_spec:
+        main_spec = sorted(
+            by_spec.items(),
+            key=lambda kv: (0 if kv[0] and kv[0] == prefer_spec else 1,
+                            -_cover(kv[1]), -len(kv[1]), kv[0]),
+        )[0][0]
+    mixed_spec = len(by_spec) > 1 and bool(main_spec)
+    spec_pool = by_spec.get(main_spec, pool) if mixed_spec else pool
 
     by_site: dict[str, list[dict]] = {}
-    for r in pool:
+    for r in spec_pool:
         by_site.setdefault(candidate_site(r), []).append(r)
     main_site = ""
     if by_site:
@@ -749,9 +899,14 @@ def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
     def _rank(row: dict) -> tuple:
         free, official = candidate_free(row), candidate_official(row)
         good = 0 if (free and official) else (1 if (free or official) else 2)
+        pack_win = (prefer_pack and bool(row.get("pack"))
+                    and len(row_episodes(row) & wanted) > 1)
         return (good,
                 0 if candidate_site(row) == main_site else 1,
                 0 if (main_group and candidate_group(row) == main_group) else 1,
+                0 if pack_win else 1,
+                0 if (mixed_spec and candidate_spec(row) == main_spec) else 1,
+                1 if row.get("duplicate") else 0,
                 -pref_score(row, prefs.get(candidate_site(row)) or {}),
                 -(row.get("seeders") or 0),
                 row.get("size_gb") or 0)
@@ -759,33 +914,31 @@ def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
     ordered = sorted(rows, key=_rank)
     out: list[dict] = []
     seen: set[str] = set()
-
-    def _take(row: dict) -> None:
+    covered: set[int] = set()
+    for row in ordered:
+        # 媒体库已有单集 / 用户关掉开关时，选种器也不再挑整季包（单集照常能下，不会筛空）
+        if not prefer_pack and row.get("pack"):
+            continue
         key = str(row.get("key") or "")
         if key and key in seen:
-            return
+            continue
+        eps_row = row_episodes(row)
+        if wanted:
+            new = eps_row & (wanted - covered)
+            if not new:
+                continue
+            covered |= new
+        else:
+            # 电影 / 补老剧：没有明确目标集，同集只留一个版本
+            if eps_row and eps_row & covered:
+                continue
+            covered |= eps_row
         if key:
             seen.add(key)
         out.append(row)
-
-    for ep in eps:
-        for row in ordered:
-            if row.get("episode") is None or int(row["episode"]) != ep:
-                continue
-            _take(row)
-            break
         if limit and len(out) >= limit:
             break
-    if eps:
-        return out
-    # 电影 / 补老剧：没有明确目标集，按同一优先级收前 N 条，同集只留一个版本
-    for row in ordered:
-        ep = row.get("episode")
-        if ep is not None:
-            if any(int(x.get("episode")) == int(ep) for x in out if x.get("episode") is not None):
-                continue
-        _take(row)
-        if limit and len(out) >= limit:
+        if wanted and wanted <= covered:
             break
     return out
 

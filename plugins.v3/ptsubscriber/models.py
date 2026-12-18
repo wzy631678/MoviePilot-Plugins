@@ -35,6 +35,9 @@ class SubscriptionIn(BaseModel):
     # 替代规则：主规则 0 命中时按顺序降级再筛一次（优先 1、替代 2）。
     # 最多 2 条，空规则丢掉，免得「替代 = 不限」把硬规格悄悄放宽。
     fallback_rules: list[RuleSet] = Field(default_factory=list)
+    # 优先整季包：媒体库里还没有单集时先找整季包一次盖住多集；已有单集就只补缺集。
+    # 关掉则始终按缺集下单集，不下整季包。
+    pack_first: bool = True
     downloader_id: str = ""
     qb_category: str = ""
     save_path: str = ""
@@ -169,6 +172,94 @@ SEASON_PATTERNS = (
 
 _CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
            "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+# ---------------------------------------------------------------- 整季包（Season Pack）集数识别
+# 整季包和单集是两种东西：单集标题带 S01E03 / 第3集，整季包带 Season 1 / 全集 /
+# E01-E12 / 1-12集。以前统一走 parse_episode，整季包认不出集数就被「关键词/集数不符」
+# 挡掉，或者被 [12] 这种裸数字误认成第 12 集。这里单独识别它覆盖哪些集。
+_PACK_RANGE_PATTERNS = (
+    # E01-E12 / EP01~EP12 / S01E01-S01E12
+    re.compile(r"[sS]\d{1,2}[eE](\d{1,3})\s*[-~～至]\s*(?:[sS]\d{1,2}[eE])?(\d{1,3})(?!\d)", re.I),
+    re.compile(r"[eE][pP]?(\d{1,3})\s*[-~～至]\s*[eE]?[pP]?(\d{1,3})(?!\d)", re.I),
+    # 第1-12集 / 1-12集 / 01~12话
+    re.compile(r"第?\s*(\d{1,3})\s*[-~～至]\s*(\d{1,3})\s*[集话話]", re.I),
+    # 全12集 / 共 24 话
+    re.compile(r"[全共]\s*(\d{1,3})\s*[集话話]", re.I),
+    # [01-12] / 【1-12】
+    re.compile(r"[\[【]\s*(\d{1,3})\s*[-~～至]\s*(\d{1,3})\s*[\]】]"),
+)
+_PACK_WORDS = re.compile(
+    r"complete|full[\s._-]*season|season[\s._-]*pack|boxset|box[\s._-]*set|"
+    r"全季|整季|全集|合集|全\d{1,3}\s*[集话話]|第[0-9一二三四五六七八九十]{1,3}\s*[季部]|"
+    r"\bseason\s*\d{1,2}\b|\bs\d{1,2}\b(?!\s*[eE]\d)", re.I
+)
+_MAX_PACK_EPS = 999
+
+
+def episode_coverage(
+    title: str, ep_start: int | None = None, ep_end: int | None = None,
+    total_eps: int | None = None,
+) -> tuple[bool, list[int]]:
+    """单独识别整季包覆盖的集数。返回 (是不是整季包, 覆盖集数列表)。
+
+    单集资源一律返回 (False, [])；整季包再按订阅区间裁剪，避免把订阅范围外的集
+    算进台账（订阅 165-200，就不能因为一个 1-200 的合集把 1-164 全记成已下）。
+    """
+    text = str(title or "")
+    has_range = any(p.search(text) for p in _PACK_RANGE_PATTERNS)
+    # 只用「S01E03 / EP03 / 第3集」这种明确单集格式判单集：parse_episode 里的
+    # 裸数字规则会把 "Season 1" 的 " 1 "、E01-E12 的 "E01" 也认成集号。
+    strict_ep = None
+    for pattern in EPISODE_PATTERNS[:3]:
+        m = pattern.search(text)
+        if m:
+            try:
+                strict_ep = int(m.group(1))
+            except (TypeError, ValueError):
+                pass
+            break
+    # 有明确单集号且没有集数范围，就是单集——哪怕标题里写了「第一季 第3集」
+    if not text or (strict_ep is not None and not has_range):
+        return False, []
+    if not (has_range or _PACK_WORDS.search(text)):
+        return False, []
+
+    def _span() -> tuple[int, int]:
+        start = int(ep_start or 0) or 1
+        end = int(ep_end or 0) or int(total_eps or 0) or 0
+        if end and end >= start:
+            return start, end
+        return 0, 0
+
+    lo, hi = _span()
+    if not hi:
+        return False, []
+    scope = set(range(lo, hi + 1))
+
+    ranged: set[int] = set()
+    for pattern in _PACK_RANGE_PATTERNS:
+        m = pattern.search(text)
+        if not m:
+            continue
+        try:
+            groups = [g for g in m.groups() if g]
+            # 「全12集」只给一个数字，意思是 1-12 集；范围型给两个数字
+            a, b = (1, int(groups[0])) if len(groups) == 1 else (
+                int(groups[0]), int(groups[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (1 <= a <= b <= _MAX_PACK_EPS) or b - a > 500:
+            continue
+        ranged = {e for e in range(a, b + 1) if e in scope}
+        break
+    if ranged:
+        return True, sorted(ranged)
+    # 没有明确集数范围，但有整季词（Season 1 / 全集 / Complete / S01）：
+    # 按订阅区间认定覆盖，之后由选种器只挑真正缺的集。
+    if _PACK_WORDS.search(text):
+        return True, sorted(scope)
+    return False, []
 
 
 def parse_season(title: str) -> int | None:

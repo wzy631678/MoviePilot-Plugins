@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.18';
+const UI_VERSION = '1.5.19';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2093,7 +2093,9 @@ export function mountUI(root, api, opts) {
     const tglEnabled = toggle('启用任务', sub ? !!sub.enabled : true, sync);
     const tglNotify = toggle('发送通知', sub ? sub.notify !== false : true, sync);
     tglNotify.node.title = '下到资源后推到 MoviePilot 通知（QQ / 微信 / TG 等，取决于 MP 设置 → 通知）';
-    tglWrap.append(tglEnabled.node, tglNotify.node);
+    const tglPack = toggle('优先整季包', sub ? sub.pack_first !== false : true, sync);
+    tglPack.node.title = '库里还没有单集时，先找整季包一次盖住多集；库里已有单集就只补缺集，不重复下整季包。关掉则始终只按缺集下单集。';
+    tglWrap.append(tglEnabled.node, tglNotify.node, tglPack.node);
     sec1.append(tglWrap);
 
     // ② 资源规则：默认收起，不填就是不限（避免和 MP 订阅规则重复填一遍）
@@ -2504,6 +2506,7 @@ export function mountUI(root, api, opts) {
         ep_end: numOrNull(fEpEnd),
         rules: collectRules(),
         fallback_rules: collectFallbacks(),
+        pack_first: tglPack.get(),
         downloader_id: fDownloader.value,
         qb_category: '',
         save_path: fSavePath.input.value.trim(),

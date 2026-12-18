@@ -26,7 +26,7 @@ except ImportError:  # 兼容旧版宿主
 from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import (
     Store, candidate_group, filter_candidates, pick_for_episodes, pref_score,
-    pref_summary, pubdate_hhmm, sort_candidates,
+    pref_summary, pubdate_hhmm, row_episodes, sort_candidates, spec_readiness_text,
 )
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
@@ -322,7 +322,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.61"
+    plugin_version = "1.10.62"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -717,17 +717,37 @@ class PtSubscriber(_PluginBase):
             logger.debug(f"[{self.plugin_name}] 完结补缺开机自检跳过：{type(exc).__name__}: {exc}")
 
     @staticmethod
-    def _last_pick_hint(hits: list[dict], sid: str) -> tuple[str, str]:
-        """上一条实际下到的站点 + 发布组：让跨轮的种子格式保持一致。
+    def _last_pick_hint(hits: list[dict], sid: str) -> tuple[str, str, str]:
+        """上一条实际下到的站点 + 发布组 + 分辨率：让跨轮的种子格式保持一致。
 
         ``add_hit`` 用 insert(0)，hits 是最新在前，所以正序第一条就是上一次。
+        分辨率也一起记住：这条订阅一直在下 1080p，就别下一轮突然混进 4K。
         """
         for h in (hits or []):
             if str(h.get("sub_id") or "") != sid or h.get("status") != "submitted":
                 continue
             site = str(h.get("domain") or h.get("site") or "").strip().lower()
-            return site, candidate_group({"title": str(h.get("title") or "")})
-        return "", ""
+            res = str(h.get("resolution") or "").strip().lower()
+            spec = "4k" if ("4k" in res or "2160" in res) else (
+                "1080p" if "1080" in res else ("720p" if "720" in res else ""))
+            return site, candidate_group({"title": str(h.get("title") or "")}), spec
+        return "", "", ""
+
+    @staticmethod
+    def _allow_pack(sub: dict) -> bool:
+        """媒体库里已经有单集资源了，就没必要再下整季包。
+
+        订阅表单里的「优先整季包」是总开关；关掉或库里已有单集时，一律只按
+        缺集下单集，省得整季包把已入库的集再下一遍、还和单集刮削成两个条目。
+        """
+        if not bool(sub.get("pack_first", True)):
+            return False
+        try:
+            lib = {int(x) for x in (sub.get("library_eps") or [])}
+            done = {int(x) for x in (sub.get("delivered_eps") or [])}
+        except (TypeError, ValueError):
+            return False
+        return not (lib or done)
 
     def _rebuild_jobs(self) -> None:
         if not self._scheduler:
@@ -1579,9 +1599,12 @@ class PtSubscriber(_PluginBase):
             used_label, used_rules = "主规则", chain[0][1]
             layer_notes: list[str] = []
             done_eps = {int(x) for x in (sub.get("delivered_eps") or [])}
+            # 整季包优先只在「库里还没有单集」时生效；已有单集就只补缺集，不重下整季包
+            allow_pack = (not is_movie) and self._allow_pack(sub)
             for label, rs in chain:
                 p, r = filter_candidates(sub, result["items"], hit_keys,
-                                         target_ep=(targets or None), rules_override=rs)
+                                         target_ep=(targets or None), rules_override=rs,
+                                         allow_pack=allow_pack)
                 # 补老剧（没填集数区间）也要跳过台账里下过的集：
                 # 否则把 1-10 删了腾空间，下一轮又会把 1-10 重新下回来
                 if not one_by_one and not is_movie and done_eps:
@@ -1601,6 +1624,11 @@ class PtSubscriber(_PluginBase):
             # 0 命中时把站点有什么、为什么被挡写清楚，让人自己决定要不要改规则。
             passed = sort_candidates(passed, self.store.prefs())
             entry["found"] = len(passed)
+            # 先过滤一遍各规格齐不齐全：1080p 差几集、4K 差几集，写进运行记录，
+            # 选种器也按这张表挑「同一种规格」先下，避免 1080p / 4K 混着下刮削成两条。
+            spec_text = spec_readiness_text(passed, targets) if (targets and not is_movie) else ""
+            entry["spec_readiness"] = spec_text
+            entry["pack_first"] = bool(allow_pack)
             if not passed:
                 if force:
                     # 立即执行不进入守候窗口：用户点一次就跑一次，别的订阅照常按计划走。
@@ -1659,6 +1687,11 @@ class PtSubscriber(_PluginBase):
                         for e in (result.get("errors") or []) if (e or {}).get("message")]
                 if errs:
                     seen_note += "；搜索异常：" + "；".join(dict.fromkeys(errs))[:220]
+                # 没下到时也要说清各规格齐不齐全：是 1080p 差 2 集、还是 4K 全齐但被规则挡了
+                if spec_text:
+                    seen_note += f"；{spec_text}"
+                if not allow_pack and (done_eps or (sub.get("library_eps") or [])):
+                    seen_note += "；媒体库已有单集，本轮只补缺集、不下整季包"
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 self._finish(sub, entry)
@@ -1670,10 +1703,11 @@ class PtSubscriber(_PluginBase):
             # 一轮挑选：免费/官种优先 → 收敛到单站点 → 发布组尽量统一。
             # 只排序不筛，规格已在 filter_candidates 里硬筛过，不会下错版本；
             # 上次实际下到的站点/发布组作为延续基准，跨轮格式也保持一致。
-            pref_site, pref_group = self._last_pick_hint(self.store.hits(), sid)
+            pref_site, pref_group, pref_spec = self._last_pick_hint(self.store.hits(), sid)
             picks = pick_for_episodes(
                 passed, targets or [],
                 prefs=self.store.prefs(), prefer_site=pref_site, prefer_group=pref_group,
+                prefer_spec=pref_spec, prefer_pack=allow_pack,
                 limit=(max(1, len(targets)) if one_by_one else (1 if is_movie else 5)),
             )
             if not picks:
@@ -1682,13 +1716,13 @@ class PtSubscriber(_PluginBase):
             # save_path/tag，下载历史是空的，整理时只能靠 `Gift 2026` 这种
             # 英文种子名重认，结果把《天赋》硬链成另一部《礼物 (2026)》。
             eps_by_key: dict[str, list[int]] = {}
+            wanted_set = {int(x) for x in targets}
             for pick in picks:
-                ep = pick.get("episode")
-                if ep:
-                    try:
-                        eps_by_key.setdefault(str(pick["key"]), []).append(int(ep))
-                    except (TypeError, ValueError):
-                        pass
+                # 整季包一条盖住多集：下载历史里要把覆盖的集都记上，
+                # 否则整理/回读只认得一条，台账也只写 1 集，后面会把其它集重下。
+                covered = sorted(row_episodes(pick) & wanted_set) if wanted_set else []
+                if covered and pick.get("key"):
+                    eps_by_key.setdefault(str(pick["key"]), []).extend(covered)
             media = {
                 "tmdb_id": sub.get("tmdb_id"),
                 "meta_title": sub.get("meta_title") or sub.get("name"),
@@ -1731,11 +1765,16 @@ class PtSubscriber(_PluginBase):
                     "tmdb_id": sub.get("tmdb_id") or 0,
                     "kind": sub.get("kind") or "series",
                     "episode": pick.get("episode"),
+                    "episodes": pick.get("episodes") or [],
+                    "pack": bool(pick.get("pack")),
                     "status": "submitted",
                 })
                 # 记住这个站这次下的资源类型（编码/分辨率/字幕）：下次同站同集多版本时优先它
                 self.store.remember_pref(pick.get("domain") or site, pick.get("attrs"), title)
-                if pick.get("episode"):
+                covered = row_episodes(pick)
+                if wanted_set:
+                    done_eps.extend(sorted(covered & wanted_set))
+                elif pick.get("episode") is not None:
                     done_eps.append(int(pick["episode"]))
                 titles.append(title)
                 pub = str(pick.get("pubdate") or "").strip()
@@ -1743,6 +1782,8 @@ class PtSubscriber(_PluginBase):
                     pubdates.append(pub)
                 details.append({"title": title, "site": site, "resolution": res,
                                 "episode": pick.get("episode"),
+                                "episodes": pick.get("episodes") or [],
+                                "pack": bool(pick.get("pack")),
                                 "size_gb": pick.get("size_gb"), "pubdate": pub})
             entry["submitted"] = len(titles)
             entry["items"] = details
@@ -1792,7 +1833,8 @@ class PtSubscriber(_PluginBase):
                 else:
                     tail = (f"；下一集等第 {nxt} 集" if nxt
                             else ("；区间内已补齐" if one_by_one else ""))
-                entry["message"] = f"{head}：{titles[0][:40]}" + tail
+                entry["message"] = (f"{head}：{titles[0][:40]}" + tail
+                                    + (f"；{spec_text}" if spec_text else ""))
                 if is_movie:
                     self._schedule_movie_check(sid)
             else:
@@ -1876,9 +1918,13 @@ class PtSubscriber(_PluginBase):
         if entry.get("rules_used") and entry["rules_used"] != "主规则":
             lines.append(f"规则：主规则未命中，按{entry['rules_used']}"
                          f"（{entry.get('rules_summary') or '不限资源'}）下载")
+        if entry.get("spec_readiness"):
+            lines.append(f"规格：{entry['spec_readiness']}")
         for item in (entry.get("items") or [])[:3]:
+            eps = item.get("episodes") or []
+            pack_text = (f"整季包 第 {eps[0]}-{eps[-1]} 集" if item.get("pack") and eps else "")
             bits = [b for b in [
-                f"第 {item['episode']} 集" if item.get("episode") else "",
+                pack_text or (f"第 {item['episode']} 集" if item.get("episode") else ""),
                 item.get("resolution") or "",
                 item.get("site") or "",
                 f"{item['size_gb']} GB" if item.get("size_gb") else "",
