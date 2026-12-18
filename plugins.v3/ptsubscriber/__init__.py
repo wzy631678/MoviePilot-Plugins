@@ -1711,7 +1711,9 @@ class PtSubscriber(_PluginBase):
                 limit=(max(1, len(targets)) if one_by_one else (1 if is_movie else 5)),
             )
             if not picks:
-                picks = passed[:1]
+                # 兜底也不许把「已有单集」时本该跳过的整季包再捡回来
+                spare = [r for r in passed if allow_pack or not r.get("pack")]
+                picks = spare[:1]
             # 把订阅认准的 TMDB 身份随下载一起交给 MP：以前直连下载器只写
             # save_path/tag，下载历史是空的，整理时只能靠 `Gift 2026` 这种
             # 英文种子名重认，结果把《天赋》硬链成另一部《礼物 (2026)》。
