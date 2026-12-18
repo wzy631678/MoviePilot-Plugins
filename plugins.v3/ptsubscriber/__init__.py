@@ -27,7 +27,7 @@ from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import (
     Store, candidate_group, filter_candidates, gap_fill_text, pick_for_episodes,
     pick_gap_fill, pref_score, pref_summary, pubdate_hhmm, row_episodes,
-    sort_candidates, spec_readiness_text,
+    sort_candidates, spec_readiness_text, spec_switch_plan,
 )
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
@@ -323,7 +323,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.65"
+    plugin_version = "1.10.66"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -346,6 +346,8 @@ class PtSubscriber(_PluginBase):
         self._pending_del: Dict[str, str] = {}
         # 「要不要用 4K 替代」告知的限频：{订阅 id: 上次通知时间戳}
         self._fallback_notified: Dict[str, float] = {}
+        # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
+        self._switch_notified: Dict[str, str] = {}
         self.store: Store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
 
@@ -749,6 +751,24 @@ class PtSubscriber(_PluginBase):
         except (TypeError, ValueError):
             return False
         return not (lib or done)
+
+    @staticmethod
+    def _season_finished(sub: dict, reason: str = "") -> bool:
+        """这一季是不是「全季完结」了（只看台账里已有的缓存，不打 TMDB）。
+
+        完结变通只在完结后生效：新剧追更时站点当场更新的种子本来就是完整的，
+        严格按订阅规则下，绝不因为别的规格集数多就变规则。
+        """
+        if (sub.get("kind") or "series") == "movie":
+            # 电影没有「追更」阶段：按已完结处理，保留原有的替代规则降级；
+            # 规格切换 / 同组补集都有 not is_movie 保护，不会作用到电影上。
+            return True
+        if sub.get("archived") or str(reason or "") == "完结补缺":
+            return True
+        if sub.get("air_done") is True:
+            return True
+        # recommend_from_air 给的状态：airing / finished / unknown
+        return str(sub.get("air_state") or "").strip().lower() in ("finished", "ended", "完结")
 
     def _rebuild_jobs(self) -> None:
         if not self._scheduler:
@@ -1550,8 +1570,10 @@ class PtSubscriber(_PluginBase):
             "found": 0, "submitted": 0, "status": "ok", "message": "",
             # 手动「立即执行」标记：没下到时也要回一条通知，不能只写运行记录
             "force": bool(force),
-            # 自动补集（替代规则）开关：默认开，运行记录里也留个痕方便核对
-            "auto_fill": bool(sub.get("auto_fill", True)),
+            # 完结变通总开关（旧名 auto_fill 兼容老数据）：默认开，运行记录里留痕
+            "season_switch": bool(sub.get("season_switch", sub.get("auto_fill", True))),
+            "auto_fill": bool(sub.get("season_switch", sub.get("auto_fill", True))),
+            "season_done": self._season_finished(sub, reason),
             # 明细：站点 / 分辨率 / 集数 / 每条资源，运行记录里直接展示
             "site": "", "resolution": "", "episode": "", "items": [],
         }
@@ -1594,10 +1616,12 @@ class PtSubscriber(_PluginBase):
             # 优先 1、替代 2：主规则 0 命中时依次用替代规则再筛一遍。
             # 规格仍是硬要求——替代规则必须用户自己配（例如主 1080p / 替代 4K），
             # 插件绝不擅自放宽。这样「老是在等待」时记录里能看出卡在哪一层。
-            auto_fill = bool(entry["auto_fill"])
+            season_switch = bool(entry["season_switch"])
+            season_done = bool(entry["season_done"])
             chain = rule_chain(sub)
-            if not auto_fill:
-                # 关掉开关 = 严格按规则来：连老订阅里存过的替代规则层也不降级
+            if not season_switch or not season_done:
+                # 关掉开关、或还在追更（新剧不变）：严格按主规则，
+                # 连老订阅里存过的替代规则层也不降级
                 chain = chain[:1]
             hit_keys = self.store.hit_keys()
             passed: list[dict] = []
@@ -1635,6 +1659,24 @@ class PtSubscriber(_PluginBase):
             # 1080p·H.265，实际给他下了 4K —— 规格是硬要求，宁可不下载也不能下错版本。
             # 0 命中时把站点有什么、为什么被挡写清楚，让人自己决定要不要改规则。
             passed = sort_candidates(passed, self.store.prefs())
+            # ---- 全季完结变通：主规则规格的种子不全，就切到集数全的规格 ----
+            # 只在这一季完结 + 开关打开时做；新剧追更完全不进这段，严格按规则下。
+            all_rows: list[dict] = []
+            spec_switch: dict | None = None
+            if season_switch and season_done and not is_movie and targets:
+                # 用空规则（不限规格）把站点结果再筛一遍：关键词/季/集数仍校验，
+                # 整季包照常识别，于是 1080p / 4K 各齐不齐一眼就能算出来。
+                all_rows, _ = filter_candidates(
+                    sub, result["items"], hit_keys, rules_override={},
+                    target_ep=targets, allow_pack=allow_pack)
+                rule_res = [str(x).lower() for x in (chain[0][1].resolutions or [])]
+                main_spec = ("4k" if "4k" in rule_res else
+                             ("1080p" if "1080p" in rule_res else ""))
+                spec_switch = spec_switch_plan(all_rows, passed, targets, main_spec=main_spec)
+                if spec_switch:
+                    passed = sort_candidates(spec_switch["rows"], self.store.prefs())
+                    entry["spec_switch"] = spec_switch["text"]
+                    entry["spec_switch_spec"] = spec_switch["spec"]
             entry["found"] = len(passed)
             # 先过滤一遍各规格齐不齐全：1080p 差几集、4K 差几集，写进运行记录，
             # 选种器也按这张表挑「同一种规格」先下，避免 1080p / 4K 混着下刮削成两条。
@@ -1689,12 +1731,14 @@ class PtSubscriber(_PluginBase):
                     seen_note += "；规则链：" + "、".join(layer_notes)
                 if advice:
                     seen_note += f"；{advice}"
-                    if not auto_fill:
-                        seen_note += "；自动补集（替代规则）已关闭，严格按主规则等待"
+                    if not season_switch:
+                        seen_note += "；完结变通已关闭，严格按主规则等待"
+                    elif not season_done:
+                        seen_note += "；仍在追更，严格按主规则等待（完结后才做规格变通）"
                     elif len(chain) > 1:
                         seen_note += "；已配置替代规则但仍无匹配"
                     else:
-                        seen_note += "；自动补集（替代规则）已开启但仍无匹配，继续等待"
+                        seen_note += "；完结变通已开启但仍无匹配，继续等待"
                 # 搜索本身失败/超时（站点认证挂起、MP 搜索链抛错）必须写进记录：
                 # 以前 errors 被丢掉，日志只剩「还没更新」，分不清是站点没种还是压根没搜成。
                 errs = [str((e or {}).get("message") or "").strip()
@@ -1728,11 +1772,9 @@ class PtSubscriber(_PluginBase):
                 # 兜底也不许把「已有单集」时本该跳过的整季包再捡回来
                 spare = [r for r in passed if allow_pack or not r.get("pack")]
                 picks = spare[:1]
-            # 主批次下完只剩 ≤3 集：直接读站点数据自动补齐，不用人再填替代规则。
-            # 站点里 1080p / 4K 各齐不齐本来就在结果里，用空规则（不限分辨率）
-            # 把「关键词/季/集数对得上」的候选先筛一遍，再由 pick_gap_fill 卡死
-            # 「同一发布组 + 1080p/4K + ≤3 集」；追更当场种子齐全时 missing 为空，
-            # 这段自然不介入，主规则下载完全不受影响。
+            # 主批次下完只剩 ≤3 集：从上面那份「不限规格」的站点数据里，
+            # 按同一发布组用 1080p / 4K 把零头补齐（完结变通的第二段）。
+            # 追更时 all_rows 为空、这段不介入，严格按主规则下载。
             pick_groups = [candidate_group(r) for r in picks if candidate_group(r)]
             pick_sites = [str(r.get("domain") or r.get("site") or "").strip().lower()
                           for r in picks]
@@ -1740,16 +1782,13 @@ class PtSubscriber(_PluginBase):
                           if pick_groups else pref_group)
             site_hint = (max(set(pick_sites), key=pick_sites.count)
                          if pick_sites else pref_site)
-            auto_rows: list[dict] = []
-            if auto_fill and targets and not is_movie and group_hint:
-                auto_rows, _ = filter_candidates(
-                    sub, result["items"], hit_keys,
-                    rules_override={}, target_ep=targets, allow_pack=False)
-            # 老订阅里配过的替代规则层也并进来，兼容旧数据；开关关掉时两层都不碰
+            # 老订阅里配过的替代规则层也并进来，兼容旧数据；开关关掉 / 追更时都不碰
+            fill_on = bool(season_switch and season_done and targets
+                           and not is_movie and group_hint)
             fill_picks = (pick_gap_fill(picks, targets or [],
-                                        fill_rows=(auto_rows + fill_rows),
+                                        fill_rows=(all_rows + fill_rows),
                                         prefer_site=site_hint, prefer_group=group_hint)
-                          if (auto_fill and targets and not is_movie and group_hint) else [])
+                          if fill_on else [])
             if fill_picks:
                 picks = picks + fill_picks
                 entry["gap_fill"] = gap_fill_text(fill_picks, targets)
@@ -1875,6 +1914,7 @@ class PtSubscriber(_PluginBase):
                     tail = (f"；下一集等第 {nxt} 集" if nxt
                             else ("；区间内已补齐" if one_by_one else ""))
                 entry["message"] = (f"{head}：{titles[0][:40]}" + tail
+                                    + (f"；{entry['spec_switch']}" if entry.get("spec_switch") else "")
                                     + (f"；{spec_text}" if spec_text else "")
                                     + (f"；{entry['gap_fill']}" if entry.get("gap_fill") else ""))
                 if is_movie:
@@ -1896,6 +1936,8 @@ class PtSubscriber(_PluginBase):
         self.store.add_log(entry)
         try:
             self._notify_result(sub, entry)
+            if entry.get("spec_switch") and entry.get("submitted"):
+                self._notify_spec_switch(sub, entry)
         except Exception as exc:  # 通知失败绝不影响补搜本身
             logger.warning(f"[{self.plugin_name}] 通知发送失败：{type(exc).__name__}: {exc}")
 
@@ -1960,6 +2002,9 @@ class PtSubscriber(_PluginBase):
         if entry.get("rules_used") and entry["rules_used"] != "主规则":
             lines.append(f"规则：主规则未命中，按{entry['rules_used']}"
                          f"（{entry.get('rules_summary') or '不限资源'}）下载")
+        if entry.get("spec_switch"):
+            # 变规则下载必须说清原因，不然用户会以为订阅规则失效
+            lines.append(f"完结变通：{entry['spec_switch']}")
         if entry.get("spec_readiness"):
             lines.append(f"规格：{entry['spec_readiness']}")
         for item in (entry.get("items") or [])[:3]:
@@ -1985,12 +2030,14 @@ class PtSubscriber(_PluginBase):
         # 「为什么老是在等待」：把站点实际规格和替代选项直接写进结果通知
         if entry.get("fallback_advice"):
             lines.append(f"替代建议：{entry['fallback_advice']}")
-            if not entry.get("auto_fill", True):
-                lines.append("自动补集（替代规则）已关闭，严格按主规则等待；要放宽请在订阅里打开该开关")
+            if not entry.get("season_switch", True):
+                lines.append("完结变通已关闭，严格按主规则等待；要放宽请在订阅里打开该开关")
+            elif not entry.get("season_done"):
+                lines.append("仍在追更，严格按主规则等待（全季完结后才做规格变通）")
             elif int(entry.get("fallback_count") or 0) > 0:
                 lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
             else:
-                lines.append("自动补集（替代规则）已开启但仍未命中；缺 ≤3 集时会按同一发布组用 1080p / 4K 补齐")
+                lines.append("完结变通已开启但仍未命中；全季完结且主规则种子不全时会自动切到集数更全的规格")
         if (sub.get("kind") or "series") == "movie":
             # 电影就一集，没有「下次检查」：写个时间只会让人以为明天还会再下一遍
             lines.append("说明：电影只有一集，下载入库后自动移入「已完结」，不再定时检查")
@@ -1999,6 +2046,34 @@ class PtSubscriber(_PluginBase):
             if nxt:
                 lines.append(f"下次检查：{nxt}")
         self._notify(f"{head}｜{sub.get('name')}", "\n".join(lines))
+
+    def _notify_spec_switch(self, sub: dict, entry: dict) -> None:
+        """完结变通改了下载规格：单独告知一次「为什么要变规则去下载」。
+
+        用户明确要求的反馈：本季已完结、站点里主规则规格的种子不全、
+        另一规格集数更全，所以本轮才换规格下。同一条订阅切到同一规格只推一条，
+        避免每轮补搜刷屏（结果通知里已经每行都带了原因）。
+        """
+        if not sub.get("notify", True):
+            return
+        sid = str(sub.get("id") or "")
+        spec = str(entry.get("spec_switch_spec") or "")
+        if sid and self._switch_notified.get(sid) == spec:
+            return
+        if sid:
+            self._switch_notified[sid] = spec
+        lines = [
+            f"订阅：{sub.get('name')}",
+            f"目标：{entry.get('target') or '—'}",
+            f"为什么变规则：{entry.get('spec_switch') or ''}",
+            f"规格：{entry.get('spec_readiness') or '—'}",
+            "说明：这是全季完结、站点里符合订阅规则的种子不全时的变通方法，"
+            "优先把整季补齐并尽量保持同一发布组；新剧追更仍严格按订阅规则，不受影响。",
+        ]
+        if entry.get("gap_fill"):
+            lines.append(f"补齐：{entry['gap_fill']}")
+        lines.append("不需要这种变通的话，在订阅里关掉「完结规格变通」开关即可。")
+        self._notify(f"🔀 完结变通｜{sub.get('name')}", "\n".join(lines))
 
     def _notify_fallback_advice(self, sub: dict, entry: dict, advice: str,
                                 layer_notes: list[str], chain: list) -> None:
@@ -2025,13 +2100,16 @@ class PtSubscriber(_PluginBase):
         ]
         if layer_notes:
             lines.append("规则链：" + "、".join(layer_notes))
-        if not entry.get("auto_fill", True):
-            lines.append("自动补集（替代规则）已关闭，严格按主规则等待；需要时在订阅里打开该开关。")
+        if not entry.get("season_switch", True):
+            lines.append("完结变通已关闭，严格按主规则等待；需要时在订阅里打开该开关。")
+        elif not entry.get("season_done"):
+            lines.append("仍在追更，严格按主规则等待（全季完结后才做规格变通）。")
         elif len(chain) > 1:
             lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
         else:
-            lines.append("自动补集（替代规则）已开启但仍未命中，继续按主规则等待。")
-            lines.append("缺 ≤3 集时插件会按同一发布组用 1080p / 4K 补齐；发布组认不出来则不混规格。")
+            lines.append("完结变通已开启但仍未命中，继续按主规则等待。")
+            lines.append("全季完结且主规则种子不全时，插件会自动切到集数更全的 1080p / 4K；"
+                         "只差 ≤3 集再按同一发布组补齐，发布组认不出来则不混规格。")
         lines.append(f"结果：{str(entry.get('message') or '')[:260]}")
         self._notify(f"⚠️ 等待原因｜{sub.get('name')}", "\n".join(lines))
 

@@ -75,9 +75,17 @@ class Store:
         # 前端没传这个开关时沿用旧值，别把用户关掉的「优先整季包」又打开
         if old and "pack_first" not in payload:
             body["pack_first"] = old.get("pack_first", True)
-        # 同理，「自动补集（替代规则）」关掉后不能被一次编辑悄悄打开
+        # 同理，「完结规格变通」关掉后不能被一次编辑悄悄打开；
+        # 老订阅只有 auto_fill 时沿用它的值，平滑升级。
+        if old and "season_switch" not in payload:
+            body["season_switch"] = old.get("season_switch",
+                                            old.get("auto_fill", True))
         if old and "auto_fill" not in payload:
             body["auto_fill"] = old.get("auto_fill", True)
+        # 旧前端 / 老数据仍提交 auto_fill：写库时同步到新字段，语义平滑升级
+        if "season_switch" not in payload and "auto_fill" in payload:
+            body["season_switch"] = bool(payload.get("auto_fill"))
+            body["auto_fill"] = bool(payload.get("auto_fill"))
         # 已完结归档标记不由表单提交，编辑订阅时原样沿用，避免一保存就掉回订阅中
         if old and "archived" not in payload:
             body["archived"] = bool(old.get("archived"))
@@ -1041,6 +1049,86 @@ def gap_fill_text(rows: list[dict], targets: Iterable[int] = ()) -> str:
         if len(bits) >= 3:
             break
     return "同组补齐（自动）：" + "；".join(bits) if bits else ""
+
+
+# ------------------------------------------------- 全季完结：规格自动切换（变通）
+# 只在这两种规格之间切；720p / SD / 枪版之类的低规格不拿来凑整季。
+SEASON_SWITCH_SPECS = frozenset(("1080p", "4k"))
+
+
+def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
+                     targets: Iterable[int] = (), *, main_spec: str = "",
+                     gap_limit: int = GAP_FILL_MAX) -> dict | None:
+    """全季完结、站点里「主规则规格」的种子不全时，找集数更全的另一规格。
+
+    这是用户说的「完结变通」：订阅写 1080p，整季完结后先读站点数据，看
+    1080p 齐不齐、4K 齐不齐，自动切到集数全的那个规格下整季；切过去后仍
+    缺 ≤3 集，再交给 :func:`pick_gap_fill` 按同一发布组补零头。
+    只适用于全季完结（由调用方判定），新剧追更不进这里。
+
+    - ``all_rows``：不限规格、但关键词/季/集数都合规的站点候选（含整季包）
+    - ``main_rows``：主规则命中的候选
+    - ``main_spec``：主规则写死的规格（4k / 1080p）；不限规格时从 main_rows 推断
+
+    返回带 ``rows``（切换后该用的主批次）和 ``text``（给用户的原因说明）的字典，
+    不该切就返回 None。纯函数，便于单测。
+    """
+    try:
+        wanted = {int(e) for e in (targets or []) if str(e).strip()}
+    except (TypeError, ValueError):
+        wanted = set()
+    if not wanted or not all_rows:
+        return None
+
+    def _cover(rows: list[dict], spec: str) -> set[int]:
+        eps: set[int] = set()
+        for r in rows or []:
+            if candidate_spec(r) == spec:
+                eps |= row_episodes(r)
+        return eps & wanted
+
+    main_spec = str(main_spec or "").strip().lower()
+    if main_spec not in SEASON_SWITCH_SPECS:
+        # 主规则不限规格 / 允许多规格：按主批次实际覆盖最多的那个规格当基准
+        counts = {s: len(_cover(main_rows or [], s)) for s in SEASON_SWITCH_SPECS}
+        main_spec = max(counts, key=lambda s: (counts[s], s == "1080p")) if counts else ""
+    main_cov = _cover(main_rows or [], main_spec) if main_spec else set()
+    if main_cov >= wanted:
+        return None  # 主规则规格本来就齐，没必要变规则
+
+    limit = max(1, int(gap_limit or GAP_FILL_MAX))
+    plans: list[dict] = []
+    for spec in SEASON_SWITCH_SPECS:
+        if spec == main_spec:
+            continue
+        cov = _cover(all_rows, spec)
+        if len(cov) <= len(main_cov):
+            continue
+        missing = wanted - cov
+        # 切过去还是缺一大半集数，就别整季混规格了，仍按主规则守候
+        if len(missing) > limit:
+            continue
+        plans.append({"spec": spec, "covered": cov, "missing": missing,
+                      "rows": [r for r in all_rows if candidate_spec(r) == spec]})
+    if not plans:
+        return None
+    # 优先齐全的，其次覆盖集数多的；同分时偏 4K（站点上 4K 整季包更常见）
+    plans.sort(key=lambda p: (-len(p["covered"]), 0 if p["spec"] == "4k" else 1))
+    best = plans[0]
+    label_best = _SPEC_LABEL.get(best["spec"], best["spec"])
+    label_main = _SPEC_LABEL.get(main_spec, "主规则规格")
+    tail = ("；已自动改用 " + label_best + " 下载整季"
+            if not best["missing"] else
+            f"；已自动改用 {label_best} 下载，剩下 {len(best['missing'])} 集再按同一发布组补齐")
+    text = (f"全季完结·规格变通：站点里订阅规则 {label_main} 只有 "
+            f"{len(main_cov)}/{len(wanted)} 集，{label_best} "
+            f"{len(best['covered'])}/{len(wanted)}"
+            + (" 齐全" if not best["missing"] else " 更全")
+            + tail + "（本季已完结且主规则种子不全的变通，追更订阅不受影响）")
+    best["main_spec"] = main_spec
+    best["main_covered"] = main_cov
+    best["text"] = text
+    return best
 
 
 def pref_summary(prefs: dict | None, domains: list[str] | None = None) -> str:
