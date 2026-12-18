@@ -25,8 +25,9 @@ except ImportError:  # 兼容旧版宿主
 
 from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import (
-    Store, candidate_group, filter_candidates, pick_for_episodes, pref_score,
-    pref_summary, pubdate_hhmm, row_episodes, sort_candidates, spec_readiness_text,
+    Store, candidate_group, filter_candidates, gap_fill_text, pick_for_episodes,
+    pick_gap_fill, pref_score, pref_summary, pubdate_hhmm, row_episodes,
+    sort_candidates, spec_readiness_text,
 )
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
@@ -322,7 +323,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.62"
+    plugin_version = "1.10.63"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1598,6 +1599,7 @@ class PtSubscriber(_PluginBase):
             main_rejected: list[dict] = []
             used_label, used_rules = "主规则", chain[0][1]
             layer_notes: list[str] = []
+            fill_rows: list[dict] = []
             done_eps = {int(x) for x in (sub.get("delivered_eps") or [])}
             # 整季包优先只在「库里还没有单集」时生效；已有单集就只补缺集，不重下整季包
             allow_pack = (not is_movie) and self._allow_pack(sub)
@@ -1613,9 +1615,13 @@ class PtSubscriber(_PluginBase):
                 if label == "主规则":
                     main_rejected = r
                 if p:
-                    passed, rejected, used_label, used_rules = p, r, label, rs
-                    break
-                layer_notes.append(f"{label}（{rs.summary()}）0 命中")
+                    # 规则 1（第一个命中的层）是主批次，规格严格按它来；
+                    # 后面命中的层只留作「剩 1、2 集」时的同组补齐池，不参与主批次排序。
+                    if not fill_rows:
+                        passed, rejected, used_label, used_rules = p, r, label, rs
+                    fill_rows.extend(p)
+                else:
+                    layer_notes.append(f"{label}（{rs.summary()}）0 命中")
             entry["rules_used"] = used_label
             entry["rules_summary"] = used_rules.summary()
             # 只提交严格符合规则的资源。曾经为了「点了立即执行必须下到点东西」
@@ -1714,6 +1720,22 @@ class PtSubscriber(_PluginBase):
                 # 兜底也不许把「已有单集」时本该跳过的整季包再捡回来
                 spare = [r for r in passed if allow_pack or not r.get("pack")]
                 picks = spare[:1]
+            # 主批次下完只剩 1、2 集：用同发布组的 1080p 或 4K 把零头补齐。
+            # 规格放宽来自用户配的替代规则（fill_rows 的后续层），主规则不动；
+            # 基准取本轮主批次实际下到的站点/发布组，跨规格但刮削格式仍一致。
+            pick_groups = [candidate_group(r) for r in picks if candidate_group(r)]
+            pick_sites = [str(r.get("domain") or r.get("site") or "").strip().lower()
+                          for r in picks]
+            group_hint = (max(set(pick_groups), key=pick_groups.count)
+                          if pick_groups else pref_group)
+            site_hint = (max(set(pick_sites), key=pick_sites.count)
+                         if pick_sites else pref_site)
+            fill_picks = (pick_gap_fill(picks, targets or [], fill_rows=fill_rows,
+                                        prefer_site=site_hint, prefer_group=group_hint)
+                          if (targets and not is_movie) else [])
+            if fill_picks:
+                picks = picks + fill_picks
+                entry["gap_fill"] = gap_fill_text(fill_picks, targets)
             # 把订阅认准的 TMDB 身份随下载一起交给 MP：以前直连下载器只写
             # save_path/tag，下载历史是空的，整理时只能靠 `Gift 2026` 这种
             # 英文种子名重认，结果把《天赋》硬链成另一部《礼物 (2026)》。
@@ -1836,7 +1858,8 @@ class PtSubscriber(_PluginBase):
                     tail = (f"；下一集等第 {nxt} 集" if nxt
                             else ("；区间内已补齐" if one_by_one else ""))
                 entry["message"] = (f"{head}：{titles[0][:40]}" + tail
-                                    + (f"；{spec_text}" if spec_text else ""))
+                                    + (f"；{spec_text}" if spec_text else "")
+                                    + (f"；{entry['gap_fill']}" if entry.get("gap_fill") else ""))
                 if is_movie:
                     self._schedule_movie_check(sid)
             else:

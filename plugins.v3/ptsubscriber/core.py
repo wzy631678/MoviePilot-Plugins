@@ -943,6 +943,95 @@ def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
     return out
 
 
+# ---------------------------------------------------------------- 缺 1、2 集同组补齐
+
+GAP_FILL_MAX = 2
+
+
+def pick_gap_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
+                  fill_rows: list[dict] | None = None,
+                  prefer_site: str = "", prefer_group: str = "",
+                  gap_limit: int = GAP_FILL_MAX) -> list[dict]:
+    """主批次下完只剩 1、2 集时，用「同一发布组、1080p 或 4K」把零头补齐。
+
+    ``fill_rows`` 是规则链里后续层（替代 1/2）按用户自己配的规则筛出来的候选，
+    外加主层没被选中的行。规格放宽由替代规则授权，插件绝不在这里改主规则：
+    主规则限 1080p 又没配替代规则时，池子里就没有 4K，只会继续守候。
+
+    只在缺口 <= ``gap_limit`` 时生效——差一大半集数时不能整季混规格下，
+    那会把 MP 刮削拆成好几条；零头补齐才是「最省力」的做法。
+    """
+    try:
+        wanted = {int(e) for e in (targets or []) if str(e).strip()}
+    except (TypeError, ValueError):
+        wanted = set()
+    if not wanted or not fill_rows:
+        return []
+    covered: set[int] = set()
+    used_keys: set[str] = set()
+    for r in main_rows or []:
+        covered |= row_episodes(r) & wanted
+        k = str(r.get("key") or "")
+        if k:
+            used_keys.add(k)
+    missing = wanted - covered
+    if not missing or len(missing) > max(1, int(gap_limit or GAP_FILL_MAX)):
+        return []
+
+    prefer_site = str(prefer_site or "").strip().lower()
+    prefer_group = str(prefer_group or "").strip().lower()
+
+    def _rank(row: dict) -> tuple:
+        free, official = candidate_free(row), candidate_official(row)
+        good = 0 if (free and official) else (1 if (free or official) else 2)
+        return (0 if (prefer_group and candidate_group(row) == prefer_group) else 1,
+                0 if (prefer_site and candidate_site(row) == prefer_site) else 1,
+                good,
+                -len(row_episodes(row) & missing),
+                1 if row.get("duplicate") else 0,
+                -(row.get("seeders") or 0),
+                row.get("size_gb") or 0)
+
+    out: list[dict] = []
+    for row in sorted(fill_rows, key=_rank):
+        key = str(row.get("key") or "")
+        if key and key in used_keys:
+            continue
+        new = row_episodes(row) & missing
+        if not new:
+            continue
+        # 同发布组是硬要求：认得出组、且主批次也有明确组时，别组不来补零头
+        grp = candidate_group(row)
+        if prefer_group and grp and grp != prefer_group:
+            continue
+        missing -= new
+        if key:
+            used_keys.add(key)
+        out.append(row)
+        if not missing:
+            break
+    return out
+
+
+def gap_fill_text(rows: list[dict], targets: Iterable[int] = ()) -> str:
+    """「同组补齐（替代规则）：第 11、12 集用 4K（-CHD）」这种一行说明。"""
+    try:
+        wanted = {int(e) for e in (targets or []) if str(e).strip()}
+    except (TypeError, ValueError):
+        wanted = set()
+    bits: list[str] = []
+    for row in rows or []:
+        eps = sorted(row_episodes(row) & wanted) if wanted else sorted(row_episodes(row))
+        head = (f"第 {'、'.join(str(e) for e in eps)} 集" if eps else "缺集")
+        spec = _SPEC_LABEL.get(candidate_spec(row), "")
+        grp = candidate_group(row)
+        tail = " · ".join(x for x in (spec, f"-{grp}" if grp else "") if x)
+        bits.append(head + (f" 用 {tail}" if tail else ""))
+        if len(bits) >= 3:
+            break
+    return "同组补齐（替代规则）：" + "；".join(bits) if bits else ""
+
+
 def pref_summary(prefs: dict | None, domains: list[str] | None = None) -> str:
     """给界面提示用：搜的这些站里，上次各用了什么规则（去重后合并成一行）。"""
     prefs = prefs or {}
