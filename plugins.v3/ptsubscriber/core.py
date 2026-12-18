@@ -945,21 +945,25 @@ def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
 
 # ---------------------------------------------------------------- 缺 1、2 集同组补齐
 
-GAP_FILL_MAX = 2
+GAP_FILL_MAX = 3
+
+# 只拿这两种规格补零头；720p / SD / 枪版之类不自动混进来
+_FILL_SPECS = frozenset(("1080p", "4k"))
 
 
 def pick_gap_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
                   fill_rows: list[dict] | None = None,
                   prefer_site: str = "", prefer_group: str = "",
                   gap_limit: int = GAP_FILL_MAX) -> list[dict]:
-    """主批次下完只剩 1、2 集时，用「同一发布组、1080p 或 4K」把零头补齐。
+    """主批次下完只剩 ≤3 集时，自动用「同一发布组、1080p 或 4K」补齐。
 
-    ``fill_rows`` 是规则链里后续层（替代 1/2）按用户自己配的规则筛出来的候选，
-    外加主层没被选中的行。规格放宽由替代规则授权，插件绝不在这里改主规则：
-    主规则限 1080p 又没配替代规则时，池子里就没有 4K，只会继续守候。
+    不用人再填替代规则：站点数据本身就有 1080p / 4K 哪些集齐全的信息，
+    这里直接按同一发布组挑另一规格的零头，一次下完最省力。
+    追更时当场更新的种子本来就是完整的，主批次一轮盖满、missing 为空，
+    这条逻辑自然不会介入，主规则下载完全不受影响。
 
-    只在缺口 <= ``gap_limit`` 时生效——差一大半集数时不能整季混规格下，
-    那会把 MP 刮削拆成好几条；零头补齐才是「最省力」的做法。
+    三道硬前提：缺口 <= 3 集、发布组一致且认得出来、规格只是 1080p / 4K。
+    差一大半集数时不能整季混规格下，那会把 MP 刮削拆成好几条。
     """
     try:
         wanted = {int(e) for e in (targets or []) if str(e).strip()}
@@ -967,6 +971,11 @@ def pick_gap_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
         wanted = set()
     if not wanted or not fill_rows:
         return []
+    prefer_group = str(prefer_group or "").strip().lower()
+    # 主批次认不出发布组，就没法保证「同一个发布组」，宁可不自动补
+    if not prefer_group:
+        return []
+    prefer_site = str(prefer_site or "").strip().lower()
     covered: set[int] = set()
     used_keys: set[str] = set()
     for r in main_rows or []:
@@ -978,17 +987,12 @@ def pick_gap_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
     if not missing or len(missing) > max(1, int(gap_limit or GAP_FILL_MAX)):
         return []
 
-    prefer_site = str(prefer_site or "").strip().lower()
-    prefer_group = str(prefer_group or "").strip().lower()
-
     def _rank(row: dict) -> tuple:
         free, official = candidate_free(row), candidate_official(row)
         good = 0 if (free and official) else (1 if (free or official) else 2)
-        return (0 if (prefer_group and candidate_group(row) == prefer_group) else 1,
-                0 if (prefer_site and candidate_site(row) == prefer_site) else 1,
+        return (0 if (prefer_site and candidate_site(row) == prefer_site) else 1,
                 good,
                 -len(row_episodes(row) & missing),
-                1 if row.get("duplicate") else 0,
                 -(row.get("seeders") or 0),
                 row.get("size_gb") or 0)
 
@@ -997,12 +1001,16 @@ def pick_gap_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
         key = str(row.get("key") or "")
         if key and key in used_keys:
             continue
+        # 认不出组 / 别组 / 整季包 / 已下载过 / 低规格，一律不拿来补零头
+        if candidate_group(row) != prefer_group or row.get("pack") or row.get("duplicate"):
+            continue
+        if candidate_spec(row) not in _FILL_SPECS:
+            continue
+        srcs = {str(x).lower() for x in ((row.get("attrs") or {}).get("sources") or [])}
+        if "tc" in srcs:
+            continue
         new = row_episodes(row) & missing
         if not new:
-            continue
-        # 同发布组是硬要求：认得出组、且主批次也有明确组时，别组不来补零头
-        grp = candidate_group(row)
-        if prefer_group and grp and grp != prefer_group:
             continue
         missing -= new
         if key:
@@ -1029,7 +1037,7 @@ def gap_fill_text(rows: list[dict], targets: Iterable[int] = ()) -> str:
         bits.append(head + (f" 用 {tail}" if tail else ""))
         if len(bits) >= 3:
             break
-    return "同组补齐（替代规则）：" + "；".join(bits) if bits else ""
+    return "同组补齐（自动）：" + "；".join(bits) if bits else ""
 
 
 def pref_summary(prefs: dict | None, domains: list[str] | None = None) -> str:

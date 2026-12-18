@@ -323,7 +323,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.63"
+    plugin_version = "1.10.64"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1720,9 +1720,11 @@ class PtSubscriber(_PluginBase):
                 # 兜底也不许把「已有单集」时本该跳过的整季包再捡回来
                 spare = [r for r in passed if allow_pack or not r.get("pack")]
                 picks = spare[:1]
-            # 主批次下完只剩 1、2 集：用同发布组的 1080p 或 4K 把零头补齐。
-            # 规格放宽来自用户配的替代规则（fill_rows 的后续层），主规则不动；
-            # 基准取本轮主批次实际下到的站点/发布组，跨规格但刮削格式仍一致。
+            # 主批次下完只剩 ≤3 集：直接读站点数据自动补齐，不用人再填替代规则。
+            # 站点里 1080p / 4K 各齐不齐本来就在结果里，用空规则（不限分辨率）
+            # 把「关键词/季/集数对得上」的候选先筛一遍，再由 pick_gap_fill 卡死
+            # 「同一发布组 + 1080p/4K + ≤3 集」；追更当场种子齐全时 missing 为空，
+            # 这段自然不介入，主规则下载完全不受影响。
             pick_groups = [candidate_group(r) for r in picks if candidate_group(r)]
             pick_sites = [str(r.get("domain") or r.get("site") or "").strip().lower()
                           for r in picks]
@@ -1730,9 +1732,16 @@ class PtSubscriber(_PluginBase):
                           if pick_groups else pref_group)
             site_hint = (max(set(pick_sites), key=pick_sites.count)
                          if pick_sites else pref_site)
-            fill_picks = (pick_gap_fill(picks, targets or [], fill_rows=fill_rows,
+            auto_rows: list[dict] = []
+            if targets and not is_movie and group_hint:
+                auto_rows, _ = filter_candidates(
+                    sub, result["items"], hit_keys,
+                    rules_override={}, target_ep=targets, allow_pack=False)
+            # 老订阅里配过的替代规则层也并进来，兼容旧数据，不影响自动补齐
+            fill_picks = (pick_gap_fill(picks, targets or [],
+                                        fill_rows=(auto_rows + fill_rows),
                                         prefer_site=site_hint, prefer_group=group_hint)
-                          if (targets and not is_movie) else [])
+                          if (targets and not is_movie and group_hint) else [])
             if fill_picks:
                 picks = picks + fill_picks
                 entry["gap_fill"] = gap_fill_text(fill_picks, targets)

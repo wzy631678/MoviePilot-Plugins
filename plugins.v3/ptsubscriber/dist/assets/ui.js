@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.20';
+const UI_VERSION = '1.5.21';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2131,37 +2131,17 @@ export function mountUI(root, api, opts) {
     g2.append(field('字幕要求', fSubtitle), field('促销要求', fPromotion), field('HDR 要求', fHdr),
       field('最小体积 GB', fMinSize), field('最大体积 GB', fMaxSize), field('最少做种', fSeeders));
     foldBody.append(g2);
-    // 替代规则：优先 1、替代 2。主规则没命中时按顺序降级再找一次，
-    // 主规则只下到 10/12 时，替代层还负责用同发布组补齐剩下的 1、2 集。
-    // 规格仍是硬要求——不配就一直等主规则，插件绝不擅自放宽到 4K。
+    // 补集说明：不再让人手填替代规则那两组 chip。站点数据本来就分得清 1080p
+    // 齐不齐、4K 齐不齐，只差 ≤3 集时插件自动按同一发布组的另一规格一次补齐；
+    // 追更当场种子完整时按主规则一轮下完，这段逻辑不介入。
     const fbWrap = el('div', 'pts-f');
     fbWrap.style.marginTop = '14px';
     fbWrap.append(el('div', 'pts-sec-desc',
-      '替代规则（可选）：主规则没搜到时，按顺序用替代 1、替代 2 再找一次；只差 1、2 集时也用它按同一发布组补齐（1080p 或 4K），一轮下完最省力；不配就一直等主规则'));
-    const fbList = (sub && sub.fallback_rules) || [];
-    const fbGroups = [];
-    for (let i = 0; i < 2; i++) {
-      const rr = fbList[i] || {};
-      const row = el('div', 'pts-f');
-      row.style.marginTop = '6px';
-      row.append(el('span', '', `替代 ${i + 1}`));
-      const g = {};
-      for (const key of ['resolutions', 'codecs', 'sources']) {
-        g[key] = chipGroup(opts[key] || [], rr[key] || [], sync);
-        row.append(g[key].node);
-      }
-      fbGroups.push(g);
-      fbWrap.append(row);
-    }
+      '补集规则（自动，无需填写）：追更时按主规则下载；若只差 ≤3 集，插件会按同一发布组，用站点里的 1080p 或 4K 资源一次补齐，一轮下完且刮削格式一致。发布组认不出来、或缺 4 集以上时不会混规格，仍按主规则守候。'));
     foldBody.append(fbWrap);
-    function collectFallbacks() {
-      return fbGroups.map((g) => ({
-        resolutions: g.resolutions.get(), codecs: g.codecs.get(), sources: g.sources.get(),
-      })).filter((r) => r.resolutions.length || r.codecs.length || r.sources.length);
-    }
     const hasRules = Object.values(rules || {}).some((v) => Array.isArray(v) ? v.length
       : (v !== undefined && v !== null && v !== '' && v !== 'any'));
-    if (hasRules || fbList.length) sec2.open = true;
+    if (hasRules) sec2.open = true;
     mainCol.append(sec2);
 
     // ③ 执行时间（原「执行计划」）：默认跟着 TMDB 推荐时间走，也可切成自定义每天/每周
@@ -2334,9 +2314,7 @@ export function mountUI(root, api, opts) {
       sum.target.textContent = resolved || (dlBase ? dlBase + '（默认）' : '下载器默认目录');
 
       const rr = collectRules();
-      const fbs = collectFallbacks();
-      sum.rules.textContent = (rulesSummary(rr) || '不限（推荐）')
-        + (fbs.length ? ` → 替代 ${fbs.map((f) => rulesSummary(f) || '不限').join(' → ')}` : '');
+      sum.rules.textContent = rulesSummary(rr) || '不限（推荐）';
       // TMDB 作品：让人在保存前就能确认「选的是动漫还是真人」
       const meta = metaPicker.current;
       const metaTotal = metaPicker.count;
@@ -2506,7 +2484,6 @@ export function mountUI(root, api, opts) {
         ep_start: numOrNull(fEpStart),
         ep_end: numOrNull(fEpEnd),
         rules: collectRules(),
-        fallback_rules: collectFallbacks(),
         pack_first: tglPack.get(),
         downloader_id: fDownloader.value,
         qb_category: '',
