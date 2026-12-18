@@ -324,6 +324,71 @@ def attrs_from_public(raw: Any) -> TorrentAttrs:
     )
 
 
+MAX_FALLBACKS = 2
+
+
+def parse_fallbacks(raw: Any) -> list["RuleSet"]:
+    """替代规则：主规则没命中时依次降级尝试，最多 2 条。
+
+    兼容 dict（单条）/ list（多条）/ JSON 字符串；空规则或非法规则一律丢掉，
+    免得「替代规则 = 不限」把硬规格悄悄放成什么都能下。
+    """
+    import json
+
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else []
+        except Exception:
+            return []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[RuleSet] = []
+    for item in raw:
+        if len(out) >= MAX_FALLBACKS:
+            break
+        try:
+            rs = RuleSet(**item) if isinstance(item, dict) else RuleSet()
+        except Exception:
+            continue
+        if not rs.is_empty():
+            out.append(rs)
+    return out
+
+
+def rule_chain(sub: dict) -> list[tuple[str, "RuleSet"]]:
+    """「优先 1，替代 2」的执行链：主规则 → 替代 1 → 替代 2。"""
+    chain = [("主规则", parse_rules((sub or {}).get("rules")))]
+    for i, rs in enumerate(parse_fallbacks((sub or {}).get("fallback_rules")), 1):
+        chain.append((f"替代{i}", rs))
+    return chain
+
+
+def fallback_advice(rejected: list[dict], rules: "RuleSet") -> str:
+    """主规则 0 命中时，从被挡掉的资源里算出「站点实际有什么规格」。
+
+    返回 ``4K(12条)`` 这种人能读的摘要；没有可用规格时返回空串。纯函数，便于单测。
+    只对「关键词/集数对得上、只是规格不符」的资源给建议，避免拿不相干的种子
+    忽悠用户放宽规则。
+    """
+    from collections import Counter
+
+    counts: Counter[str] = Counter()
+    for row in rejected or []:
+        if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
+            continue
+        attrs = attrs_from_public(row.get("attrs") or {})
+        for res in attrs.resolutions:
+            counts[res] += 1
+    if not counts:
+        return ""
+    label = {"4k": "4K", "1080p": "1080p", "720p": "720p", "480p": "480p/SD"}
+    bits = [f"{label.get(k, k)}({v}条)" for k, v in counts.most_common(3)]
+    want = "/".join(label.get(x, x) for x in (parse_rules(rules).resolutions or []))
+    return f"站点实际有 {'、'.join(bits)}" + (f"，主规则限 {want}" if want else "")
+
+
 def match_rules(
     attrs: TorrentAttrs | dict[str, Any],
     rules: RuleSet,

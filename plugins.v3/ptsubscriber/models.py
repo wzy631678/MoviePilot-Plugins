@@ -32,6 +32,9 @@ class SubscriptionIn(BaseModel):
     # 电影专用：媒体库里有没有这部（电影没有季集，不能数集数，只能判存在）
     lib_in: bool = False
     rules: RuleSet = Field(default_factory=RuleSet)
+    # 替代规则：主规则 0 命中时按顺序降级再筛一次（优先 1、替代 2）。
+    # 最多 2 条，空规则丢掉，免得「替代 = 不限」把硬规格悄悄放宽。
+    fallback_rules: list[RuleSet] = Field(default_factory=list)
     downloader_id: str = ""
     qb_category: str = ""
     save_path: str = ""
@@ -60,6 +63,11 @@ class SubscriptionIn(BaseModel):
     archived: bool = False
     # 归档时间（仅展示/追溯用）
     archived_at: str = ""
+
+    @field_validator("fallback_rules")
+    @classmethod
+    def valid_fallbacks(cls, v: list[RuleSet]) -> list[RuleSet]:
+        return [r for r in (v or [])[:2] if not r.is_empty()]
 
     @field_validator("recommend_date")
     @classmethod

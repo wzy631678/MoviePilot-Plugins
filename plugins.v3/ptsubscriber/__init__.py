@@ -50,7 +50,7 @@ from .models import (
     search_keyword,
 )
 from .mp_adapter import MPBridge
-from .rules import RULE_OPTIONS, parse_rules
+from .rules import RULE_OPTIONS, fallback_advice, parse_fallbacks, parse_rules, rule_chain
 
 try:
     from app.core.config import settings as _settings
@@ -322,7 +322,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.60"
+    plugin_version = "1.10.61"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -343,6 +343,8 @@ class PtSubscriber(_PluginBase):
         self._pending_subs: Dict[str, Dict[str, Any]] = {}
         # 远程「删除订阅」的待确认：{key: 订阅 id}
         self._pending_del: Dict[str, str] = {}
+        # 「要不要用 4K 替代」告知的限频：{订阅 id: 上次通知时间戳}
+        self._fallback_notified: Dict[str, float] = {}
         self.store: Store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
 
@@ -1179,6 +1181,7 @@ class PtSubscriber(_PluginBase):
     GAP_INTERVAL_MINUTES = 30  # 「已完结」但还缺集：每 30 分钟补一轮，补完就撤掉任务
     GAP_MAX_PER_RUN = 6        # 一轮最多补 6 集，避免一次甩 34 个种子给下载器
     SUB_BG_WATCH_SECONDS = 250  # 「立即执行」后台轮次超过这个秒数还没结束 = 卡住，补发一条通知
+    FALLBACK_NOTIFY_HOURS = 6  # 「站点只有 4K，要不要替代」同一订阅最多 6 小时推一次
 
     def _now_text(self) -> str:
         try:
@@ -1565,15 +1568,33 @@ class PtSubscriber(_PluginBase):
             return
         try:
             result = self.bridge.search(domains, keyword, self._max_results)
-            passed, rejected = filter_candidates(sub, result["items"], self.store.hit_keys(),
-                                                 target_ep=(targets or None))
-            # 补老剧（没填集数区间）也要跳过台账里下过的集：
-            # 否则把 1-10 删了腾空间，下一轮又会把 1-10 重新下回来
-            if not one_by_one and not is_movie:
-                done_eps = {int(x) for x in (sub.get("delivered_eps") or [])}
-                if done_eps:
-                    passed = [r for r in passed
-                              if not (r.get("episode") and int(r["episode"]) in done_eps)]
+            # 优先 1、替代 2：主规则 0 命中时依次用替代规则再筛一遍。
+            # 规格仍是硬要求——替代规则必须用户自己配（例如主 1080p / 替代 4K），
+            # 插件绝不擅自放宽。这样「老是在等待」时记录里能看出卡在哪一层。
+            chain = rule_chain(sub)
+            hit_keys = self.store.hit_keys()
+            passed: list[dict] = []
+            rejected: list[dict] = []
+            main_rejected: list[dict] = []
+            used_label, used_rules = "主规则", chain[0][1]
+            layer_notes: list[str] = []
+            done_eps = {int(x) for x in (sub.get("delivered_eps") or [])}
+            for label, rs in chain:
+                p, r = filter_candidates(sub, result["items"], hit_keys,
+                                         target_ep=(targets or None), rules_override=rs)
+                # 补老剧（没填集数区间）也要跳过台账里下过的集：
+                # 否则把 1-10 删了腾空间，下一轮又会把 1-10 重新下回来
+                if not one_by_one and not is_movie and done_eps:
+                    p = [x for x in p
+                         if not (x.get("episode") and int(x["episode"]) in done_eps)]
+                if label == "主规则":
+                    main_rejected = r
+                if p:
+                    passed, rejected, used_label, used_rules = p, r, label, rs
+                    break
+                layer_notes.append(f"{label}（{rs.summary()}）0 命中")
+            entry["rules_used"] = used_label
+            entry["rules_summary"] = used_rules.summary()
             # 只提交严格符合规则的资源。曾经为了「点了立即执行必须下到点东西」
             # 在 0 命中时放宽到「片名对、只是规格不符」，结果用户规则写的是
             # 1080p·H.265，实际给他下了 4K —— 规格是硬要求，宁可不下载也不能下错版本。
@@ -1611,13 +1632,27 @@ class PtSubscriber(_PluginBase):
                 if total:
                     brief = "；".join(
                         f"{str(r.get('title') or '')[:28]}（{r.get('reason') or '不符'}）"
-                        for r in rejected[:3])
+                        for r in (main_rejected or rejected)[:3])
                     seen_note += f"；站点搜到 {total} 条，都不符合当前规则：{brief}"
                     entry["items"] = [
                         {"title": r.get("title"), "reason": r.get("reason"),
                          "resolution": resolution_of(r.get("attrs"))}
-                        for r in rejected[:5]
+                        for r in (main_rejected or rejected)[:5]
                     ]
+                # 「为什么老是在等待」：把规则链每一层的结果和站点实际规格写清楚，
+                # 并给一句明确的替代建议（例如站点只有 4K、主规则限 1080p）。
+                advice = fallback_advice(main_rejected, used_rules if used_label == "主规则" else chain[0][1])
+                entry["fallback_advice"] = advice
+                entry["fallback_layers"] = layer_notes
+                entry["fallback_count"] = len(chain) - 1
+                if layer_notes:
+                    seen_note += "；规则链：" + "、".join(layer_notes)
+                if advice:
+                    seen_note += f"；{advice}"
+                    if len(chain) > 1:
+                        seen_note += "；已配置替代规则但仍无匹配"
+                    else:
+                        seen_note += "；未配置替代规则，所以一直在等，可在订阅里加「替代规则 1」"
                 # 搜索本身失败/超时（站点认证挂起、MP 搜索链抛错）必须写进记录：
                 # 以前 errors 被丢掉，日志只剩「还没更新」，分不清是站点没种还是压根没搜成。
                 errs = [str((e or {}).get("message") or "").strip()
@@ -1627,6 +1662,10 @@ class PtSubscriber(_PluginBase):
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 self._finish(sub, entry)
+                # 主规则没命中但站点有别的规格：单独推一条「要不要用 4K 替代」的告知，
+                # 限频 6 小时一条，避免每 10 分钟守候轮次刷屏。
+                if advice and not errs:
+                    self._notify_fallback_advice(sub, entry, advice, layer_notes, chain)
                 return
             # 一轮挑选：免费/官种优先 → 收敛到单站点 → 发布组尽量统一。
             # 只排序不筛，规格已在 filter_candidates 里硬筛过，不会下错版本；
@@ -1833,6 +1872,10 @@ class PtSubscriber(_PluginBase):
         ]
         if entry.get("site"):
             lines.append(f"站点：{entry['site']}")
+        # 按替代规则下的：通知里必须说清楚，不然用户会以为规则失效又下了 4K
+        if entry.get("rules_used") and entry["rules_used"] != "主规则":
+            lines.append(f"规则：主规则未命中，按{entry['rules_used']}"
+                         f"（{entry.get('rules_summary') or '不限资源'}）下载")
         for item in (entry.get("items") or [])[:3]:
             bits = [b for b in [
                 f"第 {item['episode']} 集" if item.get("episode") else "",
@@ -1851,6 +1894,13 @@ class PtSubscriber(_PluginBase):
             lines.append(f"下载时间已自动校准：{entry['time_calibrated']}（下次按新时间守候）")
         if entry.get("message"):
             lines.append(f"结果：{entry['message']}")
+        # 「为什么老是在等待」：把站点实际规格和替代选项直接写进结果通知
+        if entry.get("fallback_advice"):
+            lines.append(f"替代建议：{entry['fallback_advice']}")
+            if int(entry.get("fallback_count") or 0) > 0:
+                lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
+            else:
+                lines.append("未配置替代规则，所以一直在等；要不要用 4K 替代？订阅 → 资源规则 → 替代规则 1 选 4K")
         if (sub.get("kind") or "series") == "movie":
             # 电影就一集，没有「下次检查」：写个时间只会让人以为明天还会再下一遍
             lines.append("说明：电影只有一集，下载入库后自动移入「已完结」，不再定时检查")
@@ -1859,6 +1909,39 @@ class PtSubscriber(_PluginBase):
             if nxt:
                 lines.append(f"下次检查：{nxt}")
         self._notify(f"{head}｜{sub.get('name')}", "\n".join(lines))
+
+    def _notify_fallback_advice(self, sub: dict, entry: dict, advice: str,
+                                layer_notes: list[str], chain: list) -> None:
+        """站点只有别的规格时，单独告知一次「要不要用 4K 替代」，并说清为什么在等。
+
+        守候轮次每 10 分钟一次，不能每轮都推；同一订阅 6 小时最多一条。
+        """
+        if not sub.get("notify", True) or not advice:
+            return
+        # 手动「立即执行」的结果通知里已经写了原因和替代建议，别再推第二条
+        if entry.get("force"):
+            return
+        sid = str(sub.get("id") or "")
+        now = time.time()
+        if now - float(self._fallback_notified.get(sid) or 0) < self.FALLBACK_NOTIFY_HOURS * 3600:
+            return
+        self._fallback_notified[sid] = now
+        main = chain[0][1].summary() if chain else "不限资源"
+        lines = [
+            f"订阅：{sub.get('name')}",
+            f"目标：{entry.get('target') or '—'}",
+            f"主规则：{main}",
+            f"站点实际：{advice}",
+        ]
+        if layer_notes:
+            lines.append("规则链：" + "、".join(layer_notes))
+        if len(chain) > 1:
+            lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
+        else:
+            lines.append("未配置替代规则，所以一直在等主规则的资源。")
+            lines.append("要不要用 4K 替代？订阅 → 资源规则 → 替代规则 1 选 4K；也可直接把主规则改成 4K。")
+        lines.append(f"结果：{str(entry.get('message') or '')[:260]}")
+        self._notify(f"⚠️ 等待原因｜{sub.get('name')}", "\n".join(lines))
 
     def _next_check_text(self, sid: str) -> str:
         """把调度器里的下次执行时间写成「2026-12-06 19:00（周日）」。
@@ -2225,6 +2308,7 @@ class PtSubscriber(_PluginBase):
         hits = self.store.hits()
         # 下次执行时间直接问调度器，避免重启后库里存的是旧值
         for item in items:
+            item["fallback_summary"] = " → ".join(rs.summary() for _, rs in rule_chain(item)[1:])
             text = self._next_run_text(item.get("id", ""))
             if text:
                 item["next_run_at"] = text
@@ -2305,6 +2389,11 @@ class PtSubscriber(_PluginBase):
         out["scheduler_running"] = bool(self._scheduler and self._scheduler.running)
         out["jobs"] = [j.id for j in (self._scheduler.get_jobs() if self._scheduler else [])]
         out["sub_count"] = len(self.store.subs())
+        # QQ 图片链路自检：破图时先分清「补丁没装」还是「素材上传失败」
+        try:
+            out["qq_image"] = notify_image.status()
+        except Exception as exc:  # noqa: BLE001
+            out["qq_image"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
         return out
 
     def api_meta_search(self, name: str = "", kind: str = "series") -> dict:
@@ -2699,6 +2788,7 @@ class PtSubscriber(_PluginBase):
             sub = self._refresh_schedule_cache(sub)
             self._rebuild_jobs()
             item = {**sub, "rules_summary": parse_rules(sub.get("rules")).summary()}
+            item["fallback_summary"] = " → ".join(rs.summary() for _, rs in rule_chain(sub)[1:])
             item["done_eps"] = len(sub.get("delivered_eps") or [])
             item["poster_url"] = meta_poster_url(sub.get("poster_path"))
             return {"ok": True, "item": item}

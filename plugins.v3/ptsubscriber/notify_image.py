@@ -49,6 +49,27 @@ _CACHE_FILE = "/config/plugins/ptsubscriber_qq_media.json"
 _CACHE_LIMIT = 80
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
 _lock = threading.Lock()
+# 最近一次上传失败，供 api_probe 自检展示：破图时能一眼看出是补丁没装还是上传失败
+_last_error: dict[str, Any] = {}
+
+
+def last_error() -> str:
+    msg = str(_last_error.get("message") or "")
+    return f"{msg}（{str(_last_error.get('url') or '')[:70]}）" if msg else ""
+
+
+def status() -> dict:
+    """QQ 图片链路自检：补丁是否装上、缓存多少、最近失败原因。"""
+    try:
+        from app.modules.qqbot.qqbot import QQBot
+
+        has_method = callable(getattr(QQBot, "_format_message_markdown", None))
+        patched = getattr(QQBot, _ORIG_ATTR, None) is not None
+    except Exception as exc:  # noqa: BLE001
+        has_method, patched = False, False
+        _last_error.setdefault("message", f"QQBot 模块不可用：{type(exc).__name__}")
+    return {"patched": patched, "has_method": has_method,
+            "cache": len(_load_cache()), "last_error": last_error()}
 
 
 def proxy_tmdb_image(url: str, image_base: str = DEFAULT_IMAGE_BASE) -> str:
@@ -161,14 +182,31 @@ def _api_delete(image_id: str, token: str) -> None:
 
 
 def _upload_media(url: str, token: str) -> dict:
-    """下载原图并上传到 QQ 素材库，返回 {ref, image_id, used}。"""
+    """下载原图并上传到 QQ 素材库，返回 {ref, image_id, used}。
+
+    图床域名互为备选：补丁把 image 换成 media.themoviedb.org 后再传进来，
+    个别海报在换过的域名上拉不动，就回原域名再试一次，别让通知变破图。
+    """
     from app.adapters.network.http import RequestUtils
 
     req = RequestUtils(timeout=20)
-    resp = req.get_res(url, headers={"User-Agent": "PtSubscriber/1.0"})
-    if resp is None or not getattr(resp, "content", None):
-        raise RuntimeError("原图下载失败")
-    data = resp.content
+    cands = [url, _cache_key(url)]
+    if url.startswith("https://image.tmdb.org"):
+        cands.append(proxy_tmdb_image(url))
+    data = b""
+    err = ""
+    for cand in dict.fromkeys(c for c in cands if str(c or "").startswith("http")):
+        try:
+            resp = req.get_res(cand, headers={"User-Agent": "PtSubscriber/1.0"})
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+            continue
+        if resp is not None and getattr(resp, "content", None):
+            data = resp.content
+            break
+        err = "无响应或空内容"
+    if not data:
+        raise RuntimeError(f"原图下载失败（{err}）")
     if len(data) > 10 * 1024 * 1024:
         raise RuntimeError("原图超过 10MB 上限")
     md5 = hashlib.md5(data).hexdigest()
@@ -233,11 +271,28 @@ def qq_media_ref(url: str) -> str:
         try:
             token = _token()
             if not token:
+                _last_error.update(at=time.time(), url=text,
+                                   message="拿不到 QQ 机器人 token（检查通知配置里的 AppID/Secret）")
                 return ""
-            entry = _upload_media(text, token)
-        except Exception as exc:  # noqa: BLE001 - 上传失败不能影响通知
-            logger.warning(f"[PtSubscriber] QQ 素材上传失败，本次沿用原图 URL：{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            _last_error.update(at=time.time(), url=text,
+                               message=f"取 token 失败：{type(exc).__name__}: {exc}")
             return ""
+        entry = None
+        err = ""
+        for attempt in range(2):
+            try:
+                entry = _upload_media(text, token)
+                break
+            except Exception as exc:  # noqa: BLE001 - 上传失败不能影响通知
+                err = f"{type(exc).__name__}: {exc}"
+                if attempt == 0:
+                    time.sleep(0.6)
+        if not entry:
+            _last_error.update(at=time.time(), url=text, message=err)
+            logger.warning(f"[PtSubscriber] QQ 素材上传失败，本次沿用原图 URL：{err}")
+            return ""
+        _last_error.clear()
         cache[key] = entry
         if len(cache) > _CACHE_LIMIT:
             oldest = sorted(cache.items(), key=lambda kv: float(kv[1].get("used") or 0))
@@ -307,11 +362,13 @@ def install(image_base: str = DEFAULT_IMAGE_BASE) -> bool:
     try:
         from app.modules.qqbot.qqbot import QQBot
     except Exception as exc:  # QQ 模块没启用 / 老版本没这个模块
-        logger.debug(f"[PtSubscriber] QQ 图片补丁跳过：找不到 QQBot（{type(exc).__name__}）")
+        # 用 warning 而不是 debug：破图时第一件事就是确认补丁有没有装上
+        logger.warning(f"[PtSubscriber] QQ 图片补丁未安装：找不到 QQBot（{type(exc).__name__}: {exc}）")
         return False
     try:
         original = getattr(QQBot, "_format_message_markdown", None)
         if not callable(original):
+            logger.warning("[PtSubscriber] QQ 图片补丁未安装：当前 MP 的 QQBot 没有 _format_message_markdown")
             return False
         if getattr(QQBot, _ORIG_ATTR, None) is not None:
             setattr(QQBot, _HANDLER_ATTR, image_base)
