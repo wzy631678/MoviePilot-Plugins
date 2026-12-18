@@ -75,6 +75,9 @@ class Store:
         # 前端没传这个开关时沿用旧值，别把用户关掉的「优先整季包」又打开
         if old and "pack_first" not in payload:
             body["pack_first"] = old.get("pack_first", True)
+        # 同理，「自动补集（替代规则）」关掉后不能被一次编辑悄悄打开
+        if old and "auto_fill" not in payload:
+            body["auto_fill"] = old.get("auto_fill", True)
         # 已完结归档标记不由表单提交，编辑订阅时原样沿用，避免一保存就掉回订阅中
         if old and "archived" not in payload:
             body["archived"] = bool(old.get("archived"))

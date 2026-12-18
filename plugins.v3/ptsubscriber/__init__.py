@@ -323,7 +323,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.64"
+    plugin_version = "1.10.65"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1550,6 +1550,8 @@ class PtSubscriber(_PluginBase):
             "found": 0, "submitted": 0, "status": "ok", "message": "",
             # 手动「立即执行」标记：没下到时也要回一条通知，不能只写运行记录
             "force": bool(force),
+            # 自动补集（替代规则）开关：默认开，运行记录里也留个痕方便核对
+            "auto_fill": bool(sub.get("auto_fill", True)),
             # 明细：站点 / 分辨率 / 集数 / 每条资源，运行记录里直接展示
             "site": "", "resolution": "", "episode": "", "items": [],
         }
@@ -1592,7 +1594,11 @@ class PtSubscriber(_PluginBase):
             # 优先 1、替代 2：主规则 0 命中时依次用替代规则再筛一遍。
             # 规格仍是硬要求——替代规则必须用户自己配（例如主 1080p / 替代 4K），
             # 插件绝不擅自放宽。这样「老是在等待」时记录里能看出卡在哪一层。
+            auto_fill = bool(entry["auto_fill"])
             chain = rule_chain(sub)
+            if not auto_fill:
+                # 关掉开关 = 严格按规则来：连老订阅里存过的替代规则层也不降级
+                chain = chain[:1]
             hit_keys = self.store.hit_keys()
             passed: list[dict] = []
             rejected: list[dict] = []
@@ -1683,10 +1689,12 @@ class PtSubscriber(_PluginBase):
                     seen_note += "；规则链：" + "、".join(layer_notes)
                 if advice:
                     seen_note += f"；{advice}"
-                    if len(chain) > 1:
+                    if not auto_fill:
+                        seen_note += "；自动补集（替代规则）已关闭，严格按主规则等待"
+                    elif len(chain) > 1:
                         seen_note += "；已配置替代规则但仍无匹配"
                     else:
-                        seen_note += "；未配置替代规则，所以一直在等，可在订阅里加「替代规则 1」"
+                        seen_note += "；自动补集（替代规则）已开启但仍无匹配，继续等待"
                 # 搜索本身失败/超时（站点认证挂起、MP 搜索链抛错）必须写进记录：
                 # 以前 errors 被丢掉，日志只剩「还没更新」，分不清是站点没种还是压根没搜成。
                 errs = [str((e or {}).get("message") or "").strip()
@@ -1733,15 +1741,15 @@ class PtSubscriber(_PluginBase):
             site_hint = (max(set(pick_sites), key=pick_sites.count)
                          if pick_sites else pref_site)
             auto_rows: list[dict] = []
-            if targets and not is_movie and group_hint:
+            if auto_fill and targets and not is_movie and group_hint:
                 auto_rows, _ = filter_candidates(
                     sub, result["items"], hit_keys,
                     rules_override={}, target_ep=targets, allow_pack=False)
-            # 老订阅里配过的替代规则层也并进来，兼容旧数据，不影响自动补齐
+            # 老订阅里配过的替代规则层也并进来，兼容旧数据；开关关掉时两层都不碰
             fill_picks = (pick_gap_fill(picks, targets or [],
                                         fill_rows=(auto_rows + fill_rows),
                                         prefer_site=site_hint, prefer_group=group_hint)
-                          if (targets and not is_movie and group_hint) else [])
+                          if (auto_fill and targets and not is_movie and group_hint) else [])
             if fill_picks:
                 picks = picks + fill_picks
                 entry["gap_fill"] = gap_fill_text(fill_picks, targets)
@@ -1977,10 +1985,12 @@ class PtSubscriber(_PluginBase):
         # 「为什么老是在等待」：把站点实际规格和替代选项直接写进结果通知
         if entry.get("fallback_advice"):
             lines.append(f"替代建议：{entry['fallback_advice']}")
-            if int(entry.get("fallback_count") or 0) > 0:
+            if not entry.get("auto_fill", True):
+                lines.append("自动补集（替代规则）已关闭，严格按主规则等待；要放宽请在订阅里打开该开关")
+            elif int(entry.get("fallback_count") or 0) > 0:
                 lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
             else:
-                lines.append("未配置替代规则，所以一直在等；要不要用 4K 替代？订阅 → 资源规则 → 替代规则 1 选 4K")
+                lines.append("自动补集（替代规则）已开启但仍未命中；缺 ≤3 集时会按同一发布组用 1080p / 4K 补齐")
         if (sub.get("kind") or "series") == "movie":
             # 电影就一集，没有「下次检查」：写个时间只会让人以为明天还会再下一遍
             lines.append("说明：电影只有一集，下载入库后自动移入「已完结」，不再定时检查")
@@ -2015,11 +2025,13 @@ class PtSubscriber(_PluginBase):
         ]
         if layer_notes:
             lines.append("规则链：" + "、".join(layer_notes))
-        if len(chain) > 1:
+        if not entry.get("auto_fill", True):
+            lines.append("自动补集（替代规则）已关闭，严格按主规则等待；需要时在订阅里打开该开关。")
+        elif len(chain) > 1:
             lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
         else:
-            lines.append("未配置替代规则，所以一直在等主规则的资源。")
-            lines.append("要不要用 4K 替代？订阅 → 资源规则 → 替代规则 1 选 4K；也可直接把主规则改成 4K。")
+            lines.append("自动补集（替代规则）已开启但仍未命中，继续按主规则等待。")
+            lines.append("缺 ≤3 集时插件会按同一发布组用 1080p / 4K 补齐；发布组认不出来则不混规格。")
         lines.append(f"结果：{str(entry.get('message') or '')[:260]}")
         self._notify(f"⚠️ 等待原因｜{sub.get('name')}", "\n".join(lines))
 

@@ -38,6 +38,9 @@ class SubscriptionIn(BaseModel):
     # 优先整季包：媒体库里还没有单集时先找整季包一次盖住多集；已有单集就只补缺集。
     # 关掉则始终按缺集下单集，不下整季包。
     pack_first: bool = True
+    # 自动补集（替代规则）总开关：默认开。关掉就严格按主规则，
+    # 既不降级到旧替代规则层，也不在缺 ≤3 集时按同发布组用别的规格补齐。
+    auto_fill: bool = True
     downloader_id: str = ""
     qb_category: str = ""
     save_path: str = ""

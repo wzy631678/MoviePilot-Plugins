@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.21';
+const UI_VERSION = '1.5.22';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2095,8 +2095,20 @@ export function mountUI(root, api, opts) {
     tglNotify.node.title = '下到资源后推到 MoviePilot 通知（QQ / 微信 / TG 等，取决于 MP 设置 → 通知）';
     const tglPack = toggle('优先整季包', sub ? sub.pack_first !== false : true, sync);
     tglPack.node.title = '库里还没有单集时，先找整季包一次盖住多集；库里已有单集就只补缺集，不重复下整季包。关掉则始终只按缺集下单集。';
-    tglWrap.append(tglEnabled.node, tglNotify.node, tglPack.node);
+    // 自动补集（替代规则）总开关，默认开；不需要的人关掉就严格按主规则
+    const tglAutoFill = toggle('自动补集（替代规则）', sub ? sub.auto_fill !== false : true, sync);
+    tglAutoFill.node.title = '默认开启：缺 ≤3 集时按同一发布组用 1080p / 4K 自动补齐；关掉则严格按主规则，不降级、不补齐。';
+    tglWrap.append(tglEnabled.node, tglNotify.node, tglPack.node, tglAutoFill.node);
     sec1.append(tglWrap);
+    // 说明默认收起，点一下才展开：不占版面，想看规则的人自己点
+    const help = document.createElement('details');
+    help.className = 'pts-fold';
+    help.style.marginTop = '10px';
+    const helpSum = document.createElement('summary');
+    helpSum.append(el('span', '', '自动补集（替代规则）说明'));
+    help.append(helpSum, el('div', 'pts-sec-desc',
+      '这个开关默认开启。追更时按主规则下载；只差 ≤3 集时，插件会按同一发布组，用站点里的 1080p 或 4K 资源一次补齐，一轮下完且刮削格式一致。发布组认不出来、或缺 4 集以上时不会混规格。关掉开关就严格按主规则，不降级也不自动补齐。'));
+    sec1.append(help);
 
     // ② 资源规则：默认收起，不填就是不限（避免和 MP 订阅规则重复填一遍）
     const sec2 = document.createElement('details');
@@ -2131,14 +2143,6 @@ export function mountUI(root, api, opts) {
     g2.append(field('字幕要求', fSubtitle), field('促销要求', fPromotion), field('HDR 要求', fHdr),
       field('最小体积 GB', fMinSize), field('最大体积 GB', fMaxSize), field('最少做种', fSeeders));
     foldBody.append(g2);
-    // 补集说明：不再让人手填替代规则那两组 chip。站点数据本来就分得清 1080p
-    // 齐不齐、4K 齐不齐，只差 ≤3 集时插件自动按同一发布组的另一规格一次补齐；
-    // 追更当场种子完整时按主规则一轮下完，这段逻辑不介入。
-    const fbWrap = el('div', 'pts-f');
-    fbWrap.style.marginTop = '14px';
-    fbWrap.append(el('div', 'pts-sec-desc',
-      '补集规则（自动，无需填写）：追更时按主规则下载；若只差 ≤3 集，插件会按同一发布组，用站点里的 1080p 或 4K 资源一次补齐，一轮下完且刮削格式一致。发布组认不出来、或缺 4 集以上时不会混规格，仍按主规则守候。'));
-    foldBody.append(fbWrap);
     const hasRules = Object.values(rules || {}).some((v) => Array.isArray(v) ? v.length
       : (v !== undefined && v !== null && v !== '' && v !== 'any'));
     if (hasRules) sec2.open = true;
@@ -2485,6 +2489,7 @@ export function mountUI(root, api, opts) {
         ep_end: numOrNull(fEpEnd),
         rules: collectRules(),
         pack_first: tglPack.get(),
+        auto_fill: tglAutoFill.get(),
         downloader_id: fDownloader.value,
         qb_category: '',
         save_path: fSavePath.input.value.trim(),
