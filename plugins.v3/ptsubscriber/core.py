@@ -1260,6 +1260,30 @@ def pick_cross_site_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
     return out, text
 
 
+def cross_site_rescue(all_rows: list[dict], targets: Iterable[int] = (), *,
+                      specs: Iterable[str] = ()) -> tuple[list[dict], str]:
+    """主规则连同规格变通都 0 命中时的跨站点「救助」。
+
+    这是补在「0 命中直接 return」之前的一段：主站点确实没符合订阅规则的种，
+    但别的订阅站点可能有同一部剧的 1080p / 4K。此时本轮一条都没下，没法用
+    :func:`downloaded_spec` 从 picks 推断规格，所以由调用方按「历史已下规格 →
+    订阅规则规格」的顺序把候选规格传进来，逐个到全站点候选里找能覆盖缺口集的
+    资源，找到就用它，不让订阅苦苦等待。
+
+    - ``all_rows``：不限规格、但关键词/季/集数都合规的全站点候选
+    - ``specs``：按优先级排列的候选规格（4k / 1080p）
+
+    返回 ``(救助行, 给人看的说明)``；找不到返回 ``([], "")``。
+    """
+    spec_list = [s for s in dict.fromkeys(
+        str(x).strip().lower() for x in (specs or ())) if s in SEASON_SWITCH_SPECS]
+    for spec in spec_list:
+        rows, text = pick_cross_site_fill([], targets, fill_rows=all_rows, fill_spec=spec)
+        if rows:
+            return rows, text
+    return [], ""
+
+
 def pref_summary(prefs: dict | None, domains: list[str] | None = None) -> str:
     """给界面提示用：搜的这些站里，上次各用了什么规则（去重后合并成一行）。"""
     prefs = prefs or {}

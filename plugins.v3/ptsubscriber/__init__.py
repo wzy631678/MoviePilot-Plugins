@@ -25,8 +25,8 @@ except ImportError:  # 兼容旧版宿主
 
 from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import (
-    Store, candidate_group, downloaded_spec, filter_candidates, gap_fill_text,
-    pick_cross_site_fill, pick_for_episodes, pick_gap_fill, pref_score,
+    Store, candidate_group, cross_site_rescue, downloaded_spec, filter_candidates,
+    gap_fill_text, pick_cross_site_fill, pick_for_episodes, pick_gap_fill, pref_score,
     pref_summary, pubdate_hhmm, row_episodes, sort_candidates,
     spec_readiness_text, spec_switch_plan,
 )
@@ -324,7 +324,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.68"
+    plugin_version = "1.10.69"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1678,6 +1678,24 @@ class PtSubscriber(_PluginBase):
                     passed = sort_candidates(spec_switch["rows"], self.store.prefs())
                     entry["spec_switch"] = spec_switch["text"]
                     entry["spec_switch_spec"] = spec_switch["spec"]
+            # ---- 完结 + 多站点救助：主规则连同规格变通都 0 命中时 ----
+            # v1.10.68 把跨站点补齐放在「if not passed: return」之后，主站点确实
+            # 没符合规则的种时直接 return，跨站点补齐永远走不到——用户新增了站点
+            # 却还是苦苦等待就是栽在这里。补在 return 之前：只要别的订阅站点有
+            # 同一部剧的 1080p / 4K 资源，就先下下来，不用一直等主规格。
+            # 规格顺序：历史已下规格 → 订阅规则规格 → 4K / 1080p 兜底。
+            # 追更 / 单站点 / 关开关 / 电影一律不进这段，严格按订阅规则下载。
+            if (season_switch and season_done and targets and not is_movie
+                    and len(domains) > 1 and not passed):
+                rule_res = [str(x).lower() for x in (chain[0][1].resolutions or [])]
+                sub_spec = ("4k" if "4k" in rule_res else
+                            ("1080p" if "1080p" in rule_res else ""))
+                _, _, pref_spec = self._last_pick_hint(self.store.hits(), sid)
+                rescue_rows, rescue_text = cross_site_rescue(
+                    all_rows, targets, specs=(pref_spec, sub_spec, "4k", "1080p"))
+                if rescue_rows:
+                    passed = sort_candidates(rescue_rows, self.store.prefs())
+                    entry["cross_site_fill"] = rescue_text
             entry["found"] = len(passed)
             # 先过滤一遍各规格齐不齐全：1080p 差几集、4K 差几集，写进运行记录，
             # 选种器也按这张表挑「同一种规格」先下，避免 1080p / 4K 混着下刮削成两条。
