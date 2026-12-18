@@ -24,7 +24,10 @@ except ImportError:  # 兼容旧版宿主
     logger = logging.getLogger("PtSubscriber")
 
 from . import intercept, notify_image, remote, remote_ui, transferfix
-from .core import Store, filter_candidates, pref_score, pref_summary, pubdate_hhmm, sort_candidates
+from .core import (
+    Store, candidate_group, filter_candidates, pick_for_episodes, pref_score,
+    pref_summary, pubdate_hhmm, sort_candidates,
+)
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
 from .meta import resolve as resolve_meta
@@ -319,7 +322,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.58"
+    plugin_version = "1.10.59"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -658,11 +661,77 @@ class PtSubscriber(_PluginBase):
         return routes
 
     # ------------------------------------------------------------ 调度
+    def _gap_eps(self, sub: dict) -> list[int]:
+        """「已完结」订阅里真正从没下过的集（删过的不算，delivered_eps 只增不减）。"""
+        sc = episode_scope(sub)
+        if not sc["total"] or sc["left"] <= 0:
+            return []
+        done = {int(x) for x in (sub.get("delivered_eps") or [])}
+        return [ep for ep in range(sc["start"], sc["end"] + 1) if ep not in done]
+
+    def _remove_gap_job(self, sid: str) -> None:
+        if self._scheduler:
+            try:
+                self._scheduler.remove_job(f"gap:{sid}")
+            except Exception:
+                pass
+
+    def _add_gap_job(self, sub: dict) -> None:
+        """归档但还缺集：挂一个低频补齐任务，补完由 _gap_run 自己摘掉。"""
+        if not self._scheduler:
+            return
+        from apscheduler.triggers.interval import IntervalTrigger
+
+        sid = str(sub.get("id") or "")
+        if not sid:
+            return
+        try:
+            self._scheduler.add_job(
+                self._gap_run, IntervalTrigger(minutes=self.GAP_INTERVAL_MINUTES, timezone=TZ),
+                args=[sid], id=f"gap:{sid}", name=f"完结补缺：{sub.get('name')}",
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[{self.plugin_name}] 完结补缺任务注册失败：{type(exc).__name__}: {exc}")
+
+    def _gap_run(self, sid: str) -> None:
+        sub = self.store.get_sub(sid)
+        if not sub or not sub.get("archived") or not sub.get("enabled") or not self._gap_eps(sub):
+            self._remove_gap_job(sid)
+            return
+        ok, why = self._downloader_ready(sub)
+        if not ok:
+            logger.info(f"[{self.plugin_name}] 完结补缺暂缓：{sub.get('name')} 的下载器{why}，下轮再试")
+            return
+        self._run_sub(sid, reason="完结补缺")
+
+    def _gap_boot(self) -> None:
+        """插件启动后先扫一遍：不用等 30 分钟才发现有「已完结还缺集」的订阅。"""
+        try:
+            for sub in self.store.subs():
+                if sub.get("archived") and sub.get("enabled") and self._gap_eps(sub):
+                    self._gap_run(str(sub.get("id") or ""))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 完结补缺开机自检跳过：{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _last_pick_hint(hits: list[dict], sid: str) -> tuple[str, str]:
+        """上一条实际下到的站点 + 发布组：让跨轮的种子格式保持一致。
+
+        ``add_hit`` 用 insert(0)，hits 是最新在前，所以正序第一条就是上一次。
+        """
+        for h in (hits or []):
+            if str(h.get("sub_id") or "") != sid or h.get("status") != "submitted":
+                continue
+            site = str(h.get("domain") or h.get("site") or "").strip().lower()
+            return site, candidate_group({"title": str(h.get("title") or "")})
+        return "", ""
+
     def _rebuild_jobs(self) -> None:
         if not self._scheduler:
             return
         for job in list(self._scheduler.get_jobs()):
-            if job.id.startswith("sub:") or job.id.startswith("retry:"):
+            if job.id.startswith(("sub:", "retry:", "gap:")):
                 try:
                     self._scheduler.remove_job(job.id)
                 except Exception:
@@ -671,8 +740,11 @@ class PtSubscriber(_PluginBase):
         for sub in self.store.subs():
             if not sub.get("enabled"):
                 continue
-            # 已完结归档的不再调度：区间下完、TMDB 也播完了，挂着跑只会白搜
+            # 已完结 = 不再追更守候，但区间里还缺集时仍按低频把缺口补上；
+            # 「看完删了别自己下回来」由 delivered_eps（只增不减）保证。
             if sub.get("archived"):
+                if self._gap_eps(sub):
+                    self._add_gap_job(sub)
                 continue
             try:
                 trigger = build_trigger(sub, TZ)
@@ -1104,6 +1176,8 @@ class PtSubscriber(_PluginBase):
     FIX_FRESH_DAYS = 7     # 只盯最近 7 天的提交，老账不再翻
     FIX_MAX_TRIES = transferfix.MAX_FIX_TRIES
     FIX_MAX_PER_RUN = 2    # 一轮最多重整 2 条：一口气硬链 10 部会把 NAS IO 打满
+    GAP_INTERVAL_MINUTES = 30  # 「已完结」但还缺集：每 30 分钟补一轮，补完就撤掉任务
+    GAP_MAX_PER_RUN = 6        # 一轮最多补 6 集，避免一次甩 34 个种子给下载器
 
     def _now_text(self) -> str:
         try:
@@ -1124,6 +1198,12 @@ class PtSubscriber(_PluginBase):
                 self._auto_fix_transfers, "date",
                 run_date=self._now_dt() + timedelta(seconds=100),
                 id="fix:boot", name="整理自检：开机对齐",
+                replace_existing=True, max_instances=1,
+            )
+            self._scheduler.add_job(
+                self._gap_boot, "date",
+                run_date=self._now_dt() + timedelta(seconds=110),
+                id="gap:boot", name="完结补缺：开机对齐",
                 replace_existing=True, max_instances=1,
             )
             self._scheduler.add_job(
@@ -1399,9 +1479,10 @@ class PtSubscriber(_PluginBase):
         sub = self.store.get_sub(sid)
         if not sub or (not sub.get("enabled") and not force):
             return
-        # 已完结归档：一律不补搜（连「立即执行」也不放行）。
-        # 用户的要求是「完结了、看完删了，别再自己下回来」，要重下得先在界面上「恢复到订阅中」。
-        if sub.get("archived"):
+        # 已完结归档：不再追更守候，但区间里还有真实缺口时仍按低频补齐。
+        # 「看完删了别自己下回来」不受影响：delivered_eps 只增不减，删过的集不算缺口。
+        gap_eps = self._gap_eps(sub) if sub.get("archived") else []
+        if sub.get("archived") and not gap_eps:
             return
         domains = sub.get("site_ids") or []
         keyword = search_keyword(sub)
@@ -1424,7 +1505,11 @@ class PtSubscriber(_PluginBase):
         # 剩下的靠 2 分钟接力一轮一轮排队。这里先把「节目表确认播过、台账还没下」的集
         # 一次拿全，一轮全提交；节目表查不到时退回单集水位，行为和以前一致。
         targets: List[int] = self._pending_episodes(sub, self._now_dt()) if one_by_one else []
-        if one_by_one and not targets:
+        if gap_eps:
+            # 完结补缺：不看节目表守候，直接把区间里没下过的集排成一队，一轮限量补
+            targets = gap_eps[:self.GAP_MAX_PER_RUN]
+            one_by_one = True
+        elif one_by_one and not targets:
             nxt = next_episode(sub)
             if nxt is not None:
                 targets = [nxt]
@@ -1536,36 +1621,17 @@ class PtSubscriber(_PluginBase):
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 self._finish(sub, entry)
                 return
-            # 一轮挑选：追更时「每个目标集只留一个版本」（passed 已按做种数排序），
-            # 同一天连播的几集各得一条，一次全提交；电影只要一条；补老剧收 5 条。
-            if one_by_one:
-                seen_eps: set[int] = set()
-                picks: list[dict] = []
-                for row in passed:
-                    ep = row.get("episode")
-                    if ep is not None:
-                        ep = int(ep)
-                        if ep in seen_eps:
-                            continue
-                        seen_eps.add(ep)
-                    picks.append(row)
-                    if len(picks) >= max(1, len(targets)):
-                        break
-            elif is_movie:
+            # 一轮挑选：免费/官种优先 → 收敛到单站点 → 发布组尽量统一。
+            # 只排序不筛，规格已在 filter_candidates 里硬筛过，不会下错版本；
+            # 上次实际下到的站点/发布组作为延续基准，跨轮格式也保持一致。
+            pref_site, pref_group = self._last_pick_hint(self.store.hits(), sid)
+            picks = pick_for_episodes(
+                passed, targets or [],
+                prefs=self.store.prefs(), prefer_site=pref_site, prefer_group=pref_group,
+                limit=(max(1, len(targets)) if one_by_one else (1 if is_movie else 5)),
+            )
+            if not picks:
                 picks = passed[:1]
-            else:
-                picks = passed[:5]
-                # 同一集只留一个版本，避免一次把同集的不同小组都下下来
-                seen_eps = set()
-                uniq: list[dict] = []
-                for row in picks:
-                    ep = row.get("episode")
-                    if ep and ep in seen_eps:
-                        continue
-                    if ep:
-                        seen_eps.add(ep)
-                    uniq.append(row)
-                picks = uniq
             # 把订阅认准的 TMDB 身份随下载一起交给 MP：以前直连下载器只写
             # save_path/tag，下载历史是空的，整理时只能靠 `Gift 2026` 这种
             # 英文种子名重认，结果把《天赋》硬链成另一部《礼物 (2026)》。
@@ -2661,9 +2727,11 @@ class PtSubscriber(_PluginBase):
         self._retry_state.pop(sid, None)
         self._cancel_retry(sid)
         self._rebuild_jobs()
+        gap = self._gap_eps(item) if archived else []
         return {"ok": True, "archived": archived,
-                "message": ("已移入「已完结」，不再自动补搜"
-                            if archived else "已恢复到「订阅中」，会按计划继续补搜")}
+                "message": (f"已移入「已完结」，还缺 {len(gap)} 集，会自动补齐后停止"
+                            if gap else ("已移入「已完结」，不再补搜" if archived
+                                         else "已恢复到「订阅中」，会按计划继续补搜"))}
 
     def api_sub_run(self, payload: dict = Body(default={})) -> dict:
         """立即试运行：放后台线程立即返回，避免同步搜索让前端超时误报失败。
@@ -2681,10 +2749,10 @@ class PtSubscriber(_PluginBase):
         sub = self.store.get_sub(sid)
         if not sub:
             return {"ok": False, "message": "订阅不存在"}
-        if sub.get("archived"):
-            # 已完结的不会再去下：拦在这里给个明确提示，别让用户以为点了没用
+        if sub.get("archived") and not self._gap_eps(sub):
+            # 已完结且缺口已补齐：拦在这里给个明确提示，别让用户以为点了没用
             return {"ok": False,
-                    "message": "这条订阅已完结归档，不会再去下载。要重新补请先在「已完结」里点「恢复到订阅中」"}
+                    "message": "这条订阅已完结且区间已补齐，无需再下载。要重下请先在「已完结」里点「恢复到订阅中」"}
         item = next((s for s in self.store.public_subs() if s.get("id") == sid), {})
         running = self._start_sub_bg(sid)
         if not running:

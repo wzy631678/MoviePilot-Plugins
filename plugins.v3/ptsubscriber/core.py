@@ -20,7 +20,7 @@ from .models import (
     schedule_label,
     search_keyword,
 )
-from .rules import RuleSet, extract_attributes, match_rules, parse_rules
+from .rules import GROUP_RE, RuleSet, extract_attributes, match_rules, parse_rules
 
 
 class MemoryBackend:
@@ -649,6 +649,145 @@ def sort_candidates(rows: list[dict], prefs: dict | None = None) -> list[dict]:
 
     rows.sort(key=_key)
     return rows
+
+
+# ------------------------------------------------------- 多站点选种：免费/官种 → 单站点 → 同发布组
+# 用户实测：多站点一起订阅时，各站各下几条，标题格式/发布组不统一，MP 刮削把
+# 同一部剧认成好几个条目（媒体库里「此刻的生活」出现两次、「古乐风华录」两次）。
+_FREE_BADGES = {"FREE", "2XFREE", "FREELEECH", "免费"}
+_GROUP_TAIL_RE = re.compile(r"[-@]([A-Za-z][A-Za-z0-9@._]{1,13})$")
+_GROUP_NOISE = {
+    "1080p", "720p", "2160p", "480p", "4k", "uhd", "web", "webdl", "webrip", "dl",
+    "hdtv", "bluray", "bdrip", "remux", "x264", "x265", "h264", "h265", "hevc",
+    "avc", "aac", "ddp", "dts", "hdr", "dv", "chs", "cht", "gb", "big", "mkv", "mp4",
+}
+
+
+def candidate_site(row: dict) -> str:
+    """站点标识：优先 domain（MP 站点域名），退回站点名。"""
+    return str(row.get("domain") or row.get("site") or "").strip().lower()
+
+
+def candidate_free(row: dict) -> bool:
+    attrs = row.get("attrs") or {}
+    if attrs.get("free"):
+        return True
+    badges = [str(b) for b in (row.get("badges") or [])]
+    badges += [str(b) for b in (attrs.get("badges") or [])]
+    return any(b.upper() in _FREE_BADGES or "免费" in b for b in badges)
+
+
+def candidate_official(row: dict) -> bool:
+    """官种：badges 带「官组」，或标题/简介里带官方发布词。"""
+    attrs = row.get("attrs") or {}
+    badges = [str(b) for b in (row.get("badges") or [])]
+    badges += [str(b) for b in (attrs.get("badges") or [])]
+    if "官组" in badges:
+        return True
+    return bool(GROUP_RE.search(f"{row.get('title') or ''} {row.get('description') or ''}"))
+
+
+def candidate_group(row: dict) -> str:
+    """标题末尾的 -FRDS / -CHD 这类发布组；认不出来的返回空串。"""
+    m = _GROUP_TAIL_RE.search(str(row.get("title") or "").strip())
+    if not m:
+        return ""
+    name = m.group(1).strip("@._").lower()
+    if not name or name in _GROUP_NOISE or len(name) < 2:
+        return ""
+    return name
+
+
+def pick_for_episodes(passed: list[dict], targets: Iterable[int] = (), *,
+                      prefs: dict | None = None, prefer_site: str = "",
+                      prefer_group: str = "", limit: int = 0) -> list[dict]:
+    """一轮要提交的候选：免费/官种优先，然后收敛到单站点、发布组尽量统一。
+
+    只排序不筛——主站/主组恰好这集没有时，其它版本照样能下，不会把结果筛没。
+    ``prefer_site`` / ``prefer_group`` 传上一条订阅上次实际下到的站点和发布组，
+    让跨轮次的种子格式也保持一致。
+    """
+    rows = list(passed or [])
+    if not rows:
+        return []
+    prefs = prefs or {}
+    try:
+        eps = [int(e) for e in (targets or []) if str(e).strip()]
+    except (TypeError, ValueError):
+        eps = []
+    prefer_site = str(prefer_site or "").strip().lower()
+    prefer_group = str(prefer_group or "").strip().lower()
+
+    # 优质池：免费或官种。主站只从这个池里选，保证「先免费官种」这一层
+    quality = [r for r in rows if candidate_free(r) or candidate_official(r)]
+    pool = quality or rows
+
+    def _cover(rs: list[dict]) -> int:
+        return len({int(r["episode"]) for r in rs if r.get("episode") is not None})
+
+    by_site: dict[str, list[dict]] = {}
+    for r in pool:
+        by_site.setdefault(candidate_site(r), []).append(r)
+    main_site = ""
+    if by_site:
+        main_site = sorted(
+            by_site.items(),
+            key=lambda kv: (0 if kv[0] == prefer_site else 1, -_cover(kv[1]), -len(kv[1]), kv[0]),
+        )[0][0]
+
+    by_group: dict[str, list[dict]] = {}
+    for r in by_site.get(main_site, []):
+        by_group.setdefault(candidate_group(r), []).append(r)
+    main_group = ""
+    if by_group:
+        main_group = sorted(
+            by_group.items(),
+            key=lambda kv: (0 if kv[0] and kv[0] == prefer_group else 1,
+                            -_cover(kv[1]), -len(kv[1]), kv[0]),
+        )[0][0]
+
+    def _rank(row: dict) -> tuple:
+        free, official = candidate_free(row), candidate_official(row)
+        good = 0 if (free and official) else (1 if (free or official) else 2)
+        return (good,
+                0 if candidate_site(row) == main_site else 1,
+                0 if (main_group and candidate_group(row) == main_group) else 1,
+                -pref_score(row, prefs.get(candidate_site(row)) or {}),
+                -(row.get("seeders") or 0),
+                row.get("size_gb") or 0)
+
+    ordered = sorted(rows, key=_rank)
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def _take(row: dict) -> None:
+        key = str(row.get("key") or "")
+        if key and key in seen:
+            return
+        if key:
+            seen.add(key)
+        out.append(row)
+
+    for ep in eps:
+        for row in ordered:
+            if row.get("episode") is None or int(row["episode"]) != ep:
+                continue
+            _take(row)
+            break
+        if limit and len(out) >= limit:
+            break
+    if eps:
+        return out
+    # 电影 / 补老剧：没有明确目标集，按同一优先级收前 N 条，同集只留一个版本
+    for row in ordered:
+        ep = row.get("episode")
+        if ep is not None:
+            if any(int(x.get("episode")) == int(ep) for x in out if x.get("episode") is not None):
+                continue
+        _take(row)
+        if limit and len(out) >= limit:
+            break
+    return out
 
 
 def pref_summary(prefs: dict | None, domains: list[str] | None = None) -> str:
