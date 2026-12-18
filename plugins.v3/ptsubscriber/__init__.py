@@ -322,7 +322,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.59"
+    plugin_version = "1.10.60"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1178,6 +1178,7 @@ class PtSubscriber(_PluginBase):
     FIX_MAX_PER_RUN = 2    # 一轮最多重整 2 条：一口气硬链 10 部会把 NAS IO 打满
     GAP_INTERVAL_MINUTES = 30  # 「已完结」但还缺集：每 30 分钟补一轮，补完就撤掉任务
     GAP_MAX_PER_RUN = 6        # 一轮最多补 6 集，避免一次甩 34 个种子给下载器
+    SUB_BG_WATCH_SECONDS = 250  # 「立即执行」后台轮次超过这个秒数还没结束 = 卡住，补发一条通知
 
     def _now_text(self) -> str:
         try:
@@ -1617,6 +1618,12 @@ class PtSubscriber(_PluginBase):
                          "resolution": resolution_of(r.get("attrs"))}
                         for r in rejected[:5]
                     ]
+                # 搜索本身失败/超时（站点认证挂起、MP 搜索链抛错）必须写进记录：
+                # 以前 errors 被丢掉，日志只剩「还没更新」，分不清是站点没种还是压根没搜成。
+                errs = [str((e or {}).get("message") or "").strip()
+                        for e in (result.get("errors") or []) if (e or {}).get("message")]
+                if errs:
+                    seen_note += "；搜索异常：" + "；".join(dict.fromkeys(errs))[:220]
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 self._finish(sub, entry)
@@ -4187,11 +4194,41 @@ class PtSubscriber(_PluginBase):
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[{self.plugin_name}] 立即执行失败：{type(exc).__name__}: {exc}")
 
-            threading.Thread(target=worker, name=name, daemon=True).start()
+            th = threading.Thread(target=worker, name=name, daemon=True)
+            th.start()
+            self._watch_sub_bg(sid, th)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[{self.plugin_name}] 立即执行启动失败：{type(exc).__name__}: {exc}")
             return False
+
+    def _watch_sub_bg(self, sid: str, th: threading.Thread) -> None:
+        """「立即执行」卡死兜底：超时仍没结束时补一条通知，别让用户干等没结果。
+
+        正常路径由 _run_sub 的 _finish 写运行记录 + 推通知；只有线程被某个
+        网络调用挂住、连 _finish 都走不到时，这里才出声。
+        """
+        def watch() -> None:
+            th.join(timeout=self.SUB_BG_WATCH_SECONDS)
+            if not th.is_alive():
+                return
+            sub = self.store.get_sub(sid) or {}
+            name = str(sub.get("name") or sid)
+            logger.error(f"[{self.plugin_name}] 「{name}」立即执行超过 "
+                         f"{self.SUB_BG_WATCH_SECONDS}s 仍未结束，判定为卡住")
+            try:
+                self._notify(
+                    f"⚠️ 立即执行卡住｜{name}",
+                    "\n".join([
+                        f"订阅：{name}",
+                        f"后台搜索超过 {self.SUB_BG_WATCH_SECONDS} 秒没有返回结果："
+                        "多半是某个站点连接挂起或 MP 搜索链卡住，不是站点没有资源。",
+                        "本轮既没有运行记录也没有下载，检查站点认证/索引器后重新点「立即执行」。",
+                    ]))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[{self.plugin_name}] 卡住通知发送失败：{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=watch, name=f"ptsub-watch-{sid}", daemon=True).start()
 
     def _run_sub_bg(self, sid: str) -> str:
         """立即执行放后台，先回执再搜，QQ 里不用干等一两分钟。"""

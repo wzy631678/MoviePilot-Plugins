@@ -264,6 +264,34 @@ class MPBridge:
                 "version": version}
 
     # ---------------------------------------------------------------- 异步桥
+    def _run_with_timeout(self, func, timeout: float, label: str):
+        """跑一个可能永不返回的同步调用，超时抛 TimeoutError。
+
+        MP 的 SearchChain.search_by_title 内部没有硬超时：某个站点连接挂起、
+        索引器认证卡住时，它会一直占着「立即执行」的后台线程，既不写运行
+        记录也不发通知，用户只看到「已在后台执行一轮」然后永远没结果。
+        这里用线程 + join 兜一层，卡住就抛错交给调用方的降级分支。
+        """
+        import threading
+
+        box: list = []
+
+        def _run() -> None:
+            try:
+                box.append(func())
+            except Exception as exc:  # noqa: BLE001
+                box.append(exc)
+
+        t = threading.Thread(target=_run, daemon=True, name="mpbridge-call")
+        t.start()
+        t.join(timeout=timeout)
+        if not box:
+            raise TimeoutError(f"{label}超时（>{timeout}s）")
+        value = box[0]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
     def _run_async(self, coro_factory, timeout: float = 60.0):
         """同步上下文里跑 MP 的 async 链。coro_factory 返回协程。"""
         import asyncio
@@ -354,9 +382,12 @@ class MPBridge:
         chain = SearchChain()
         contexts: list = []
         try:
-            # 同步门面：与 MP 自己搜索页走同一套逻辑（按站点 id，最权威）
-            contexts = chain.search_by_title(
-                title=keyword or "", sites=site_ids, cache_local=True) or []
+            # 同步门面：与 MP 自己搜索页走同一套逻辑（按站点 id，最权威）。
+            # 外面必须再包一层硬超时，否则站点连接挂起时这个后台线程会静默挂死。
+            contexts = self._run_with_timeout(
+                lambda: chain.search_by_title(
+                    title=keyword or "", sites=site_ids, cache_local=True),
+                self._search_timeout, "MP 同步搜索") or []
         except Exception as exc:  # noqa: BLE001 - 事件循环冲突时退回异步门面
             self._log("debug", f"同步搜索失败，改用异步门面：{type(exc).__name__}: {exc}")
             try:
