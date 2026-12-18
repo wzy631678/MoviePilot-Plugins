@@ -1147,6 +1147,119 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
     return best
 
 
+# ------------------------------ 完结：主站点没种时跨站点按已下规格补齐
+
+
+def downloaded_spec(rows: list[dict]) -> str:
+    """从本轮主批次推断「已经下载好的规格」，跨站点补集时照着它来。
+
+    只认 1080p / 4K，多条时取占多数的；同数时偏 4K（和选种器一致）。
+    """
+    counts: dict[str, int] = {}
+    for row in rows or []:
+        spec = candidate_spec(row)
+        if spec in SEASON_SWITCH_SPECS:
+            counts[spec] = counts.get(spec, 0) + 1
+    if not counts:
+        return ""
+    return max(counts, key=lambda s: (counts[s], s == "4k"))
+
+
+def pick_cross_site_fill(main_rows: list[dict], targets: Iterable[int] = (), *,
+                         fill_rows: list[dict] | None = None,
+                         prefer_site: str = "", fill_spec: str = "") -> tuple[list[dict], str]:
+    """全季完结、主站点确实没种时，跨站点按「已下载规格」补齐剩余集。
+
+    和 :func:`pick_gap_fill` 的区别：
+    - 不要求同一发布组（不同站点发布组通常不同），但**规格必须和已下载的相同**
+      （4K→4K、1080p→1080p），免得同一季混出两套刮削；
+    - 不受 ≤3 集限制：主站点真没种时，别的站点有多少补多少，不用苦苦等；
+    - 优先把缺口集中在一个站点补齐（默认「全在一个站点」），不够再看下一个站；
+    - 整季包 / 已下载 / 枪版 / 低规格一律不拿来补。
+
+    返回 ``(补齐行, 给人看的说明)``；不该补就返回 ``([], "")``。
+    """
+    try:
+        wanted = {int(e) for e in (targets or []) if str(e).strip()}
+    except (TypeError, ValueError):
+        wanted = set()
+    fill_spec = str(fill_spec or "").strip().lower()
+    if not wanted or not fill_rows or fill_spec not in SEASON_SWITCH_SPECS:
+        return [], ""
+    prefer_site = str(prefer_site or "").strip().lower()
+    used_keys = {str(r.get("key") or "") for r in main_rows or [] if r.get("key")}
+    covered: set[int] = set()
+    for row in main_rows or []:
+        covered |= row_episodes(row) & wanted
+    missing = wanted - covered
+    if not missing:
+        return [], ""
+
+    by_site: dict[str, list[dict]] = {}
+    for row in fill_rows:
+        key = str(row.get("key") or "")
+        if key and key in used_keys:
+            continue
+        if candidate_spec(row) != fill_spec or row.get("pack") or row.get("duplicate"):
+            continue
+        srcs = {str(x).lower() for x in ((row.get("attrs") or {}).get("sources") or [])}
+        if "tc" in srcs:  # 枪版不补
+            continue
+        if row_episodes(row) & missing:
+            by_site.setdefault(candidate_site(row), []).append(row)
+    if not by_site:
+        return [], ""
+
+    def _cover(rows: list[dict]) -> set[int]:
+        eps: set[int] = set()
+        for row in rows:
+            eps |= row_episodes(row) & missing
+        return eps
+
+    def _rank(row: dict) -> tuple:
+        free, official = candidate_free(row), candidate_official(row)
+        good = 0 if (free and official) else (1 if (free or official) else 2)
+        return (good,
+                0 if (prefer_site and candidate_site(row) == prefer_site) else 1,
+                0 if candidate_group(row) else 1,
+                -len(row_episodes(row) & missing),
+                -(row.get("seeders") or 0),
+                row.get("size_gb") or 0)
+
+    # 先看哪个站点补得最全，尽量一轮只用一个站；不够再顺延到下一个站。
+    sites = sorted(by_site, key=lambda s: (-len(_cover(by_site[s])),
+                                           0 if s == prefer_site else 1, s))
+    out: list[dict] = []
+    remaining = set(missing)
+    for site in sites:
+        for row in sorted(by_site[site], key=_rank):
+            key = str(row.get("key") or "")
+            if key and key in used_keys:
+                continue
+            new = row_episodes(row) & remaining
+            if not new:
+                continue
+            remaining -= new
+            if key:
+                used_keys.add(key)
+            out.append(row)
+            if not remaining:
+                break
+        if not remaining:
+            break
+    if not out:
+        return [], ""
+    label = _SPEC_LABEL.get(fill_spec, fill_spec)
+    eps = sorted(missing - remaining)
+    eps_text = "、".join(str(e) for e in eps[:12]) + ("…" if len(eps) > 12 else "")
+    sites_text = "、".join(dict.fromkeys(
+        str(r.get("site") or candidate_site(r)) for r in out))[:60]
+    text = (f"跨站点补齐（完结·同规格）：主站点缺第 {eps_text} 集，"
+            f"已从 {sites_text} 按已下载的 {label} 补齐 {len(out)} 条"
+            "（不同站点发布组可能不同，规格保持一致，不用苦苦等待）")
+    return out, text
+
+
 def pref_summary(prefs: dict | None, domains: list[str] | None = None) -> str:
     """给界面提示用：搜的这些站里，上次各用了什么规则（去重后合并成一行）。"""
     prefs = prefs or {}
