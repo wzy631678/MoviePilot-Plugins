@@ -322,6 +322,26 @@ class Store:
     def clear_prefs(self) -> None:
         self.backend.save("prefs", {})
 
+    # ---------------------------------------------- 固定设置（新建订阅默认站点/规则）
+    def defaults(self) -> dict:
+        """「运行记录 → 固定设置」里存的默认站点与默认规则。
+
+        只影响新建订阅 / 找资源的初始值，已有订阅不受影响，随时可在单个订阅里改。
+        """
+        raw = self.backend.load("defaults", {}) or {}
+        return raw if isinstance(raw, dict) else {}
+
+    def save_defaults(self, payload: dict) -> dict:
+        payload = payload or {}
+        site_ids = [str(x).strip() for x in (payload.get("site_ids") or [])
+                    if str(x or "").strip()]
+        # 用 parse_rules 规范化：非法字段/值直接丢掉，前端拿到的永远是一份干净规则
+        rules = parse_rules(payload.get("rules") or {}).model_dump(mode="json")
+        data = {"site_ids": list(dict.fromkeys(site_ids)), "rules": rules,
+                "updated_at": _now()}
+        self.backend.save("defaults", data)
+        return data
+
     # ---------------------------------------------- 保存目录历史（输入过就记住）
     def save_paths(self) -> list[str]:
         raw = self.backend.load("save_paths", []) or []
@@ -605,6 +625,7 @@ def filter_candidates(
                 ok, reason = match_rules(
                     item.get("attrs") or {}, rules,
                     size_gb=item.get("size_gb"), seeders=item.get("seeders"),
+                    grabs=item.get("grabs"),
                 )
             row = {**item, "reason": reason or ("已下载过" if (ok and duplicate) else ""),
                    "duplicate": duplicate, "episode": None,
@@ -624,6 +645,7 @@ def filter_candidates(
             ok, reason = match_rules(
                 item.get("attrs") or {}, rules,
                 size_gb=item.get("size_gb"), seeders=item.get("seeders"),
+                grabs=item.get("grabs"),
             )
         row = {**item, "reason": reason, "duplicate": duplicate,
                "episode": episode}

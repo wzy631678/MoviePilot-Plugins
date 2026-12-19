@@ -55,11 +55,38 @@ RULE_OPTIONS: dict[str, Any] = {
         {"value": "require", "label": "必须 HDR / 杜比视界"},
         {"value": "exclude", "label": "排除 HDR / 杜比视界"},
     ],
+    # 站点种子标签里还能稳定认出来的维度：音轨 / 画质增强 / 发布组 / 版本。
+    # 与分辨率、编码、来源一样是「同维度 OR、跨维度 AND」，不填就是不限。
+    "audio": [
+        {"value": "aac", "label": "AAC"},
+        {"value": "ddp", "label": "DDP / DD+ / E-AC3"},
+        {"value": "truehd", "label": "TrueHD"},
+        {"value": "atmos", "label": "Atmos / 杜比全景声"},
+        {"value": "dts", "label": "DTS / DTS-HD"},
+        {"value": "ac3", "label": "AC3 / DD"},
+        {"value": "avs3", "label": "AVS3 音轨"},
+        {"value": "cn_audio", "label": "国语 / 粤语 / 双音轨"},
+    ],
+    "effect": [
+        {"value": "10bit", "label": "10bit / 高色深"},
+        {"value": "60fps", "label": "60fps / 高帧率"},
+    ],
+    "group": [
+        {"value": "any", "label": "不限"},
+        {"value": "official", "label": "只要官组 / 官方 / 原组"},
+    ],
+    "edition": [
+        {"value": "any", "label": "不限"},
+        {"value": "no_ad", "label": "只要「广告已删」"},
+        {"value": "exclude_trimmed", "label": "排除去头尾 / 精简版"},
+    ],
 }
 
 _RESOLUTION_VALUES = tuple(o["value"] for o in RULE_OPTIONS["resolutions"])
 _CODEC_VALUES = tuple(o["value"] for o in RULE_OPTIONS["codecs"])
 _SOURCE_VALUES = tuple(o["value"] for o in RULE_OPTIONS["sources"])
+_AUDIO_VALUES = tuple(o["value"] for o in RULE_OPTIONS["audio"])
+_EFFECT_VALUES = tuple(o["value"] for o in RULE_OPTIONS["effect"])
 
 
 class RuleSet(BaseModel):
@@ -73,15 +100,23 @@ class RuleSet(BaseModel):
     subtitle: Literal["any", "cnsub", "specsub", "both", "exclude_nosub"] = "any"
     promotion: Literal["any", "free", "no_hr"] = "any"
     hdr: Literal["any", "require", "exclude"] = "any"
+    audio: list[Literal["aac", "ddp", "truehd", "atmos", "dts", "ac3", "avs3",
+                        "cn_audio"]] = Field(default_factory=list)
+    effect: list[Literal["10bit", "60fps"]] = Field(default_factory=list)
+    group: Literal["any", "official"] = "any"
+    edition: Literal["any", "no_ad", "exclude_trimmed"] = "any"
     min_size_gb: float | None = None
     max_size_gb: float | None = None
     min_seeders: int | None = None
+    min_grabs: int | None = None
 
     @model_validator(mode="after")
     def _check(self) -> "RuleSet":
         self.resolutions = list(dict.fromkeys(self.resolutions))
         self.codecs = list(dict.fromkeys(self.codecs))
         self.sources = list(dict.fromkeys(self.sources))
+        self.audio = list(dict.fromkeys(self.audio))
+        self.effect = list(dict.fromkeys(self.effect))
         for name in ("min_size_gb", "max_size_gb"):
             value = getattr(self, name)
             if value is not None and (value < 0 or value > 100000):
@@ -89,15 +124,19 @@ class RuleSet(BaseModel):
         if (self.min_size_gb is not None and self.max_size_gb is not None
                 and self.min_size_gb > self.max_size_gb):
             raise ValueError("最小体积不能大于最大体积")
-        if self.min_seeders is not None and not (0 <= self.min_seeders <= 100000):
-            raise ValueError("最少做种数需在 0 ~ 100000 之间")
+        for name in ("min_seeders", "min_grabs"):
+            value = getattr(self, name)
+            if value is not None and not (0 <= value <= 100000):
+                raise ValueError(f"{name} 需在 0 ~ 100000 之间")
         return self
 
     def is_empty(self) -> bool:
-        return not (self.resolutions or self.codecs or self.sources) and (
+        return not (self.resolutions or self.codecs or self.sources
+                    or self.audio or self.effect) and (
             self.subtitle == "any" and self.promotion == "any" and self.hdr == "any"
+            and self.group == "any" and self.edition == "any"
             and self.min_size_gb is None and self.max_size_gb is None
-            and self.min_seeders is None
+            and self.min_seeders is None and self.min_grabs is None
         )
 
     def summary(self) -> str:
@@ -105,18 +144,21 @@ class RuleSet(BaseModel):
         if self.is_empty():
             return "不限资源"
         parts: list[str] = []
+        chip_keys = ("resolutions", "codecs", "sources", "audio", "effect")
         label = {
             group: {o["value"]: o["label"].split(" /")[0] for o in items}
             for group, items in RULE_OPTIONS.items()
-            if group in ("resolutions", "codecs", "sources")
+            if group in chip_keys
         }
-        for key, values in (("resolutions", self.resolutions),
-                            ("codecs", self.codecs), ("sources", self.sources)):
+        for key in chip_keys:
+            values = getattr(self, key)
             if values:
                 parts.append("/".join(label[key][v] for v in values))
-        if self.subtitle != "any":
-            parts.append(next(o["label"] for o in RULE_OPTIONS["subtitle"]
-                              if o["value"] == self.subtitle))
+        for key in ("subtitle", "group", "edition"):
+            value = getattr(self, key)
+            if value != "any":
+                parts.append(next(o["label"] for o in RULE_OPTIONS[key]
+                                  if o["value"] == value))
         if self.promotion != "any":
             parts.append("仅促销" if self.promotion == "free" else "排除 H&R")
         if self.hdr != "any":
@@ -125,6 +167,8 @@ class RuleSet(BaseModel):
             parts.append(f"{self.min_size_gb or 0}~{self.max_size_gb or '∞'} GB")
         if self.min_seeders:
             parts.append(f"做种≥{self.min_seeders}")
+        if self.min_grabs:
+            parts.append(f"完成≥{self.min_grabs}")
         return " · ".join(parts)
 
 
@@ -193,8 +237,37 @@ NO_SUB_RE = re.compile(r"无字幕|无中字|无字|生肉|\braw\b|\bno\s*sub\b"
 FREE_RE = re.compile(r"\bfree\b|免费|\b2[\s.]?[0x]?\s?x\b|双倍上传|\b50\s*%\b|\b30\s*%\b|促销", re.I)
 HR_RE = re.compile(r"h\s*&\s*r|hit\s*(?:and|&)\s*run|\bhr\b|禁转", re.I)
 HDR_RE = re.compile(r"hdr10\+?|\bhdr\b|dolby\s*vision|杜比视界|\bdovi\b|\bdv\b|\bhlg\b", re.I)
-AUDIO_RE = re.compile(r"国语|国配|粤语|双音轨|\batmos\b|\btruehd\b|\bdts\b|\bddp?\b|\baac\b|\bac3\b", re.I)
 GROUP_RE = re.compile(r"官组|官方|原组|\bgz\b|\bwiki\b|\bcmct\b|\bfrds\b", re.I)
+NO_AD_RE = re.compile(r"广告已删|已删广告|去广告|无广告|去除广告", re.I)
+TRIMMED_RE = re.compile(r"去头尾|精简版|精简|剪辑版|\bcut\s*版\b", re.I)
+
+# 站点种子里常见的音轨 / 画质增强标记，结构化后能进规则筛（原来只做一个徽章）。
+_AUDIO_PATTERNS: dict[str, tuple[str, ...]] = {
+    "aac": (r"\baac\b",),
+    "ddp": (r"\bddp\d*(?:\.\d+)?\b", r"\bdd\+", r"\be-?ac3\b", r"dolby\s*digital\s*plus"),
+    "truehd": (r"\btruehd\b",),
+    "atmos": (r"\batmos\b", r"杜比全景声"),
+    "dts": (r"\bdts(?:-?hd)?\b",),
+    "ac3": (r"\bac3\b", r"\bdd5?\.?1\b"),
+    "avs3": (r"\bavs3\b", r"\bavs\s?3\b"),
+    "cn_audio": (r"国语|国配|粤语|双音轨|中文配音|普通话",),
+}
+_EFFECT_PATTERNS: dict[str, tuple[str, ...]] = {
+    "10bit": (r"10\s*bit", r"\bhi10p\b"),
+    "60fps": (r"60\s*fps", r"\b60p\b", r"高帧率"),
+}
+_AUDIO_COMPILED = {
+    key: tuple(re.compile(p, re.I) for p in patterns)
+    for key, patterns in _AUDIO_PATTERNS.items()
+}
+_EFFECT_COMPILED = {
+    key: tuple(re.compile(p, re.I) for p in patterns)
+    for key, patterns in _EFFECT_PATTERNS.items()
+}
+_AUDIO_BADGE = {
+    "aac": "AAC", "ddp": "DDP", "truehd": "TrueHD", "atmos": "Atmos",
+    "dts": "DTS", "ac3": "AC3", "avs3": "AVS3", "cn_audio": "国语",
+}
 
 _BADGE_LABEL = {
     "4k": "4K", "1080p": "1080p", "720p": "720p", "480p": "480p/SD",
@@ -211,12 +284,17 @@ class TorrentAttrs:
     resolutions: set[str] = field(default_factory=set)
     codecs: set[str] = field(default_factory=set)
     sources: set[str] = field(default_factory=set)
+    audio: set[str] = field(default_factory=set)
+    effects: set[str] = field(default_factory=set)
     cnsub: bool = False
     specsub: bool = False
     nosub: bool = False
     free: bool = False
     hr: bool = False
     hdr: bool = False
+    official: bool = False
+    no_ad: bool = False
+    trimmed: bool = False
     badges: list[str] = field(default_factory=list)
 
     def public(self) -> dict[str, Any]:
@@ -224,12 +302,17 @@ class TorrentAttrs:
             "resolutions": sorted(self.resolutions),
             "codecs": sorted(self.codecs),
             "sources": sorted(self.sources),
+            "audio": sorted(self.audio),
+            "effects": sorted(self.effects),
             "cnsub": self.cnsub,
             "specsub": self.specsub,
             "nosub": self.nosub,
             "free": self.free,
             "hr": self.hr,
             "hdr": self.hdr,
+            "official": self.official,
+            "no_ad": self.no_ad,
+            "trimmed": self.trimmed,
             "badges": self.badges,
         }
 
@@ -277,6 +360,15 @@ def extract_attributes(*parts: str) -> TorrentAttrs:
     attrs.free = bool(FREE_RE.search(text))
     attrs.hr = bool(HR_RE.search(text))
     attrs.hdr = bool(HDR_RE.search(text))
+    for key, patterns in _AUDIO_COMPILED.items():
+        if any(p.search(text) for p in patterns):
+            attrs.audio.add(key)
+    for key, patterns in _EFFECT_COMPILED.items():
+        if any(p.search(text) for p in patterns):
+            attrs.effects.add(key)
+    attrs.official = bool(GROUP_RE.search(text))
+    attrs.no_ad = bool(NO_AD_RE.search(text))
+    attrs.trimmed = bool(TRIMMED_RE.search(text))
 
     badges: list[str] = []
     for key in ("4k", "1080p", "720p", "480p", "h264", "h265", "av1", "vc1", "xvid",
@@ -295,11 +387,18 @@ def extract_attributes(*parts: str) -> TorrentAttrs:
         badges.append("FREE")
     if attrs.hr:
         badges.append("H&R")
-    audio = AUDIO_RE.search(text)
-    if audio:
-        badges.append(audio.group(0).upper()[:8])
-    if GROUP_RE.search(text):
+    for key in ("aac", "ddp", "truehd", "atmos", "dts", "ac3", "avs3", "cn_audio"):
+        if key in attrs.audio:
+            badges.append(_AUDIO_BADGE[key])
+    for key in ("10bit", "60fps"):
+        if key in attrs.effects:
+            badges.append(key)
+    if attrs.official:
         badges.append("官组")
+    if attrs.no_ad:
+        badges.append("广告已删")
+    if attrs.trimmed:
+        badges.append("精简版")
     attrs.badges = list(dict.fromkeys(badges))
     return attrs
 
@@ -314,12 +413,17 @@ def attrs_from_public(raw: Any) -> TorrentAttrs:
         resolutions=set(raw.get("resolutions") or []),
         codecs=set(raw.get("codecs") or []),
         sources=set(raw.get("sources") or []),
+        audio=set(raw.get("audio") or []),
+        effects=set(raw.get("effects") or []),
         cnsub=bool(raw.get("cnsub")),
         specsub=bool(raw.get("specsub")),
         nosub=bool(raw.get("nosub")),
         free=bool(raw.get("free")),
         hr=bool(raw.get("hr")),
         hdr=bool(raw.get("hdr")),
+        official=bool(raw.get("official")),
+        no_ad=bool(raw.get("no_ad")),
+        trimmed=bool(raw.get("trimmed")),
         badges=list(raw.get("badges") or []),
     )
 
@@ -395,6 +499,7 @@ def match_rules(
     *,
     size_gb: float | None = None,
     seeders: int | None = None,
+    grabs: int | None = None,
 ) -> tuple[bool, str]:
     """不同维度 AND，同维度 OR。返回 (是否通过, 淘汰原因)。"""
     attrs = attrs_from_public(attrs)
@@ -421,6 +526,16 @@ def match_rules(
         return False, "无 HDR"
     if rules.hdr == "exclude" and attrs.hdr:
         return False, "含 HDR"
+    if rules.audio and not (attrs.audio & set(rules.audio)):
+        return False, "音轨不符"
+    if rules.effect and not (attrs.effects & set(rules.effect)):
+        return False, "画质不符"
+    if rules.group == "official" and not attrs.official:
+        return False, "非官组"
+    if rules.edition == "no_ad" and not attrs.no_ad:
+        return False, "含广告"
+    if rules.edition == "exclude_trimmed" and attrs.trimmed:
+        return False, "精简版"
     if rules.min_size_gb is not None:
         if size_gb is None:
             return False, "体积未知"
@@ -436,4 +551,9 @@ def match_rules(
             return False, "做种未知"
         if seeders < rules.min_seeders:
             return False, "做种不足"
+    if rules.min_grabs is not None:
+        if grabs is None:
+            return False, "完成数未知"
+        if grabs < rules.min_grabs:
+            return False, "完成数不足"
     return True, ""

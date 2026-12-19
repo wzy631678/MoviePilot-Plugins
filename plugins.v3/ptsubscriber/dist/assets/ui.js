@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.28';
+const UI_VERSION = '1.5.29';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1905,7 +1905,9 @@ export function mountUI(root, api, opts) {
     mainCol.append(err);
 
     const opts = state.options.rule_options || {};
-    const rules = (sub && sub.rules) || {};
+    // 新建订阅（sub 为空）时套用「运行记录 → 固定设置」里的默认站点与规则
+    const subDefaults = state.options.defaults || {};
+    const rules = (sub && sub.rules) || subDefaults.rules || {};
 
     // ① 订阅填写：只留名称、第几部、集数区间（剧集/电影由是否填集数自动判断）
     const sec1 = el('div', 'pts-sec');
@@ -2064,7 +2066,7 @@ export function mountUI(root, api, opts) {
 
     // 站点选择（直接读取 MP）
     const sites = state.options.sites || [];
-    const chosen = new Set(sub ? sub.site_ids || [] : []);
+    const chosen = new Set(sub ? sub.site_ids || [] : (subDefaults.site_ids || []));
     const pickerWrap = el('div', 'pts-f');
     pickerWrap.style.marginTop = '12px';
     pickerWrap.append(el('span', '', `到哪些站点找资源（来自 MoviePilot，共 ${sites.length} 个）`));
@@ -2120,33 +2122,11 @@ export function mountUI(root, api, opts) {
     sec2.append(sum2);
     const foldBody = el('div', 'pts-fold-body');
     sec2.append(foldBody);
-    foldBody.append(el('div', 'pts-sec-desc', '不同类别同时满足，同一类别内任选其一'));
-    const chipGroups = {};
-    const chipLabels = { resolutions: '分辨率', codecs: '编码', sources: '来源' };
-    for (const key of ['resolutions', 'codecs', 'sources']) {
-      const row = el('div', 'pts-f');
-      row.style.marginBottom = '10px';
-      row.append(el('span', '', chipLabels[key]));
-      const group = chipGroup(opts[key] || [], rules[key] || [], sync);
-      chipGroups[key] = group;
-      row.append(group.node);
-      foldBody.append(row);
-    }
-    const g2 = el('div', 'pts-grid3');
-    g2.style.marginTop = '4px';
-    const fSubtitle = select(opts.subtitle || [], rules.subtitle || 'any');
-    const fPromotion = select(opts.promotion || [], rules.promotion || 'any');
-    const fHdr = select(opts.hdr || [], rules.hdr || 'any');
-    const fMinSize = textInput(rules.min_size_gb ?? '', 'number', '不限');
-    const fMaxSize = textInput(rules.max_size_gb ?? '', 'number', '不限');
-    const fSeeders = textInput(rules.min_seeders ?? '', 'number', '不限');
-    fMinSize.step = fMaxSize.step = '0.1';
-    g2.append(field('字幕要求', fSubtitle), field('促销要求', fPromotion), field('HDR 要求', fHdr),
-      field('最小体积 GB', fMinSize), field('最大体积 GB', fMaxSize), field('最少做种', fSeeders));
-    foldBody.append(g2);
-    const hasRules = Object.values(rules || {}).some((v) => Array.isArray(v) ? v.length
-      : (v !== undefined && v !== null && v !== '' && v !== 'any'));
-    if (hasRules) sec2.open = true;
+    foldBody.append(el('div', 'pts-sec-desc', '不同类别同时满足，同一类别内任选其一；可按站点种子标签细分到音轨、画质增强、发布组、版本和完成数'));
+    // 与「找资源」「固定设置」共用同一套控件：后端新增维度这里自动出现
+    const ruleCtl = ruleControls(opts, rules, sync);
+    foldBody.append(ruleCtl.node);
+    if (!ruleCtl.isEmpty()) sec2.open = true;
     mainCol.append(sec2);
 
     // ③ 执行时间（原「执行计划」）：默认跟着 TMDB 推荐时间走，也可切成自定义每天/每周
@@ -2238,9 +2218,9 @@ export function mountUI(root, api, opts) {
     }
     function escClose(e) { if (e.key === 'Escape') closeForm(); }
 
+    // 规则控件自己在 ruleControls 里绑了 onChange=sync，不用再列一遍
     const syncBound = [fName, fSeason, fEpStart, fEpEnd, fRecommend, fSavePath.input,
-      fSubtitle, fPromotion, fHdr, fMinSize, fMaxSize, fSeeders, fTime, fInterval,
-      fRetry, fWindow, fDownloader, fWeekday];
+      fTime, fInterval, fRetry, fWindow, fDownloader, fWeekday];
     for (const node of syncBound) {
       node.addEventListener('input', sync);
       node.addEventListener('change', sync);
@@ -2426,36 +2406,25 @@ export function mountUI(root, api, opts) {
     }
 
     function collectRules() {
-      const n = (node) => { const v = String(node.value || '').trim(); return v === '' ? null : Number(v); };
-      return {
-        resolutions: chipGroups.resolutions.get(),
-        codecs: chipGroups.codecs.get(),
-        sources: chipGroups.sources.get(),
-        subtitle: fSubtitle.value, promotion: fPromotion.value, hdr: fHdr.value,
-        min_size_gb: n(fMinSize), max_size_gb: n(fMaxSize), min_seeders: n(fSeeders),
-      };
+      return ruleCtl.collect();
     }
 
     function rulesSummary(rr) {
       const out = [];
-      const map = (values, key) => {
-        const labels = (opts[key] || []).filter((o) => values.includes(o.value)).map((o) => o.label.split(' / ')[0]);
+      for (const { key } of RULE_CHIP_KEYS) {
+        const labels = (opts[key] || []).filter((o) => (rr[key] || []).includes(o.value))
+          .map((o) => o.label.split(' / ')[0]);
         if (labels.length) out.push(labels.join(' / '));
-      };
-      map(rr.resolutions, 'resolutions');
-      map(rr.codecs, 'codecs');
-      map(rr.sources, 'sources');
-      const only = (key, value) => {
-        const hit = (opts[key] || []).find((o) => o.value === value);
-        if (hit && value !== 'any') out.push(hit.label);
-      };
-      only('subtitle', rr.subtitle);
-      only('promotion', rr.promotion);
-      only('hdr', rr.hdr);
+      }
+      for (const { key } of RULE_SELECT_KEYS) {
+        const hit = (opts[key] || []).find((o) => o.value === rr[key]);
+        if (hit && rr[key] !== 'any') out.push(hit.label);
+      }
       if (rr.min_size_gb || rr.max_size_gb) {
         out.push(`体积 ${rr.min_size_gb ?? 0}~${rr.max_size_gb ?? '∞'} GB`);
       }
       if (rr.min_seeders) out.push(`做种 ≥ ${rr.min_seeders}`);
+      if (rr.min_grabs) out.push(`完成 ≥ ${rr.min_grabs}`);
       return out.join(' · ');
     }
 
@@ -2598,7 +2567,83 @@ export function mountUI(root, api, opts) {
       b.dataset.v = opt.value;
       node.append(b);
     }
-    return { node, get: () => Array.from(chosen) };
+    return { node, get: () => Array.from(chosen), set: (list) => {
+      chosen.clear();
+      for (const v of list || []) chosen.add(v);
+      for (const b of node.children) b.classList.toggle('on', chosen.has(b.dataset.v));
+    } };
+  }
+
+  // 资源规则控件：订阅表单 / 找资源 / 固定设置共用同一套。
+  // 新增维度只要在后端 RULE_OPTIONS 加一组，再往这三张表里登记，三处自动同步。
+  const RULE_CHIP_KEYS = [
+    { key: 'resolutions', label: '分辨率' },
+    { key: 'codecs', label: '编码' },
+    { key: 'sources', label: '来源' },
+    { key: 'audio', label: '音轨' },
+    { key: 'effect', label: '画质增强' },
+  ];
+  const RULE_SELECT_KEYS = [
+    { key: 'subtitle', label: '字幕要求' },
+    { key: 'promotion', label: '促销要求' },
+    { key: 'hdr', label: 'HDR 要求' },
+    { key: 'group', label: '发布组' },
+    { key: 'edition', label: '版本' },
+  ];
+  const RULE_NUM_KEYS = [
+    { key: 'min_size_gb', label: '最小体积 GB', step: '0.1' },
+    { key: 'max_size_gb', label: '最大体积 GB', step: '0.1' },
+    { key: 'min_seeders', label: '最少做种', step: '1' },
+    { key: 'min_grabs', label: '最少完成', step: '1' },
+  ];
+  function ruleControls(opts, rules, onChange) {
+    opts = opts || {}; rules = rules || {};
+    const node = el('div');
+    const chips = {}, sels = {}, nums = {};
+    for (const { key, label } of RULE_CHIP_KEYS) {
+      const row = el('div', 'pts-f');
+      row.style.marginBottom = '10px';
+      row.append(el('span', '', label));
+      const g = chipGroup(opts[key] || [], rules[key] || [], onChange);
+      chips[key] = g; row.append(g.node); node.append(row);
+    }
+    const grid = el('div', 'pts-grid3');
+    grid.style.marginTop = '4px';
+    for (const { key, label } of RULE_SELECT_KEYS) {
+      const s = select(opts[key] || [], rules[key] || 'any');
+      s.addEventListener('change', () => { if (onChange) onChange(); });
+      sels[key] = s; grid.append(field(label, s));
+    }
+    for (const { key, label, step } of RULE_NUM_KEYS) {
+      const n = textInput(rules[key] ?? '', 'number', '不限');
+      if (step) n.step = step;
+      n.addEventListener('input', () => { if (onChange) onChange(); });
+      nums[key] = n; grid.append(field(label, n));
+    }
+    node.append(grid);
+    const collect = () => {
+      const out = {};
+      for (const k of Object.keys(chips)) out[k] = chips[k].get();
+      for (const k of Object.keys(sels)) out[k] = sels[k].value;
+      for (const k of Object.keys(nums)) {
+        const v = String(nums[k].value || '').trim();
+        out[k] = v === '' ? null : Number(v);
+      }
+      return out;
+    };
+    const isEmpty = () => !Object.values(collect()).some((v) => Array.isArray(v) ? v.length
+      : (v !== undefined && v !== null && v !== '' && v !== 'any'));
+    return { node, collect, isEmpty };
+  }
+  // 把 collect() 的结果压成「真正填了规则」的对象：找资源/固定设置提交时用，
+  // 空值、'any'、null 一律不带，后端 parse_rules 拿到的就是一份干净规则。
+  function effectiveRules(r) {
+    const out = {};
+    for (const [k, v] of Object.entries(r || {})) {
+      if (Array.isArray(v)) { if (v.length) out[k] = v; }
+      else if (v !== null && v !== undefined && v !== '' && v !== 'any') out[k] = v;
+    }
+    return out;
   }
 
   function segmented(options, value, onChange) {
@@ -2746,8 +2791,8 @@ export function mountUI(root, api, opts) {
     card.append(metaPicker.node);
 
     const sites = state.options.sites || [];
-    // 默认一个都不勾：由用户自己挑站点，避免一上来就对 60 个站全量搜索
-    const chosen = new Set();
+    // 默认勾「固定设置」里的站点；没设就一个都不勾，避免一上来对 60 个站全量搜索
+    const chosen = new Set((state.options.defaults || {}).site_ids || []);
     const pickerWrap = el('div', 'pts-f');
     pickerWrap.style.marginTop = '12px';
     pickerWrap.append(el('span', '', '搜索站点'));
@@ -2766,16 +2811,12 @@ export function mountUI(root, api, opts) {
     ruleSec.append(ruleSum);
     const ruleBody = el('div', 'pts-fold-body');
     ruleSec.append(ruleBody);
-    ruleBody.append(el('div', 'pts-sec-desc', '不同类别同时满足，同一类别内任选其一；只影响这里的筛选和排序，不改任何订阅'));
-    const searchChips = {};
-    for (const key of ['resolutions', 'codecs', 'sources']) {
-      const row = el('div', 'pts-f');
-      row.style.marginBottom = '10px';
-      row.append(el('span', '', { resolutions: '分辨率', codecs: '编码', sources: '来源' }[key]));
-      searchChips[key] = chipGroup(ruleOpts[key] || [], [], null);
-      row.append(searchChips[key].node);
-      ruleBody.append(row);
-    }
+    ruleBody.append(el('div', 'pts-sec-desc', '不同类别同时满足，同一类别内任选其一；只影响这里的筛选和排序，不改任何订阅；可按站点种子标签细分到音轨 / 画质 / 发布组 / 版本 / 完成数'));
+    // 与订阅表单共用同一套规则控件，维度永远一致；初始值取「固定设置」的默认规则
+    const searchRuleCtl = ruleControls(
+      ruleOpts, effectiveRules((state.options.defaults || {}).rules || {}), null);
+    ruleBody.append(searchRuleCtl.node);
+    if (!searchRuleCtl.isEmpty()) ruleSec.open = true;
     card.append(ruleSec);
     p.append(card);
 
@@ -2794,11 +2835,7 @@ export function mountUI(root, api, opts) {
           title: mk.meta_title || '', year: mk.year || '', kind: mk.kind,
           is_anim: mk.is_anim, total_eps: mk.total_eps,
         } : null;
-        const searchRules = {};
-        for (const key of ['resolutions', 'codecs', 'sources']) {
-          const picked = searchChips[key].get();
-          if (picked.length) searchRules[key] = picked;
-        }
+        const searchRules = effectiveRules(searchRuleCtl.collect());
         const r = await call('POST', 'search', {
           keyword: fKeyword.value.trim(), domains, preview: true,
           rules: Object.keys(searchRules).length ? searchRules : null,
@@ -3130,6 +3167,50 @@ export function mountUI(root, api, opts) {
     bar.append(btn, btnNotify, el('span', 'pts-muted',
       `运行记录 ${state.logs.length} 条 · 已下载 ${state.hits.length} 条`));
     p.append(bar);
+
+    // 固定设置：新建订阅默认用哪几个站点、什么资源规则。提前设好，
+    // 以后新增订阅就不用每次勾站点/填规则；已有的订阅不受影响。
+    const def = state.options.defaults || {};
+    const defSec = document.createElement('details');
+    defSec.className = 'pts-sec pts-fold';
+    const defSum = document.createElement('summary');
+    defSum.className = 'pts-sec-h';
+    defSum.append(el('h4', '', '固定设置（新建订阅默认）'),
+      el('span', 'pts-muted', (def.site_ids || []).length
+        ? `已设 ${def.site_ids.length} 个站点 · 点开修改` : '可选 · 提前设好默认站点与规则'));
+    defSec.append(defSum);
+    const defBody = el('div', 'pts-fold-body');
+    defSec.append(defBody);
+    defBody.append(el('div', 'pts-sec-desc',
+      '设好后新建订阅会自动带上这些站点与资源规则，不用每次都选一遍；已有订阅不会被改动，需要例外时在那个订阅里单独改即可。「找资源」也会默认勾上这些站点。'));
+    const defSites = new Set(def.site_ids || []);
+    const defPicker = sitePicker(state.options.sites || [], defSites);
+    const defPf = el('div', 'pts-f');
+    defPf.append(el('span', '', '默认站点'), defPicker.node);
+    defBody.append(defPf);
+    const defRuleH = el('div', 'pts-sec-h');
+    defRuleH.append(el('h4', '', '默认资源规则'));
+    defBody.append(defRuleH);
+    const defRuleCtl = ruleControls(state.options.rule_options || {}, def.rules || {}, null);
+    defBody.append(defRuleCtl.node);
+    const defBar = el('div', 'pts-bar');
+    const defStatus = el('span', 'pts-muted', '');
+    const btnDef = button('保存固定设置', async () => {
+      btnDef.disabled = true;
+      defStatus.textContent = '保存中…';
+      try {
+        const r = await call('POST', 'defaults', {
+          site_ids: defPicker.get(), rules: effectiveRules(defRuleCtl.collect()),
+        });
+        defStatus.textContent = r.ok ? (r.message || '已保存') : (r.message || '保存失败');
+        if (r.ok && r.defaults && state.options) state.options.defaults = r.defaults;
+      } catch (e) {
+        defStatus.textContent = String(e && e.message ? e.message : e);
+      } finally { btnDef.disabled = false; }
+    }, 'primary');
+    defBar.append(btnDef, defStatus);
+    defBody.append(defBar);
+    p.append(defSec);
 
     // 只看关心的那几条：有下载的 / 出错的，常态「没什么事」的记录一眼扫过就行
     const logs = state.logs || [];
