@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.29';
+const UI_VERSION = '1.5.30';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -262,6 +262,10 @@ const CSS = `
 .pts-group::after{content:'';flex:1;height:1px;background:var(--line)}
 .pts-group.ok{color:var(--ok)}
 .pts-group.dim{opacity:.75}
+/* 资源规格分层：分辨率一级、编码一级，缩进与字号逐层收一点 */
+.pts-group.sub{font-size:11.4px;padding-left:10px;margin:2px 0 -6px;color:var(--acc);opacity:.9}
+.pts-group.sub2{font-size:11px;padding-left:22px;margin:0 0 -8px;opacity:.8}
+.pts-group.sub::after,.pts-group.sub2::after{opacity:.45}
 .pts-card{border:1px solid var(--line);border-radius:14px;background:var(--sur);padding:13px 14px;transition:.15s}
 .pts-card:hover{border-color:rgba(139,92,246,.4)}
 .pts-card.main{display:flex;gap:10px;align-items:flex-start}
@@ -406,16 +410,94 @@ function yearsIn(item) {
   return out;
 }
 
-// 资源标称集数：全 35 集 / 更新至 12 集 / S01E05 视为单集
+// 资源「标称全集数」：全 35 集 / 更新至 12 集 / 35 集全。
+// 分集（S01E05 / 第5集）不是「1 集全集」，由 singleEpIn 单独认集号：以前把
+// S01E30 当成「1 集」，再拿去跟 TMDB 的「共 30 集」比，写出「同名但 1 集 ≠ 30 集」
+// 这种不严谨的结论，其实它就是这部剧的第 30 集分集。
 function epsIn(item) {
   const hay = [item.title, item.display_title, item.original_title, item.display_subtitle]
     .filter(Boolean).join(' ');
   let m = hay.match(/全\s*(\d{1,4})\s*集/) || hay.match(/更新至\s*(\d{1,4})\s*集/)
     || hay.match(/(\d{1,4})\s*集全/);
-  if (m) return parseInt(m[1], 10);
-  if (/S\d{2}E\d{2}/i.test(hay)) return 1;
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+// 分集资源对应第几集：后端已解析的 episode 最准，其次 S01E30 / E30 / 第30集。
+function singleEpIn(item) {
+  const e = Number(item && item.episode);
+  if (Number.isFinite(e) && e > 0) return e;
+  const hay = [item.title, item.display_title, item.original_title, item.display_subtitle]
+    .filter(Boolean).join(' ');
+  const m = hay.match(/S\d{1,2}E(\d{1,4})/i)
+    || hay.match(/(?:^|[^0-9A-Za-z])E(\d{1,4})(?![0-9])/i)
+    || hay.match(/第\s*(\d{1,4})\s*集/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+// 一条资源对应第几集：单集用 episode，整季包用 episodes 里最大的集号。
+// 认不出集数的返回 0，排序时统一沉到最后，不插队。
+function epOf(it) {
+  const e = Number(it && it.episode);
+  if (Number.isFinite(e) && e > 0) return e;
+  const list = it && it.episodes;
+  if (Array.isArray(list) && list.length) {
+    const nums = list.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+    if (nums.length) return Math.max.apply(null, nums);
+  }
   return 0;
 }
+
+// 资源形态：整季包 / 分集 / 认不出集数。分集按「第几集到第几集」归类，
+// 不再用「集数对不上」这种含糊说法。
+function shapeOf(it) {
+  if (it.pack || (Array.isArray(it.episodes) && it.episodes.length > 1)) return 'pack';
+  return epOf(it) ? 'ep' : 'other';
+}
+
+// 一组资源覆盖的分集范围：分集写「第 30 ~ 21 集」，整季包写「1~30 集」。
+function epRange(rows) {
+  const nums = [];
+  let packOnly = rows.length > 0;
+  for (const it of rows) {
+    if (shapeOf(it) === 'pack' && Array.isArray(it.episodes) && it.episodes.length) {
+      for (const e of it.episodes) {
+        const n = Number(e);
+        if (Number.isFinite(n) && n > 0) nums.push(n);
+      }
+    } else {
+      packOnly = false;
+      const n = epOf(it);
+      if (n) nums.push(n);
+    }
+  }
+  if (!nums.length) return '';
+  const lo = Math.min.apply(null, nums), hi = Math.max.apply(null, nums);
+  if (lo === hi) return `第 ${hi} 集`;
+  // 整季包写覆盖范围「1~30 集」；分集按最新集在前的顺序写「第 30 ~ 21 集」
+  return packOnly ? `${lo}~${hi} 集` : `第 ${hi} ~ ${lo} 集`;
+}
+
+// 分辨率 / 编码归类：优先用后端解析好的 attrs，其次徽章，最后兜底看标题文本。
+// 找资源页按这两维再分层：1080p 一类、4K 一类，细到 H.265 / H.264 分开。
+function specOf(it) {
+  const attrs = (it && it.attrs) || {};
+  const badges = ((it && it.badges) || []).map((b) => String(b).toLowerCase());
+  const hay = [it && it.title, it && it.display_title, it && it.original_title,
+    it && it.display_subtitle].filter(Boolean).join(' ').toLowerCase();
+  const resList = attrs.resolutions || [];
+  let res = '其它规格';
+  if (resList.includes('4k') || /2160p|\b4k\b|uhd/.test(hay) || badges.includes('4k')) res = '4K';
+  else if (resList.includes('1080p') || /1080p/.test(hay) || badges.includes('1080p')) res = '1080p';
+  else if (resList.includes('720p') || /720p/.test(hay) || badges.includes('720p')) res = '720p';
+  const codecs = attrs.codecs || [];
+  let codec = '其它编码';
+  if (codecs.includes('h265') || /x[\s.]?265|h[\s.]?265|hevc/.test(hay) || badges.includes('h.265')) codec = 'H.265';
+  else if (codecs.includes('h264') || /x[\s.]?264|h[\s.]?264|\bavc\b/.test(hay) || badges.includes('h.264')) codec = 'H.264';
+  return { res, codec };
+}
+
+const RES_ORDER = ['1080p', '4K', '720p', '其它规格'];
+const CODEC_ORDER = ['H.265', 'H.264', '其它编码'];
 
 // 资源是剧集还是电影
 function kindVerdict(item) {
@@ -445,8 +527,12 @@ function compareWork(item, meta) {
   }
   const wantEps = parseInt(meta.total_eps, 10) || 0;
   const gotEps = epsIn(item);
+  const singleEp = singleEpIn(item);
   if (wantEps && gotEps && gotEps !== wantEps && Math.abs(gotEps - wantEps) > Math.max(2, wantEps * 0.1)) {
-    notes.push(`${gotEps} 集 ≠ ${wantEps} 集`);
+    // 只有「标称全集数」对不上才算不符；分集只写覆盖到第几集，不说集数对不上
+    notes.push(`标称 ${gotEps} 集 ≠ 共 ${wantEps} 集`);
+  } else if (wantEps && !gotEps && singleEp > wantEps) {
+    notes.push(`第 ${singleEp} 集超出共 ${wantEps} 集`);
   }
   const gotKind = kindVerdict(item);
   if (meta.kind && gotKind && gotKind !== meta.kind) {
@@ -463,7 +549,7 @@ function compareWork(item, meta) {
 function matchBadge(cmp) {
   if (!cmp) return null;
   if (cmp.level === 'exact') return { text: '✓ 匹配认准作品', cls: 'match' };
-  if (cmp.level === 'near') return { text: '同名但 ' + cmp.notes.join('，'), cls: 'mid' };
+  if (cmp.level === 'near') return { text: '要素不符：' + cmp.notes.join('，'), cls: 'mid' };
   if (cmp.level === 'other') return { text: '同名其它作品', cls: 'warn' };
   return null;
 }
@@ -888,6 +974,7 @@ export function mountUI(root, api, opts) {
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
     resultSort: 'ep_desc', // 找资源页：默认最新集在前，一集一集排
+    resultGroup: 'spec',  // 找资源页：默认按整季包/分集 → 分辨率 → 编码分层
   };
   let activeOverlay = null;
 
@@ -2907,6 +2994,21 @@ export function mountUI(root, api, opts) {
       drawResults();
     });
     actionBar.append(sortSel);
+    // 分类选择：默认按资源形态（整季包 / 分集第几集到第几集）→ 分辨率 → 编码分层；
+    // 组里仍按「符合规则在前 + 所选排序」排，切换只重画，不重新搜站点。
+    const groupSel = select([
+      { value: 'spec', label: '分类：资源规格' },
+      { value: 'match', label: '分类：作品匹配' },
+      { value: 'none', label: '分类：不分组' },
+    ], state.resultGroup);
+    groupSel.title = '整季包 / 分集写明第几集到第几集，再分 1080p、4K，细到 H.265、H.264；组内排序不变';
+    groupSel.style.width = 'auto';
+    groupSel.style.minWidth = '140px';
+    groupSel.addEventListener('change', () => {
+      state.resultGroup = groupSel.value;
+      drawResults();
+    });
+    actionBar.append(groupSel);
     actionBar.append(button('全选符合', () => {
       if (!state.result) return;
       for (const item of state.result.items) if (!item.reason) state.selected.add(item.key);
@@ -2929,19 +3031,6 @@ export function mountUI(root, api, opts) {
     // 结果与「认准作品」的比对结论（片名/年份/剧影/集数/动画），一次算好给排序与卡片共用
     function metaMatchState(item) {
       return compareWork(item, state.searchedMeta);
-    }
-
-    // 一条资源对应第几集：单集用 episode，整季包用 episodes 里最大的集号。
-    // 认不出集数的返回 0，排序时统一沉到最后，不插队。
-    function epOf(it) {
-      const e = Number(it && it.episode);
-      if (Number.isFinite(e) && e > 0) return e;
-      const list = it && it.episodes;
-      if (Array.isArray(list) && list.length) {
-        const nums = list.map(Number).filter((n) => Number.isFinite(n) && n > 0);
-        if (nums.length) return Math.max.apply(null, nums);
-      }
-      return 0;
     }
 
     function drawResults() {
@@ -2988,12 +3077,12 @@ export function mountUI(root, api, opts) {
         body.style.fontSize = '12px';
         body.style.opacity = '.85';
         if (tally.exact) {
-          body.textContent = `这 ${state.result.items.length} 条里 ${tally.exact} 条对得上（片名、年份、类型、集数都一致），已排最前`;
+          body.textContent = `这 ${state.result.items.length} 条里 ${tally.exact} 条对得上（片名、年份、类型、集号都核对过），已排最前`;
           if (tally.near || tally.other) body.textContent += `；${tally.near + tally.other} 条同名但要素不符或不是这部，标了原因`;
           body.textContent += '。';
         } else {
           body.textContent = `这 ${state.result.items.length} 条里没有一部是这部：`
-            + `${tally.near} 条同名但年份/类型/集数对不上，${tally.other} 条是同名别的作品`
+            + `${tally.near} 条年份/类型/标称集数不符，${tally.other} 条是同名别的作品`
             + `${tally.none ? `，${tally.none} 条没提到这个名字` : ''}。别下错。`;
         }
         txt.append(head, want, body);
@@ -3041,25 +3130,71 @@ export function mountUI(root, api, opts) {
         .map((x) => x.it);
       if (state.onlyMatch && tally.exact) items = items.filter((it) => rankOf(it) === 0);
       const grid = el('div', 'pts-grid');
-      const buckets = [[], [], [], []];
-      for (const it of items) buckets[rankOf(it)].push(it);
-      const titles = [
-        '✓ 匹配认准作品',
-        '其它结果',
-        '同名但年份 / 类型 / 集数对不上（不是这部）',
-        '同名其它作品（片名被别的剧名包着）',
-      ];
-      // 只有带上认准作品、且确实分了组时，才插分组标题
-      const showHeads = !!(meta && meta.title) && !state.onlyMatch
-        && buckets.filter((b) => b.length).length > 1;
-      buckets.forEach((bucket, idx) => {
-        if (!bucket.length) return;
-        if (showHeads) {
-          grid.append(el('div', 'pts-group' + (idx === 0 ? ' ok' : ' dim'),
-            `${titles[idx]} · ${bucket.length} 条`));
+      const groupMode = state.resultGroup || 'spec';
+      const addCard = (item) => grid.append(resultCard(item, cmpMap.get(item.key)));
+      const addHead = (text, cls) => grid.append(el('div', 'pts-group' + (cls ? ' ' + cls : ''), text));
+      if (groupMode === 'none') {
+        // 只排序不分组：回到一整片按集数一集一集排的列表
+        for (const item of items) addCard(item);
+      } else if (groupMode === 'match') {
+        // 旧分类：按「是不是认准的那部作品」分四组
+        const buckets = [[], [], [], []];
+        for (const it of items) buckets[rankOf(it)].push(it);
+        const titles = [
+          '✓ 匹配认准作品',
+          '其它结果',
+          '同名但年份 / 类型 / 标称集数不符（不是这部）',
+          '同名其它作品（片名被别的剧名包着）',
+        ];
+        const showHeads = !!(meta && meta.title) && !state.onlyMatch
+          && buckets.filter((b) => b.length).length > 1;
+        buckets.forEach((bucket, idx) => {
+          if (!bucket.length) return;
+          if (showHeads) addHead(`${titles[idx]} · ${bucket.length} 条`, idx === 0 ? 'ok' : 'dim');
+          for (const item of bucket) addCard(item);
+        });
+      } else {
+        // 默认分类：整季包 / 分集（写明第几集到第几集）→ 1080p / 4K → H.265 / H.264。
+        // 分桶只做归类，组内顺序仍是上面排好的「认准作品 → 符合规则 → 所选排序」。
+        const shapes = { pack: [], ep: [], other: [] };
+        for (const it of items) shapes[shapeOf(it)].push(it);
+        for (const shape of ['pack', 'ep', 'other']) {
+          const rows = shapes[shape];
+          if (!rows.length) continue;
+          const label = shape === 'pack' ? `整季包 · ${epRange(rows) || '合集'}`
+            : shape === 'ep' ? `分集 · ${epRange(rows)}` : '其它资源';
+          addHead(`${label} · ${rows.length} 条`, shape === 'pack' ? 'ok' : 'dim');
+          const byRes = new Map();
+          for (const it of rows) {
+            const s = specOf(it);
+            if (!byRes.has(s.res)) byRes.set(s.res, []);
+            byRes.get(s.res).push(it);
+          }
+          for (const res of RES_ORDER) {
+            const rrows = byRes.get(res) || [];
+            if (!rrows.length) continue;
+            const byCodec = new Map();
+            for (const it of rrows) {
+              const s = specOf(it);
+              if (!byCodec.has(s.codec)) byCodec.set(s.codec, []);
+              byCodec.get(s.codec).push(it);
+            }
+            // 这个分辨率下只有一种编码时，合并进一行，免得一屏全是标题
+            if (byCodec.size === 1) {
+              addHead(`${res} · ${byCodec.keys().next().value} · ${rrows.length} 条`, 'sub');
+              for (const item of rrows) addCard(item);
+              continue;
+            }
+            addHead(`${res} · ${rrows.length} 条`, 'sub');
+            for (const codec of CODEC_ORDER) {
+              const crows = byCodec.get(codec) || [];
+              if (!crows.length) continue;
+              addHead(`${codec} · ${crows.length} 条`, 'sub2');
+              for (const item of crows) addCard(item);
+            }
+          }
         }
-        for (const item of bucket) grid.append(resultCard(item, cmpMap.get(item.key)));
-      });
+      }
       resultBox.append(grid);
     }
 
