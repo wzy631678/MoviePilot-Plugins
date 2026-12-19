@@ -448,6 +448,14 @@ class MPBridge:
         return {"token": token, "items": items, "errors": errors}
 
     # ------------------------------------------------------- 站点直搜（找资源用）
+    @staticmethod
+    def _browse_page(chain, domain: str, keyword: str, page: int):
+        """不同 MP 版本的 browse 签名略有差异，按最常见的一种先试。"""
+        try:
+            return chain.browse(domain=domain, keyword=keyword or None, page=page)
+        except TypeError:
+            return chain.browse(domain=domain, keyword=keyword or None)
+
     def browse(self, sites, keyword: str, limit: int = 500) -> dict:
         """按关键词直搜站点，与 MP「浏览」弹窗同一条链（TorrentsChain.browse）。
 
@@ -456,11 +464,16 @@ class MPBridge:
         所以额外按关键词翻站点页面。返回的卡片与 search() 同格式，raw 由调用方
         并进同一个 token 的缓存，下载时照常走 DownloadChain.download_torrent。
         """
-        from app.chain.torrents import TorrentsChain
-
         items: list[dict] = []
         raw_by_key: dict[str, Any] = {}
         errors: list[dict] = []
+        try:
+            from app.chain.torrents import TorrentsChain
+        except Exception as exc:  # noqa: BLE001 - 老版本 MP 没有这条链，如实报出来
+            errors.append({"domain": ",".join(str(s) for s in (sites or [])),
+                           "message": f"站点浏览链不可用：{type(exc).__name__}: {exc}"[:160]})
+            return {"items": items, "raw": raw_by_key, "errors": errors}
+
         by_sid: dict[int, dict] = {}
         try:
             by_sid = {int(s.get("sid")): s for s in self.list_sites() if s.get("sid")}
@@ -487,7 +500,7 @@ class MPBridge:
                     break
                 try:
                     infos = self._run_with_timeout(
-                        lambda p=page: chain.browse(domain=dom, keyword=keyword or None, page=p),
+                        lambda p=page: self._browse_page(chain, dom, keyword, p),
                         25.0, "站点浏览") or []
                 except Exception as exc:  # noqa: BLE001 - 单个站点挂了不影响其它站点
                     errors.append({"domain": dom, "message": f"{type(exc).__name__}: {exc}"[:160]})
@@ -496,6 +509,8 @@ class MPBridge:
                     break
                 fresh = 0
                 for info in infos:
+                    # 部分 MP 版本把种子包在 Context 里，解出 torrent_info 再转卡片
+                    info = getattr(info, "torrent_info", info)
                     card = enrich_item(name, name, _torrent_to_raw(info))
                     key = card["key"]
                     if key in raw_by_key:
