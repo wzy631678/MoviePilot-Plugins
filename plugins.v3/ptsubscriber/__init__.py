@@ -324,7 +324,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.71"
+    plugin_version = "1.10.72"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1614,6 +1614,14 @@ class PtSubscriber(_PluginBase):
             return
         try:
             result = self.bridge.search(domains, keyword, self._max_results)
+            # 订阅补搜也要看站点「浏览」里能收到的资源：v1.10.71 只给找资源
+            # 预览加了直搜，定时补搜仍只走 search_by_title，结果就是站点有资源
+            # 却记「搜到 50 条都不符合当前规则」继续等待。合并后关键词 / 季 /
+            # 集数 / 规则 / 去重照常严格，只是把上游漏掉的候选补回来，规格变通
+            # 与跨站点救助也能算到它们。电影已经在前面单独跳过，追更不受影响。
+            if not is_movie:
+                self._merge_site_browse(result, domains, keyword,
+                                        max(self._max_results, 120))
             # 优先 1、替代 2：主规则 0 命中时依次用替代规则再筛一遍。
             # 规格仍是硬要求——替代规则必须用户自己配（例如主 1080p / 替代 4K），
             # 插件绝不擅自放宽。这样「老是在等待」时记录里能看出卡在哪一层。
@@ -3083,6 +3091,45 @@ class PtSubscriber(_PluginBase):
             self._rebuild_jobs()
         return {"ok": True, "message": "已清空补搜进度"}
 
+    def _merge_site_browse(self, result: dict, domains: list[str],
+                           keyword: str, limit: int) -> int:
+        """把站点「浏览」直搜结果并进一次搜索结果，共用同一个下载 token。
+
+        SearchChain.search_by_title 要先认 TMDB 作品、再按作品信息与规则 / 促销
+        过滤，站点里明明有的资源常被识别层筛掉（用户实测站点 179 条、插件只出
+        一部分）。找资源预览与订阅补搜都要「站点能收到的资源」，所以额外按
+        关键词直搜站点并去重合并；原始 TorrentInfo 并进 ``result["token"]`` 的
+        缓存，下载时照常走 DownloadChain.download_torrent。返回新增条数。
+        """
+        browse = getattr(self.bridge, "browse", None)
+        if not callable(browse):
+            return 0
+        try:
+            extra = browse(domains, keyword, limit) or {}
+        except Exception as exc:  # noqa: BLE001 - 直搜失败不影响主搜索结果
+            logger.debug(f"[{self.plugin_name}] 站点直搜跳过：{type(exc).__name__}: {exc}")
+            return 0
+        if not isinstance(extra, dict):
+            return 0
+        errs = extra.get("errors")
+        if isinstance(errs, list) and errs:
+            result["errors"] = list(result.get("errors") or []) + errs
+        extra_items = extra.get("items")
+        if not isinstance(extra_items, list) or not extra_items:
+            return 0
+        raw_extra = extra.get("raw")
+        cache = getattr(self.bridge, "cache", None)
+        if isinstance(raw_extra, dict) and cache and hasattr(cache, "extend"):
+            cache.extend(result.get("token", ""), raw_extra)
+        seen = {it.get("key") for it in result["items"] if isinstance(it, dict)}
+        added = 0
+        for it in extra_items:
+            if isinstance(it, dict) and it.get("key") not in seen:
+                result["items"].append(it)
+                seen.add(it.get("key"))
+                added += 1
+        return added
+
     def api_search(self, payload: dict = Body(default={})) -> dict:
         data = payload or {}
         try:
@@ -3107,27 +3154,7 @@ class PtSubscriber(_PluginBase):
             # 促销过滤漏掉（用户实测站点 179 条、插件只出一部分）。找资源是手动
             # 一页页挑，额外按关键词直搜站点，把站点里能收到的资源一并列出。
             if data.get("preview"):
-                browse = getattr(self.bridge, "browse", None)
-                if callable(browse):
-                    try:
-                        extra = browse(domains, keyword, limit) or {}
-                        if isinstance(extra, dict):
-                            errs = extra.get("errors")
-                            if isinstance(errs, list) and errs:
-                                result["errors"] = list(result.get("errors") or []) + errs
-                        extra_items = extra.get("items") if isinstance(extra, dict) else None
-                        if isinstance(extra_items, list) and extra_items:
-                            raw_extra = extra.get("raw")
-                            cache = getattr(self.bridge, "cache", None)
-                            if isinstance(raw_extra, dict) and cache and hasattr(cache, "extend"):
-                                cache.extend(result["token"], raw_extra)
-                            seen = {it.get("key") for it in result["items"] if isinstance(it, dict)}
-                            for it in extra_items:
-                                if isinstance(it, dict) and it.get("key") not in seen:
-                                    result["items"].append(it)
-                                    seen.add(it.get("key"))
-                    except Exception as exc:  # noqa: BLE001 - 直搜失败不影响主搜索结果
-                        logger.debug(f"[{self.plugin_name}] 站点直搜跳过：{type(exc).__name__}: {exc}")
+                self._merge_site_browse(result, domains, keyword, limit)
             rules = data.get("rules")
             if rules is None:
                 rules = sub.get("rules")

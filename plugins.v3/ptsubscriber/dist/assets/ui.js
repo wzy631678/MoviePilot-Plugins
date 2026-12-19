@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.27';
+const UI_VERSION = '1.5.28';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -887,6 +887,7 @@ export function mountUI(root, api, opts) {
     viewTab: 'active',
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
+    resultSort: 'ep_desc', // 找资源页：默认最新集在前，一集一集排
   };
   let activeOverlay = null;
 
@@ -2713,7 +2714,7 @@ export function mountUI(root, api, opts) {
     const h = el('div', 'pts-sec-h');
     h.append(el('h4', '', '搜站点资源'));
     card.append(h, el('div', 'pts-sec-desc',
-      '填关键词（会先到 TMDB 认准是哪个作品）、勾站点，搜到直接挑一条提交到下载器；不建订阅，也不影响任何任务的补搜进度。除按作品搜索外还会按关键词直搜站点，站点「浏览」里能收到的资源都会列出来'));
+      '填关键词（会先到 TMDB 认准是哪个作品）、勾站点，搜到直接挑一条提交到下载器；不建订阅，也不影响任何任务的补搜进度。除按作品搜索外还会按关键词直搜站点，站点「浏览」里能收到的资源都会列出来；结果默认按最新集在前一集一集排，符合规则与认准作品的仍排最前，也可以用「排序」下拉切换'));
 
     const g = el('div', 'pts-grid3');
     const fKeyword = textInput('', 'text', '剧名 / 关键词（会先到 TMDB 认一下作品）');
@@ -2852,6 +2853,23 @@ export function mountUI(root, api, opts) {
         await reloadAll();
       } catch (e) { status.textContent = String(e && e.message ? e.message : e); }
     }, 'primary'));
+    // 排序选择：默认按最新集数在前，一集一集往下排；符合规则 / 认准作品仍排最前。
+    // 切换只重排当前结果，不重新搜站点。
+    const sortSel = select([
+      { value: 'ep_desc', label: '排序：最新集在前' },
+      { value: 'ep_asc', label: '排序：最早集在前' },
+      { value: 'date_desc', label: '排序：最新发布' },
+      { value: 'seeders', label: '排序：做种最多' },
+      { value: 'default', label: '排序：站点规则优先' },
+    ], state.resultSort);
+    sortSel.title = '只影响结果顺序：符合规则和认准作品的永远排最前；切换不用重新搜索';
+    sortSel.style.width = 'auto';
+    sortSel.style.minWidth = '150px';
+    sortSel.addEventListener('change', () => {
+      state.resultSort = sortSel.value;
+      drawResults();
+    });
+    actionBar.append(sortSel);
     actionBar.append(button('全选符合', () => {
       if (!state.result) return;
       for (const item of state.result.items) if (!item.reason) state.selected.add(item.key);
@@ -2874,6 +2892,19 @@ export function mountUI(root, api, opts) {
     // 结果与「认准作品」的比对结论（片名/年份/剧影/集数/动画），一次算好给排序与卡片共用
     function metaMatchState(item) {
       return compareWork(item, state.searchedMeta);
+    }
+
+    // 一条资源对应第几集：单集用 episode，整季包用 episodes 里最大的集号。
+    // 认不出集数的返回 0，排序时统一沉到最后，不插队。
+    function epOf(it) {
+      const e = Number(it && it.episode);
+      if (Number.isFinite(e) && e > 0) return e;
+      const list = it && it.episodes;
+      if (Array.isArray(list) && list.length) {
+        const nums = list.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+        if (nums.length) return Math.max.apply(null, nums);
+      }
+      return 0;
     }
 
     function drawResults() {
@@ -2941,16 +2972,34 @@ export function mountUI(root, api, opts) {
         }
         resultBox.append(line);
       }
-      // 排序：完全对上 → 没提到名字（可能靠原名命中）→ 同名但要素不符 → 同名其它作品
+      // 排序：认准作品 → 符合规则（不变）→ 所选排序方式 → 原搜索顺序兜底。
+      // 默认按集数倒序，最新一集在最前、一集一集往下排；同一集的多个版本挨在一起。
       const RANK = { exact: 0, none: 1, near: 2, other: 3 };
       const rankOf = (it) => {
         const c = cmpMap.get(it.key);
         return RANK[(c && c.level) || 'none'];
       };
+      const sortMode = state.resultSort || 'ep_desc';
+      const sortCmp = (a, b) => {
+        if (sortMode === 'ep_desc') return epOf(b.it) - epOf(a.it);
+        if (sortMode === 'ep_asc') {
+          const ea = epOf(a.it) || Number.MAX_SAFE_INTEGER;
+          const eb = epOf(b.it) || Number.MAX_SAFE_INTEGER;
+          return ea - eb;
+        }
+        if (sortMode === 'date_desc') {
+          return String((b.it.pubdate || '')).localeCompare(String((a.it.pubdate || '')));
+        }
+        if (sortMode === 'seeders') {
+          return (Number(b.it.seeders) || 0) - (Number(a.it.seeders) || 0);
+        }
+        return 0; // default：保留站点规则/做种数排过的原始顺序
+      };
       let items = state.result.items
         .map((it, idx) => ({ it, idx }))
         .sort((a, b) => (rankOf(a.it) - rankOf(b.it))
           || ((a.it.reason ? 1 : 0) - (b.it.reason ? 1 : 0))
+          || sortCmp(a, b)
           || (a.idx - b.idx))
         .map((x) => x.it);
       if (state.onlyMatch && tally.exact) items = items.filter((it) => rankOf(it) === 0);
@@ -2993,6 +3042,15 @@ export function mountUI(root, api, opts) {
       // 比对结论放在最前，一眼看清「是不是这部」，后面才是站点标签与规则结论
       const mb = matchBadge(cmp === undefined ? metaMatchState(item) : cmp);
       if (mb) badges.append(el('span', 'pts-badge ' + mb.cls, mb.text));
+      // 集数标签：按集数排序时一眼看出排到哪集了，整季包写覆盖范围
+      const epNo = epOf(item);
+      if (epNo) {
+        const eps = item.episodes;
+        const epText = (item.pack && Array.isArray(eps) && eps.length > 1)
+          ? `整季包（${Math.min.apply(null, eps.map(Number))}~${epNo} 集）`
+          : `第 ${epNo} 集`;
+        badges.append(el('span', 'pts-badge', epText));
+      }
       for (const b of item.badges || []) badges.append(el('span', 'pts-badge', b));
       if (item.reason) badges.append(el('span', 'pts-badge warn', item.reason));
       else badges.append(el('span', 'pts-badge ok', '符合规则'));
