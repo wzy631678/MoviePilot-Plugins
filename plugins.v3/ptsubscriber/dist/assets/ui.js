@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.31';
+const UI_VERSION = '1.5.32';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -266,6 +266,8 @@ const CSS = `
 .pts-group.sub{font-size:11.4px;padding-left:10px;margin:2px 0 -6px;color:var(--acc);opacity:.9}
 .pts-group.sub2{font-size:11px;padding-left:22px;margin:0 0 -8px;opacity:.8}
 .pts-group.sub::after,.pts-group.sub2::after{opacity:.45}
+.pts-group .pts-lane-all{display:flex;align-items:center;gap:4px;font-size:11px;font-weight:500;color:var(--acc);white-space:nowrap;cursor:pointer;opacity:.95}
+.pts-group .pts-lane-all input{width:13px;height:13px;margin:0;cursor:pointer;accent-color:var(--acc)}
 .pts-card{border:1px solid var(--line);border-radius:14px;background:var(--sur);padding:13px 14px;transition:.15s}
 .pts-card:hover{border-color:rgba(139,92,246,.4)}
 .pts-card.main{display:flex;gap:10px;align-items:flex-start}
@@ -975,6 +977,7 @@ export function mountUI(root, api, opts) {
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
     resultSort: 'ep_desc', // 找资源页：默认最新集在前，一集一集排
     resultGroup: 'spec',  // 找资源页：默认全集一类 + 分辨率×编码一栏一栏
+    resultLane: '',       // 找资源页：栏优先，选中哪个规格栏就整栏提到最前（栏内排序不变）
   };
   let activeOverlay = null;
 
@@ -2986,7 +2989,8 @@ export function mountUI(root, api, opts) {
       { value: 'seeders', label: '排序：做种最多' },
       { value: 'default', label: '排序：站点规则优先' },
     ], state.resultSort);
-    sortSel.title = '只影响结果顺序：符合规则和认准作品的永远排最前；切换不用重新搜索';
+    sortSel.title = '只影响结果顺序：符合规则和认准作品的永远排最前；切换不用重新搜索。'
+      + '旁边「栏优先」可把某个规格栏整栏提到最前，栏内顺序不变';
     sortSel.style.width = 'auto';
     sortSel.style.minWidth = '150px';
     sortSel.addEventListener('change', () => {
@@ -2994,6 +2998,17 @@ export function mountUI(root, api, opts) {
       drawResults();
     });
     actionBar.append(sortSel);
+    // 分类栏排序：选哪个规格栏（4K·H.265 / 1080p·H.265 …），那一栏连同不符合规则的
+    // 全部条目一起提到最前；栏内顺序、其余栏相对顺序、排序方式都不变。选项按当前结果实际存在的栏生成。
+    const laneSel = select([{ value: '', label: '栏优先：符合规则在前' }], state.resultLane);
+    laneSel.title = '选中的规格栏整栏置顶（含不符合规则的条目），栏内仍按原排序一集一集排';
+    laneSel.style.width = 'auto';
+    laneSel.style.minWidth = '160px';
+    laneSel.addEventListener('change', () => {
+      state.resultLane = laneSel.value;
+      drawResults();
+    });
+    actionBar.append(laneSel);
     // 分类选择：默认按资源形态（整季包 / 分集第几集到第几集）→ 分辨率 → 编码分层；
     // 组里仍按「符合规则在前 + 所选排序」排，切换只重画，不重新搜站点。
     const groupSel = select([
@@ -3132,7 +3147,60 @@ export function mountUI(root, api, opts) {
       const grid = el('div', 'pts-grid');
       const groupMode = state.resultGroup || 'spec';
       const addCard = (item) => grid.append(resultCard(item, cmpMap.get(item.key)));
-      const addHead = (text, cls) => grid.append(el('div', 'pts-group' + (cls ? ' ' + cls : ''), text));
+      // 「栏优先」下拉只列当前结果里真实存在的规格栏，按编码→分辨率排；
+      // 切换分组或重新搜索后，失效的选中值自动回到默认。
+      const refreshLaneOptions = (lanes) => {
+        const opts = [{ value: '', label: '栏优先：符合规则在前' }];
+        for (const lane of lanes) {
+          opts.push({ value: lane.key, label: `栏优先：${lane.res} · ${lane.codec}` });
+        }
+        if (state.resultLane && !opts.some((o) => o.value === state.resultLane)) state.resultLane = '';
+        laneSel.innerHTML = '';
+        for (const o of opts) {
+          const node = el('option', '', o.label);
+          node.value = o.value;
+          if (o.value === state.resultLane) node.selected = true;
+          laneSel.append(node);
+        }
+        laneSel.disabled = groupMode !== 'spec' || !lanes.length;
+      };
+      {
+        const seen = new Set(), lanes = [];
+        for (const it of items) {
+          if (shapeOf(it) !== 'ep') continue;
+          const s = specOf(it);
+          const key = s.codec + '|' + s.res;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          lanes.push({ key, codec: s.codec, res: s.res });
+        }
+        lanes.sort((a, b) => (CODEC_ORDER.indexOf(a.codec) - CODEC_ORDER.indexOf(b.codec))
+          || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res)));
+        refreshLaneOptions(lanes);
+      }
+      // 分组头带「全选本栏」：勾上把这一栏（含不符合规则的）整栏加进下载选择，取消则整栏移除。
+      const addHead = (text, cls, rows) => {
+        const node = el('div', 'pts-group' + (cls ? ' ' + cls : ''));
+        if (!rows || !rows.length) { node.textContent = text; grid.append(node); return node; }
+        node.append(el('span', '', text));
+        const keys = rows.map((it) => it.key);
+        const picked = keys.filter((k) => state.selected.has(k)).length;
+        const label = el('label', 'pts-lane-all');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = picked === keys.length;
+        cb.indeterminate = picked > 0 && picked < keys.length;
+        cb.title = `全选本栏 ${keys.length} 条（含不符合规则的）`;
+        cb.addEventListener('change', () => {
+          for (const k of keys) cb.checked ? state.selected.add(k) : state.selected.delete(k);
+          drawResults();
+        });
+        label.append(cb, el('span', '', picked
+          ? `全选本栏（已选 ${picked}/${keys.length}）` : `全选本栏（${keys.length}）`));
+        node.append(label);
+        grid.append(node);
+        return node;
+      };
       if (groupMode === 'none') {
         // 只排序不分组：回到一整片按集数一集一集排的列表
         for (const item of items) addCard(item);
@@ -3150,7 +3218,7 @@ export function mountUI(root, api, opts) {
           && buckets.filter((b) => b.length).length > 1;
         buckets.forEach((bucket, idx) => {
           if (!bucket.length) return;
-          if (showHeads) addHead(`${titles[idx]} · ${bucket.length} 条`, idx === 0 ? 'ok' : 'dim');
+          if (showHeads) addHead(`${titles[idx]} · ${bucket.length} 条`, idx === 0 ? 'ok' : 'dim', bucket);
           for (const item of bucket) addCard(item);
         });
       } else {
@@ -3166,7 +3234,7 @@ export function mountUI(root, api, opts) {
           else others.push(it);
         }
         if (packs.length) {
-          addHead(`全集 · ${epRange(packs) || '整季包'} · ${packs.length} 条`, 'ok');
+          addHead(`全集 · ${epRange(packs) || '整季包'} · ${packs.length} 条`, 'ok', packs);
           for (const item of packs) addCard(item);
         }
         // 规格栏按「编码 → 分辨率」组合，栏里写明分集第几集到第几集
@@ -3178,10 +3246,14 @@ export function mountUI(root, api, opts) {
           lanes.get(k).rows.push(it);
         }
         const laneList = Array.from(lanes.values());
-        // 有符合规则的栏排前面，纯不符合规则的栏自然沉到最下面
+        // 选了「栏优先」就整栏置顶（含不符合规则的条目），其余仍是
+        // 有符合规则的栏排前面、纯不符合规则的栏沉到最下面；栏内顺序一律不动。
+        const firstLane = state.resultLane || '';
         laneList.sort((a, b) => {
-          const ap = a.rows.some((it) => !it.reason) ? 0 : 1;
-          const bp = b.rows.some((it) => !it.reason) ? 0 : 1;
+          const af = firstLane && a.codec + '|' + a.res === firstLane ? 0 : 2;
+          const bf = firstLane && b.codec + '|' + b.res === firstLane ? 0 : 2;
+          const ap = af + (a.rows.some((it) => !it.reason) ? 0 : 1);
+          const bp = bf + (b.rows.some((it) => !it.reason) ? 0 : 1);
           return (ap - bp)
             || (CODEC_ORDER.indexOf(a.codec) - CODEC_ORDER.indexOf(b.codec))
             || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res));
@@ -3198,11 +3270,11 @@ export function mountUI(root, api, opts) {
             .map((x) => x.it);
           const range = epRange(ordered);
           addHead(`${lane.res} · ${lane.codec}${range ? ' · 分集 ' + range : ''}`
-            + ` · ${ordered.length} 条`, 'sub');
+            + ` · ${ordered.length} 条`, 'sub', ordered);
           for (const item of ordered) addCard(item);
         }
         if (others.length) {
-          addHead(`其它结果 · ${others.length} 条`, 'dim');
+          addHead(`其它结果 · ${others.length} 条`, 'dim', others);
           for (const item of others) addCard(item);
         }
       }
