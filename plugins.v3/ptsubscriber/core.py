@@ -41,10 +41,14 @@ class MemoryBackend:
 class Store:
     """订阅 / 命中 / 日志的薄封装。"""
 
-    def __init__(self, backend: Any, log_limit: int = 200, hit_limit: int = 500) -> None:
+    def __init__(self, backend: Any, log_limit: int = 200, hit_limit: int = 500,
+                 log_days: int = 3) -> None:
         self.backend = backend
         self.log_limit = log_limit
         self.hit_limit = hit_limit
+        # 执行记录只留最近 3 天，超时自动清掉，免得越堆越多；
+        # 「已下载资源」（hits）是独立台账，不跟着清。
+        self.log_days = log_days
 
     def subs(self) -> list[dict]:
         return list(self.backend.load("subs", []) or [])
@@ -355,28 +359,80 @@ class Store:
         items.insert(0, path)
         self.backend.save("save_paths", items[:12])
 
+    def _recent_logs(self, items: list[dict]) -> list[dict]:
+        """只留最近 log_days 天（按记录时间 at，东八区）；认不出时间的保留。"""
+        days = int(getattr(self, "log_days", 3) or 0)
+        if days <= 0:
+            return [x for x in (items or []) if isinstance(x, dict)]
+        cutoff = datetime.now(timezone(timedelta(hours=8))).timestamp() - days * 86400
+        kept: list[dict] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            ts = _at_ts(item.get("at"))
+            if ts is None or ts >= cutoff:
+                kept.append(item)
+        return kept
+
     def logs(self) -> list[dict]:
-        return list(self.backend.load("logs", []) or [])
+        raw = list(self.backend.load("logs", []) or [])
+        return self._recent_logs(raw)
 
     def add_log(self, entry: dict) -> None:
-        items = self.logs()
-        items.insert(0, {**entry, "at": _now()})
-        self.backend.save("logs", items[: self.log_limit])
+        raw = list(self.backend.load("logs", []) or [])
+        items = self._recent_logs(raw)
+        fresh = {**entry, "at": entry.get("at") or _now()}
+        items.insert(0, fresh)
+        items = items[: self.log_limit]
+        self.backend.save("logs", items)
+        self._remember_last_run(fresh)
+
+    def _remember_last_run(self, entry: dict) -> None:
+        """执行记录只留 3 天，但卡片上的「上次运行」还得在：单独存一份最近一次。"""
+        try:
+            runs = self.backend.load("last_runs", {}) or {}
+        except Exception:
+            return
+        if not isinstance(runs, dict):
+            runs = {}
+        keys: list[str] = []
+        sid = str(entry.get("sub_id") or "").strip()
+        if sid:
+            keys.append(sid)
+        name = str(entry.get("sub") or "").strip()
+        if name:
+            keys.append("name:" + name)
+        if not keys:
+            return
+        for key in keys:
+            runs[key] = dict(entry)
+        self.backend.save("last_runs", runs)
 
     def last_runs(self) -> dict[str, dict]:
         """每条订阅最近一次运行记录（日志本身已按时间倒序）。
 
         老版本写的日志只有订阅名、没有 sub_id，这里按名字也留一份索引，
-        免得卡片明明跑过却一直显示「未执行」。
+        免得卡片明明跑过却一直显示「未执行」。日志只展示/保留 3 天，但
+        last_runs 单独记了一份，清掉旧日志后卡片仍认得上次运行。
         """
         out: dict[str, dict] = {}
-        for entry in self.logs():
+        for entry in self.backend.load("logs", []) or []:
+            if not isinstance(entry, dict):
+                continue
             sid = entry.get("sub_id")
             if sid and str(sid) not in out:
                 out[str(sid)] = entry
             name = str(entry.get("sub") or "").strip()
             if name and f"name:{name}" not in out:
                 out[f"name:{name}"] = entry
+        try:
+            stored = self.backend.load("last_runs", {}) or {}
+        except Exception:
+            stored = {}
+        if isinstance(stored, dict):
+            for key, entry in stored.items():
+                if key not in out and isinstance(entry, dict):
+                    out[str(key)] = entry
         return out
 
     def public_subs(self) -> list[dict]:
@@ -431,6 +487,21 @@ class Store:
 
 def _now() -> str:
     return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _at_ts(value: Any) -> float | None:
+    """记录里的 at（YYYY-MM-DD HH:MM:SS / ISO）转东八区时间戳；认不出返回 None。"""
+    text = str(value or "").strip().replace("T", " ")[:19]
+    if not text:
+        return None
+    for fmt, text_cut in (("%Y-%m-%d %H:%M:%S", text), ("%Y-%m-%d", text[:10])):
+        try:
+            dt = datetime.strptime(text_cut, fmt).replace(
+                tzinfo=timezone(timedelta(hours=8)))
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
 
 
 def make_key(domain: str, page_url: str, title: str) -> str:

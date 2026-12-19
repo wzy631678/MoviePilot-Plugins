@@ -26,9 +26,9 @@ except ImportError:  # 兼容旧版宿主
 from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import (
     Store, candidate_group, cross_site_rescue, downloaded_spec, filter_candidates,
-    gap_fill_text, pick_cross_site_fill, pick_for_episodes, pick_gap_fill, pref_score,
-    pref_summary, pubdate_hhmm, row_episodes, sort_candidates,
-    spec_readiness_text, spec_switch_plan,
+    gap_fill_text, pick_cross_site_fill, pick_for_episodes, pick_gap_fill,
+    pref_from_attrs, pref_score, pref_summary, pref_text, pubdate_hhmm,
+    row_episodes, sort_candidates, spec_readiness_text, spec_switch_plan,
 )
 from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
@@ -144,6 +144,50 @@ def _parse_dt(text, now):
 
 
 _WEEKDAY_INDEX = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
+def _hit_extra(row: dict) -> dict:
+    """下载记录多留点种子自带的信息：站点 / 分辨率 / 集数 / 编码 / 字幕 / 大小 / 发布等。
+
+    「已下载资源」以前只记标题、站点、分辨率、集数，手动下载甚至连这些都没记。
+    这里统一从种子对象里能拿到的都带上（没有的字段省略），界面展开后能核对
+    下的到底是哪条种子；订阅提交、找资源手动下载、远程直下三处都走这里。
+    """
+    data = row if isinstance(row, dict) else {}
+    attrs = data.get("attrs") if isinstance(data.get("attrs"), dict) else {}
+    try:
+        ep = int(data.get("episode")) if data.get("episode") not in (None, "") else None
+    except (TypeError, ValueError):
+        ep = None
+    try:
+        eps = sorted({int(x) for x in (data.get("episodes") or [])
+                      if str(x).strip() not in ("", "None")})
+    except (TypeError, ValueError):
+        eps = []
+    res = resolution_of(attrs) or str(data.get("resolution") or "")
+    spec = pref_text(pref_from_attrs(attrs))
+    if res and res not in spec:
+        spec = f"{spec} · {res}" if spec else res
+    badges = [str(b).strip() for b in (data.get("badges") or [])
+              if str(b or "").strip()][:12]
+    out: dict[str, Any] = {
+        "site": str(data.get("site") or data.get("domain") or ""),
+        "domain": str(data.get("domain") or ""),
+        "resolution": res,
+        "attrs": attrs,
+        "spec": spec,
+        "episode": ep,
+        "episodes": eps,
+        "pack": bool(data.get("pack") or len(eps) > 1),
+        "badges": badges,
+        "size_gb": data.get("size_gb"),
+        "pubdate": str(data.get("pubdate") or ""),
+        "seeders": data.get("seeders"),
+        "page_url": str(data.get("page_url") or ""),
+        "original_title": str(data.get("original_title") or ""),
+        "description": str(data.get("description") or "")[:240],
+    }
+    return {k: v for k, v in out.items() if v not in (None, "", [], {})}
 
 
 def last_fire_time(sub: dict, now, last_at=None):
@@ -325,7 +369,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.79"
+    plugin_version = "1.10.80"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1917,10 +1961,8 @@ class PtSubscriber(_PluginBase):
                 self.store.add_hit({
                     "sub_id": sid, "sub": sub.get("name"),
                     "dedup_key": pick.get("key", ""),
-                    "title": title, "site": site, "domain": pick.get("domain"),
-                    "resolution": res,
+                    "title": title,
                     "save_path": sub.get("save_path") or "",
-                    "size_gb": pick.get("size_gb"),
                     "downloader": submit.get("downloader"),
                     "hash": row.get("hash", ""),
                     # 源目录：整理自检按它找整理记录（认错片时凭它重新整理）
@@ -1928,10 +1970,9 @@ class PtSubscriber(_PluginBase):
                     # 身份随台账走：订阅后来被删了，自检仍能按这个 TMDB ID 判认错
                     "tmdb_id": sub.get("tmdb_id") or 0,
                     "kind": sub.get("kind") or "series",
-                    "episode": pick.get("episode"),
-                    "episodes": pick.get("episodes") or [],
-                    "pack": bool(pick.get("pack")),
                     "status": "submitted",
+                    # 站点 / 分辨率 / 集数 / 编码 / 字幕 / 大小 / 发布时间等
+                    **_hit_extra(pick),
                 })
                 # 记住这个站这次下的资源类型（编码/分辨率/字幕）：下次同站同集多版本时优先它
                 self.store.remember_pref(pick.get("domain") or site, pick.get("attrs"), title)
@@ -2638,7 +2679,8 @@ class PtSubscriber(_PluginBase):
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
     def api_logs(self) -> dict:
-        return {"ok": True, "logs": self.store.logs(), "hits": self.store.hits()}
+        return {"ok": True, "logs": self.store.logs(), "hits": self.store.hits(),
+                "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
     def api_probe(self) -> dict:
         """部署后自检：确认站点/下载器/调度器都通，便于排障。"""
@@ -3298,14 +3340,19 @@ class PtSubscriber(_PluginBase):
                 title = titles.get(row["key"]) or row["key"]
                 accepted.append(title)
                 extra = detail.get(str(row["key"])) or {}
+                extra = dict(extra) if isinstance(extra, dict) else {}
+                extra["title"] = title
                 self.store.remember_pref(extra.get("domain") or extra.get("site"),
                                          extra.get("attrs"), title)
+                # 手动下载以前只记标题/下载器/哈希，站点、分辨率、集数全丢了；
+                # 找资源页会把种子信息一起带过来，统一走 _hit_extra 记全。
                 self.store.add_hit({
                     "sub_id": str(data.get("sub_id") or ""), "sub": src,
                     "dedup_key": row["key"], "title": title,
                     "downloader": result.get("downloader"), "status": "submitted",
                     # 手动挑的也要能被整理自检盯上（认错片一样自动重整）
                     "hash": row.get("hash") or "", "path": row.get("path") or "",
+                    **_hit_extra(extra),
                 })
             if accepted:
                 lines = [f"来源：{src}",
@@ -4459,15 +4506,15 @@ class PtSubscriber(_PluginBase):
         sub_id = str(pending.get("sub_id") or "")
         for c in done:
             got = rows_by_key.get(str(c.get("key"))) or {}
+            title = c.get("display_title") or c.get("title") or ""
             self.store.add_hit({
                 "sub_id": sub_id, "sub": "远程直下" if not sub_id else "订阅先手",
+                "show": str(pending.get("name") or ""),
                 "dedup_key": c.get("key") or "",
-                "title": c.get("display_title") or c.get("title") or "",
-                "site": c.get("site") or "", "domain": c.get("domain") or "",
-                "resolution": resolution_of(c.get("attrs")),
-                "size_gb": c.get("size_gb"),
+                "title": title,
                 "downloader": result.get("downloader"), "status": "submitted",
                 "hash": got.get("hash") or "", "path": got.get("path") or "",
+                **_hit_extra({**c, "title": title}),
             })
             # 远程直下也记偏好：QQ/微信里挑过 H.265，网页订阅下一轮就跟着用 H.265
             self.store.remember_pref(c.get("domain") or c.get("site"),

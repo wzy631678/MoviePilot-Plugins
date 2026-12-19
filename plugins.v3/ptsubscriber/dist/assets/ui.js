@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.35';
+const UI_VERSION = '1.5.36';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -257,6 +257,21 @@ const CSS = `
 .pts-lg-num{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--muted);font-size:11.8px}
 .pts-lg-num b{font-size:13px;font-weight:750;color:var(--acc);margin-right:1px}
 .pts-lg-num.zero b{color:var(--muted);font-weight:500;font-size:11.8px}
+/* 已下载资源：按剧名分组，一行一部剧；点开看已下载集数 + 每条种子的详细规格 */
+.pts-hit-list{display:flex;flex-direction:column;gap:10px;margin-bottom:18px}
+.pts-hit{border:1px solid var(--line);border-radius:14px;background:var(--sur);overflow:hidden}
+.pts-hit-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:11px 14px;cursor:pointer;user-select:none}
+.pts-hit-row:hover{background:var(--sur2)}
+.pts-hit-caret{display:inline-block;width:12px;flex:none;color:var(--muted);font-size:11px;transition:.15s}
+.pts-hit.open .pts-hit-caret{transform:rotate(90deg)}
+.pts-hit-name{font-weight:700;font-size:13.4px;color:var(--on)}
+.pts-hit-meta{font-size:11.8px;color:var(--muted)}
+.pts-hit-body{display:none;border-top:1px solid var(--line);padding:11px 14px 13px;background:var(--sur2)}
+.pts-hit.open .pts-hit-body{display:block}
+.pts-hit-eps{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-bottom:10px;font-size:11.8px}
+.pts-hit-ep{min-width:24px;text-align:center;padding:1.5px 6px;border-radius:7px;background:var(--soft);color:var(--acc);font-size:11.4px;font-weight:650;border:1px solid rgba(139,92,246,.22)}
+.pts-hit .pts-tablewrap{margin-bottom:0;background:var(--sur)}
+.pts-hit-sub{display:block;font-size:11px;color:var(--muted);margin-top:2px}
 .pts-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(348px,1fr));gap:12px}
 .pts-group{grid-column:1/-1;display:flex;align-items:center;gap:9px;margin:6px 0 -4px;font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.2px}
 .pts-group::after{content:'';flex:1;height:1px;background:var(--line)}
@@ -1044,7 +1059,7 @@ export function mountUI(root, api, opts) {
   root.append(style);
 
   const state = {
-    options: null, subs: [], logs: [], hits: [],
+    options: null, subs: [], logs: [], hits: [], logDays: 3,
     result: null, selected: new Set(), probe: null,
     tab: searchOnly ? 'search' : 'subs', prefix: null,
     // 任务墙分区：active=订阅中，done=已完结（归档记录，不再补搜）
@@ -1218,6 +1233,7 @@ export function mountUI(root, api, opts) {
         state.subs = subs.items || [];
         state.logs = logs.logs || [];
         state.hits = logs.hits || [];
+        state.logDays = Number(logs.log_days) || 3;
       }
       renderAll();
     } catch (err) {
@@ -1251,6 +1267,7 @@ export function mountUI(root, api, opts) {
     if (logs) {
       state.logs = logs.logs || [];
       state.hits = logs.hits || [];
+      state.logDays = Number(logs.log_days) || 3;
     }
     renderSubs();
     if (!wallOnly) renderLogs();
@@ -3029,10 +3046,17 @@ export function mountUI(root, api, opts) {
       for (const item of state.result.items) {
         titles[item.key] = item.display_title || item.title;
         if (!state.selected.has(item.key)) continue;
-        // 带上 attrs：下完插件就记住这个站用的编码/分辨率，下次同站优先
+        // 带上 attrs：下完插件就记住这个站用的编码/分辨率，下次同站优先；
+        // 顺手把站点/集数/大小/规格/发布等也带上，已下载资源记录才详细
         chosenItems.push({
-          key: item.key, domain: item.domain || '', attrs: item.attrs || {},
-          title: item.display_title || item.title || '',
+          key: item.key, domain: item.domain || '', site: item.site || '',
+          attrs: item.attrs || {}, title: item.display_title || item.title || '',
+          original_title: item.original_title || '',
+          badges: item.badges || [],
+          size_gb: item.size_gb, pubdate: item.pubdate || '',
+          seeders: item.seeders, page_url: item.page_url || '',
+          episode: item.episode, episodes: item.episodes || [],
+          pack: !!item.pack, description: item.description || '',
         });
       }
       try {
@@ -3434,7 +3458,7 @@ export function mountUI(root, api, opts) {
 
   // -------------------------------------------------------------- 运行记录
   // 记录页的筛选用模块级变量记住，刷新数据后不会跳回「全部」
-  let logFilter = 'all';
+  let logFilter = 'hits';
   function shortTime(s) {
     const t = String(s || '');
     const m = t.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
@@ -3462,6 +3486,181 @@ export function mountUI(root, api, opts) {
     box.title = `提交 ${sent} 条到下载器，本轮搜索命中 ${found} 条`;
     return box;
   }
+
+  // ---- 已下载资源：按剧名归组，一行一部剧；点开看集数 1、2、3… 和每条种子的详细规格 ----
+  const hitOpen = new Set();
+  const HIT_GENERIC_SUB = ['手动下载', '远程直下', '订阅先手'];
+
+  function hitShowOf(h) {
+    const show = String((h && h.show) || '').trim();
+    if (show) return show;
+    const sub = String((h && h.sub) || '').trim();
+    if (sub && !HIT_GENERIC_SUB.includes(sub)) return sub;
+    const t = String((h && h.title) || '').trim();
+    if (!t) return '未命名';
+    const clean = t.replace(/\s*(?:第\s*\d+(?:\s*[-~～至]\s*\d+)?\s*[集话話]|S\d{1,2}E\d{1,4}|EP?\s*\d{1,4})(?![0-9]).*$/i, '').trim();
+    return clean || t;
+  }
+
+  function hitEpsOf(h) {
+    const out = [];
+    if (h && Array.isArray(h.episodes)) {
+      for (const x of h.episodes) {
+        const n = Number(x);
+        if (Number.isFinite(n) && n > 0) out.push(n);
+      }
+    }
+    if (!out.length && h && h.episode !== undefined && h.episode !== null && h.episode !== '') {
+      const n = Number(h.episode);
+      if (Number.isFinite(n) && n > 0) out.push(n);
+    }
+    if (!out.length && h) {
+      const hay = [h.title, h.original_title].filter(Boolean).join(' ');
+      const m = hay.match(/[sS]\d{1,2}[eE](\d{1,4})/) || hay.match(/第\s*(\d{1,4})\s*[集话話]/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > 0) out.push(n);
+      }
+    }
+    return Array.from(new Set(out)).sort((a, b) => a - b);
+  }
+
+  function hitEpText(h) {
+    const eps = hitEpsOf(h);
+    if (eps.length > 1) {
+      const contiguous = eps.every((n, i) => i === 0 || n === eps[i - 1] + 1);
+      if (contiguous) return `第 ${eps[0]} ~ ${eps[eps.length - 1]} 集（${eps.length} 集）`;
+      return `第 ${eps.slice(0, 12).join('、')}${eps.length > 12 ? '…' : ''} 集`;
+    }
+    if (eps.length === 1) return `第 ${eps[0]} 集`;
+    return h && h.pack ? '整季包' : '';
+  }
+
+  function hitResText(h) {
+    if (h && h.resolution) return String(h.resolution);
+    const sp = specOf(h || {});
+    return sp.res && sp.res !== '其它规格' ? sp.res : '';
+  }
+
+  function hitSizeText(h) {
+    const g = Number(h && h.size_gb);
+    if (!Number.isFinite(g) || g <= 0) return '';
+    if (g >= 1) return (Math.round(g * 100) / 100).toString().replace(/\.0+$/, '') + ' GB';
+    return Math.max(1, Math.round(g * 1024)) + ' MB';
+  }
+
+  function hitSpecText(h) {
+    const bits = [];
+    const push = (v) => {
+      const s = String(v || '').trim();
+      if (s && !bits.includes(s)) bits.push(s);
+    };
+    if (h && h.spec) {
+      for (const part of String(h.spec).split(' · ')) push(part);
+    } else {
+      const sp = specOf(h || {});
+      if (h && h.resolution) push(h.resolution);
+      else if (sp.res && sp.res !== '其它规格') push(sp.res);
+      if (sp.codec && sp.codec !== '其它编码') push(sp.codec);
+    }
+    const tone = toneOf(h || {});
+    if (tone && !/^(单 |未标注)/.test(tone)) push(tone);
+    for (const b of ((h && h.badges) || [])) {
+      const s = String(b || '').trim();
+      if (!s || /^(FREE|H&R|免费)$/i.test(s)) continue;
+      push(s);
+    }
+    return bits.join(' · ');
+  }
+
+  function renderHitsModule(p) {
+    const hits = state.hits || [];
+    if (!hits.length) {
+      p.append(el('div', 'pts-empty', '暂无已下载资源记录。订阅补搜或找资源提交下载后会记在这里。'));
+      return;
+    }
+    const groups = new Map();
+    for (const h of hits) {
+      const key = hitShowOf(h);
+      if (!groups.has(key)) {
+        groups.set(key, { key, name: key, hits: [], eps: new Set(), sites: new Set(), res: new Set() });
+      }
+      const g = groups.get(key);
+      g.hits.push(h);
+      for (const e of hitEpsOf(h)) g.eps.add(e);
+      if (h.site) g.sites.add(String(h.site));
+      const r = hitResText(h);
+      if (r) g.res.add(r);
+    }
+    const list = el('div', 'pts-hit-list');
+    for (const g of groups.values()) {
+      const open = hitOpen.has(g.key);
+      const box = el('div', 'pts-hit' + (open ? ' open' : ''));
+      const row = el('div', 'pts-hit-row');
+      row.setAttribute('role', 'button');
+      row.tabIndex = 0;
+      row.title = open ? '点击收起' : '点击展开已下载集数与每条资源的详细记录';
+      const eps = Array.from(g.eps).sort((a, b) => a - b);
+      row.append(el('span', 'pts-hit-caret', '▶'),
+        el('b', 'pts-hit-name', g.name),
+        el('span', 'pts-badge ok', eps.length ? `已下载 ${eps.length} 集` : `已下载 ${g.hits.length} 条`),
+        el('span', 'pts-hit-meta', `共 ${g.hits.length} 条记录`));
+      if (g.sites.size) row.append(el('span', 'pts-hit-meta', '站点：' + Array.from(g.sites).join(' / ')));
+      if (g.res.size) row.append(el('span', 'pts-hit-meta', '分辨率：' + Array.from(g.res).join(' / ')));
+      if (g.hits[0] && g.hits[0].at) row.append(el('span', 'pts-hit-meta', '最近 ' + shortTime(g.hits[0].at)));
+      const flip = () => {
+        if (hitOpen.has(g.key)) hitOpen.delete(g.key); else hitOpen.add(g.key);
+        renderLogs();
+      };
+      row.addEventListener('click', flip);
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); }
+      });
+      box.append(row);
+      if (open) {
+        const body = el('div', 'pts-hit-body');
+        const epWrap = el('div', 'pts-hit-eps');
+        epWrap.append(el('span', 'pts-muted', eps.length ? '已下载集数：' : '已下载记录：'));
+        if (eps.length) {
+          for (const n of eps) {
+            const chip = el('span', 'pts-hit-ep', String(n));
+            chip.title = `第 ${n} 集`;
+            epWrap.append(chip);
+          }
+        } else {
+          for (const h of g.hits) epWrap.append(el('span', 'pts-hit-ep', h.pack ? '全集' : '正片'));
+        }
+        body.append(epWrap);
+        body.append(table(['时间', '集数', '标题', '站点', '分辨率', '规格', '大小', '下载器'],
+          g.hits.map((h) => {
+            const tAt = el('span', 'pts-lg-time', shortTime(h.at));
+            tAt.title = h.at || '';
+            const tTitle = el('span', 'pts-lg-msg', h.title || '');
+            tTitle.style.maxWidth = '360px';
+            const tips = [h.title || ''];
+            if (h.original_title && h.original_title !== h.title) tips.push(h.original_title);
+            if (h.pubdate) tips.push('种子发布：' + h.pubdate);
+            if (h.description) tips.push(h.description);
+            if (h.page_url) tips.push(h.page_url);
+            tTitle.title = tips.filter(Boolean).join('\n');
+            return [
+              tAt,
+              hitEpText(h),
+              tTitle,
+              h.site || h.domain || '',
+              hitResText(h),
+              hitSpecText(h),
+              hitSizeText(h),
+              h.downloader || '',
+            ];
+          })));
+        box.append(body);
+      }
+      list.append(box);
+    }
+    p.append(list);
+  }
+
   function renderLogs() {
     const p = panels.logs;
     p.innerHTML = '';
@@ -3533,11 +3732,13 @@ export function mountUI(root, api, opts) {
     defBody.append(defBar);
     p.append(defSec);
 
-    // 只看关心的那几条：有下载的 / 出错的，常态「没什么事」的记录一眼扫过就行
+    // 顶上按模块分：已下载资源单独一栏放最前面（和「有下载」并排）；
+    // 其余是执行记录筛选，执行记录只留最近 N 天，超时自动清掉。
     const logs = state.logs || [];
     const nHit = logs.filter((l) => Number(l.submitted || 0) > 0).length;
     const nErr = logs.filter((l) => l.status === 'error').length;
     const seg = segmented([
+      { value: 'hits', label: `已下载资源 ${state.hits.length}` },
       { value: 'all', label: `全部 ${logs.length}` },
       { value: 'hit', label: `有下载 ${nHit}` },
       { value: 'err', label: `出错 ${nErr}` },
@@ -3546,7 +3747,18 @@ export function mountUI(root, api, opts) {
     lgbar.append(seg.node);
     p.append(lgbar);
 
-    p.append(sectionTitle('执行记录'));
+    if (logFilter === 'hits') {
+      const hTitle = sectionTitle('已下载资源');
+      hTitle.append(el('span', 'pts-muted', '按剧名一行一部，点一下展开集数和详细记录'));
+      p.append(hTitle);
+      renderHitsModule(p);
+      return;
+    }
+
+    const lgTitle = sectionTitle('执行记录');
+    lgTitle.append(el('span', 'pts-muted',
+      `只保留最近 ${state.logDays || 3} 天，超时自动清理；已下载资源单独保存`));
+    p.append(lgTitle);
     const shown = logs.filter((l) => {
       if (logFilter === 'hit') return Number(l.submitted || 0) > 0;
       if (logFilter === 'err') return l.status === 'error';
@@ -3555,7 +3767,7 @@ export function mountUI(root, api, opts) {
     if (!shown.length) {
       p.append(el('div', 'pts-empty', logs.length
         ? '这个筛选下没有记录，换「全部」看看。'
-        : '还没有执行记录。创建订阅并启用后，到点执行会在这里留痕。'));
+        : '最近没有执行记录。创建订阅并启用后，到点执行会在这里留痕。'));
     } else {
       p.append(table(['时间', '订阅', '状态', '目标', '分辨率', '站点', '提交', '结果'],
         shown.map((l) => {
@@ -3574,28 +3786,6 @@ export function mountUI(root, api, opts) {
             l.site || '',
             hitCell(l),
             tMsg,
-          ];
-        })));
-    }
-
-    p.append(sectionTitle('已下载资源'));
-    if (!state.hits.length) {
-      p.append(el('div', 'pts-empty', '暂无已下载资源记录'));
-    } else {
-      p.append(table(['时间', '标题', '站点', '分辨率', '集数', '下载器', '来源'],
-        state.hits.slice(0, 80).map((h) => {
-          const tAt = el('span', 'pts-lg-time', shortTime(h.at));
-          tAt.title = h.at || '';
-          const tTitle = el('span', 'pts-lg-msg', h.title || '');
-          if (h.title) tTitle.title = h.title;
-          return [
-            tAt,
-            tTitle,
-            h.site || '',
-            h.resolution || '',
-            h.episode ? '第 ' + h.episode + ' 集' : '',
-            h.downloader || '',
-            h.sub || '',
           ];
         })));
     }
