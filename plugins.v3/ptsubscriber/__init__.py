@@ -10,7 +10,7 @@ import json
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from fastapi import Body
 
@@ -43,6 +43,7 @@ from .meta import library_movie as meta_library_movie
 from .meta import transferred_eps as meta_transferred_eps
 from .meta import downloaded_eps as meta_downloaded_eps
 from .models import (
+    episode_coverage,
     episode_scope,
     next_episode,
     parse_episode,
@@ -324,7 +325,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.78"
+    plugin_version = "1.10.79"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -703,8 +704,20 @@ class PtSubscriber(_PluginBase):
 
     def _gap_run(self, sid: str) -> None:
         sub = self.store.get_sub(sid)
-        if not sub or not sub.get("archived") or not sub.get("enabled") or not self._gap_eps(sub):
+        if not sub or not sub.get("enabled"):
             self._remove_gap_job(sid)
+            return
+        # 归档的、或已播完但还没归档（区间还缺集）的都走补缺：
+        # 缺口直接按区间里从没下过的集算，不依赖节目表逐集等。
+        gaps = (self._gap_eps(sub)
+                if (sub.get("archived") or self._season_finished(sub)) else [])
+        if not gaps:
+            self._remove_gap_job(sid)
+            # 缺口都下过了，顺手归档（区间全下过 + TMDB 已播完才生效，不满足会原样返回）
+            try:
+                self._maybe_archive(sub)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[{self.plugin_name}] 补缺完成归档检查跳过：{type(exc).__name__}: {exc}")
             return
         ok, why = self._downloader_ready(sub)
         if not ok:
@@ -791,6 +804,11 @@ class PtSubscriber(_PluginBase):
                 if self._gap_eps(sub):
                     self._add_gap_job(sub)
                 continue
+            # 已播完但区间还缺集（未归档）：除了原计划，另挂「完结补缺」低频任务，
+            # 站内一出种下一轮就自动补上，不用干等第二天/下一次计划时间。
+            if ((sub.get("kind") or "series") != "movie"
+                    and self._season_finished(sub) and self._gap_eps(sub)):
+                self._add_gap_job(sub)
             try:
                 trigger = build_trigger(sub, TZ)
                 job = self._scheduler.add_job(
@@ -1221,8 +1239,8 @@ class PtSubscriber(_PluginBase):
     FIX_FRESH_DAYS = 7     # 只盯最近 7 天的提交，老账不再翻
     FIX_MAX_TRIES = transferfix.MAX_FIX_TRIES
     FIX_MAX_PER_RUN = 2    # 一轮最多重整 2 条：一口气硬链 10 部会把 NAS IO 打满
-    GAP_INTERVAL_MINUTES = 30  # 「已完结」但还缺集：每 30 分钟补一轮，补完就撤掉任务
-    GAP_MAX_PER_RUN = 6        # 一轮最多补 6 集，避免一次甩 34 个种子给下载器
+    GAP_INTERVAL_MINUTES = 15  # 「已完结」但还缺集：每 15 分钟查一轮，补完就撤掉任务
+    GAP_MAX_PER_RUN = 500      # 已播完的缺集一次全选提交（不再每轮只补 6 集），留个安全上限
     SUB_BG_WATCH_SECONDS = 250  # 「立即执行」后台轮次超过这个秒数还没结束 = 卡住，补发一条通知
     FALLBACK_NOTIFY_HOURS = 6  # 「站点只有 4K，要不要替代」同一订阅最多 6 小时推一次
 
@@ -1528,8 +1546,7 @@ class PtSubscriber(_PluginBase):
             return
         # 已完结归档：不再追更守候，但区间里还有真实缺口时仍按低频补齐。
         # 「看完删了别自己下回来」不受影响：delivered_eps 只增不减，删过的集不算缺口。
-        gap_eps = self._gap_eps(sub) if sub.get("archived") else []
-        if sub.get("archived") and not gap_eps:
+        if sub.get("archived") and not self._gap_eps(sub):
             return
         domains = sub.get("site_ids") or []
         keyword = search_keyword(sub)
@@ -1546,14 +1563,21 @@ class PtSubscriber(_PluginBase):
                 sub = self.store.get_sub(sid) or sub
             except Exception as exc:  # noqa: BLE001 - 媒体库/历史读不到不影响补搜
                 logger.debug(f"[{self.plugin_name}] 补搜前读媒体库/转移历史失败：{type(exc).__name__}: {exc}")
+        # 已播完（含已归档）的订阅：缺口直接按「区间里从没下过的集」算，
+        # 不看节目表逐集等——完结了还有没下完的，能补的集这轮一次全选提交。
+        season_done = self._season_finished(sub, reason)
+        gap_eps = (self._gap_eps(sub)
+                   if (not is_movie and (sub.get("archived") or season_done)) else [])
         # 填了集数区间就按集补（追更场景）；没填就一次把命中的都收下来（补老剧）
-        one_by_one = (not is_movie) and bool(sub.get("ep_start") or sub.get("ep_end"))
+        one_by_one = (not is_movie) and (
+            bool(sub.get("ep_start") or sub.get("ep_end")) or bool(gap_eps))
         # 同一天连播两集（或关机几天积了几集）不能只盯水位 +1，否则一轮只下一集、
         # 剩下的靠 2 分钟接力一轮一轮排队。这里先把「节目表确认播过、台账还没下」的集
         # 一次拿全，一轮全提交；节目表查不到时退回单集水位，行为和以前一致。
         targets: List[int] = self._pending_episodes(sub, self._now_dt()) if one_by_one else []
         if gap_eps:
-            # 完结补缺：不看节目表守候，直接把区间里没下过的集排成一队，一轮限量补
+            # 完结补缺：区间里没下过的集全部排进这一轮，站内已出的种一次全提交
+            # （以前每轮最多只补 6 集、还要等 30 分钟一轮，16 集要拖一个多小时）。
             targets = gap_eps[:self.GAP_MAX_PER_RUN]
             one_by_one = True
         elif one_by_one and not targets:
@@ -1623,6 +1647,13 @@ class PtSubscriber(_PluginBase):
             if not is_movie:
                 self._merge_site_browse(result, domains, keyword,
                                         max(self._max_results, 120))
+                # 站内明明有资源却总是不下：浏览直搜默认只取前 120 条，多版本剧集
+                # （1080p / 4K HDR / 4K DV…）会把更早的集挤到上限之后。目标里有比
+                # 「结果里最新集」更早的缺集时，把上限拉大再翻一遍，把缺的集捞回来。
+                if (one_by_one and targets
+                        and self._targets_in_truncated_tail(result["items"], sub, targets)):
+                    self._merge_site_browse(result, domains, keyword,
+                                            max(self._max_results, 800))
             # 优先 1、替代 2：主规则 0 命中时依次用替代规则再筛一遍。
             # 规格仍是硬要求——替代规则必须用户自己配（例如主 1080p / 替代 4K），
             # 插件绝不擅自放宽。这样「老是在等待」时记录里能看出卡在哪一层。
@@ -1732,8 +1763,14 @@ class PtSubscriber(_PluginBase):
                 if seen:
                     head = "、".join(str(e) for e in seen[:12]) + ("…" if len(seen) > 12 else "")
                     want = f"第 {target_text} 集" if targets else "目标集"
-                    if any(x in seen for x in targets):
-                        seen_note = f"；站点已搜到第 {head} 集，{want}有资源但被规则/去重挡掉了"
+                    # 只把「真的出现在搜到的结果里」的目标集说成被规则/去重挡掉；
+                    # 目标集压根没搜到时别乱说，免得和「站点搜到 12 集以后」自相矛盾。
+                    hit = sorted({int(x) for x in (targets or []) if int(x) in seen})
+                    if hit:
+                        hit_text = ("、".join(str(e) for e in hit[:12])
+                                    + ("…" if len(hit) > 12 else ""))
+                        seen_note = (f"；站点搜到第 {hit_text} 集但被规则/去重挡掉了"
+                                     f"（本次共搜到第 {head} 集）")
                     else:
                         seen_note = f"；站点只搜到第 {head} 集，没有{want}"
                 # 搜到资源却被规则挡掉：写清「几条、什么规格」，别让用户以为站点没资源。
@@ -1780,6 +1817,10 @@ class PtSubscriber(_PluginBase):
                     seen_note += "；媒体库已有单集，本轮只补缺集、不下整季包"
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
+                # 已播完却还缺集：挂上「完结补缺」低频任务，站内一出种下一轮自动补，
+                # 不用等第二天的计划时间。
+                if not is_movie and targets and self._season_finished(sub, reason):
+                    self._add_gap_job(sub)
                 self._finish(sub, entry)
                 # 主规则没命中但站点有别的规格：单独推一条「要不要用 4K 替代」的告知，
                 # 限频 6 小时一条，避免每 10 分钟守候轮次刷屏。
@@ -1934,10 +1975,19 @@ class PtSubscriber(_PluginBase):
                     cur = self.store.get_sub(sid) or cur
                     self._reschedule_sub_job(sid)
                     entry["time_calibrated"] = f"{old_time} → {new_time}"
-                # 这一轮下完后再看还剩哪些「已播没下」：同一天连播两集、或积压几集时，
-                # 常常是其中一集站点还没出种，剩下的隔 2 分钟自动再补一轮。
-                left = self._pending_episodes(cur, self._now_dt()) if one_by_one else []
+                # 这一轮下完后再看还剩哪些没下到：已播完的按区间缺口算（不依赖节目表），
+                # 追更中的按「已播未下」算。剩下的多半是站点还没出种，稍后自动再补。
+                if one_by_one and not is_movie and (
+                        cur.get("archived") or self._season_finished(cur, reason)):
+                    left = self._gap_eps(cur)
+                else:
+                    left = self._pending_episodes(cur, self._now_dt()) if one_by_one else []
                 nxt = next_episode(cur) if not is_movie else None
+                # 已播完却还有缺集：补缺任务一直在，站内一出种 15 分钟内自动补上，
+                # 不用再等第二天的计划时间。
+                if left and not is_movie and (
+                        cur.get("archived") or self._season_finished(cur, reason)):
+                    self._add_gap_job(cur)
                 # 补跑触发的那一轮（reason 非空）自带接力，这里不重复排，避免两个 job 抢同一集。
                 chained = False
                 if one_by_one and left and not reason and not force:
@@ -3100,6 +3150,41 @@ class PtSubscriber(_PluginBase):
             self.store.set_archived(sid, False)
             self._rebuild_jobs()
         return {"ok": True, "message": "已清空补搜进度"}
+
+    @staticmethod
+    def _seen_eps(items: list[dict], sub: dict) -> set[int]:
+        """结果里能认出来的集号（整季包按覆盖集数展开）。"""
+        seen: set[int] = set()
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            text = f"{it.get('title') or ''} {it.get('description') or ''}"
+            pack, covered = episode_coverage(
+                text, sub.get("ep_start"), sub.get("ep_end"), sub.get("total_eps"))
+            if pack and covered:
+                seen.update(int(x) for x in covered)
+                continue
+            ep = parse_episode(text)
+            if ep:
+                seen.add(int(ep))
+        return seen
+
+    @classmethod
+    def _targets_in_truncated_tail(cls, items: list[dict], sub: dict,
+                                   targets: Iterable[int]) -> bool:
+        """待补集里是否有「比结果中最大集号更早、却没出现」的集。
+
+        站点搜索按新到旧排，多版本剧集几百条时浏览只取前一批，更早的集会被
+        条数上限截断；这种缺口要扩大翻页上限才能捞到。最新一集还没出种时
+        （缺集号 > 已搜到的最大集号）不算截断，不深挖。
+        """
+        seen = cls._seen_eps(items, sub)
+        if not seen:
+            return False
+        missing = [int(ep) for ep in (targets or []) if int(ep) not in seen]
+        if not missing:
+            return False
+        return min(missing) < max(seen)
 
     def _merge_site_browse(self, result: dict, domains: list[str],
                            keyword: str, limit: int) -> int:

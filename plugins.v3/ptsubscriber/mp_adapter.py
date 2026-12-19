@@ -493,9 +493,18 @@ class MPBridge:
             return {"items": items, "raw": raw_by_key, "errors": errors}
 
         chain = TorrentsChain()
-        deadline = time.monotonic() + 90
+        # 翻页上限和总时限跟 limit 走：默认 500 条要翻二十多页。以前固定 10 页 /
+        # 90 秒，多版本剧集（1080p / 4K HDR / 4K DV 各一条）几百条就把更早的集挤到
+        # 上限之外——实测《古乐风华录》只翻到第 12 集以后，站内明明有第 1~11 集
+        # 的 1080p 却永远进不了候选、一直「还没更新」。
+        try:
+            want = max(1, int(limit))
+        except (TypeError, ValueError):
+            want = 500
+        max_pages = max(10, min(80, want // 10 + 5))
+        deadline = time.monotonic() + max(90.0, min(240.0, want * 0.3))
         for dom, name in domains:
-            for page in range(10):
+            for page in range(max_pages):
                 if len(items) >= limit or time.monotonic() > deadline:
                     break
                 try:
