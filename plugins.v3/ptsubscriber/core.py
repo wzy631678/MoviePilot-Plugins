@@ -1105,6 +1105,10 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
     # （0 命中也算）且另一规格覆盖明显更多，就先切过去下能下的，缺口只在
     # 通知里说明，不再拦着不下。主规格还有相当覆盖（如 7/12）时维持原样，
     # 避免为了多几集把整季混成好几种规格。
+    # 主规格一条都没种（main_cov 为空）时，用户明确要求「有资源就先下、不要苦等」：
+    # 另一规格哪怕只有几集也先切过去下，缺集是站点本身没有，继续在通知里说明。
+    # 主规格还有相当覆盖时仍守着它，避免为多几集把整季混成两种规格。
+    main_empty = not main_cov
     main_thin = len(main_cov) * 2 < len(wanted)
     plans: list[dict] = []
     for spec in SEASON_SWITCH_SPECS:
@@ -1115,8 +1119,9 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
             continue
         missing = wanted - cov
         if len(missing) > limit:
-            # 只在主规格薄、另一规格确实更全时才放宽；否则仍守候主规格
-            if not (main_thin and len(cov) >= max(2, len(wanted) // 2)):
+            # 放宽条件：主规格完全没种，或主规格薄且另一规格明显更多（含原来的一半门槛）。
+            # 两种都属「主规则其实下不到东西」，不该让另一规格的现有资源陪着一起等。
+            if not (main_empty or (main_thin and len(cov) >= max(2, len(wanted) // 2))):
                 continue
         plans.append({"spec": spec, "covered": cov, "missing": missing,
                       "rows": [r for r in all_rows if candidate_spec(r) == spec]})

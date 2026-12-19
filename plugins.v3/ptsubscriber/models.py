@@ -424,7 +424,20 @@ def match_title(
     同一天连播两集时传 [2, 3]，一轮就能把两集都挑出来，不用等两轮。
     """
     low = (title or "").lower()
+    # 中文剧名 vs 英文原名：很多站点用中文名能搜到，但种子标题只写英文原名
+    # （如订阅「古乐风华录」→ 站点返回 "The Melody of Love S01E26 2160p"）。
+    # MP 导入时把剧名放进 include，若硬性要求中文词出现在纯英文标题里，
+    # 整季几十条种子会被判「关键词/集数不符」，all_rows 为空，规格变通和
+    # 跨站点救助全都拿不到候选，出现「站点明明有资源却一条不下」。
+    # 规则：纯中文包含词 + 标题完全无 CJK 时跳过该词（站点搜索已保证相关性）；
+    # 标题有中文、或包含词是英文/数字时照旧严格校验，不误伤真正的关键词过滤。
+    title_has_cjk = bool(re.search(r"[\u4e00-\u9fff]", title or ""))
     for word in split_words(include_words):
+        if not word:
+            continue
+        word_is_cjk = bool(re.search(r"[\u4e00-\u9fff]", word))
+        if word_is_cjk and not title_has_cjk:
+            continue
         if word not in low:
             return False, None
     for word in split_words(exclude_words):

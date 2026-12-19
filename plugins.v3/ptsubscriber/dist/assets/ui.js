@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.25';
+const UI_VERSION = '1.5.26';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2753,6 +2753,29 @@ export function mountUI(root, api, opts) {
     const picker = sitePicker(sites, chosen);
     pickerWrap.append(picker.node);
     card.append(pickerWrap);
+
+    // 资源规则：和订阅页同一套，填了就按它过滤/标注「符合规则」，不填就是不限。
+    // 找资源也能临时按 1080p / H.265 / WEB-DL 挑，不必先建订阅。
+    const ruleOpts = state.options.rule_options || {};
+    const ruleSec = document.createElement('details');
+    ruleSec.className = 'pts-sec pts-fold';
+    const ruleSum = document.createElement('summary');
+    ruleSum.className = 'pts-sec-h';
+    ruleSum.append(el('h4', '', '资源规则'), el('span', 'pts-muted', '可选 · 按分辨率/编码/来源筛选，不填就是不限'));
+    ruleSec.append(ruleSum);
+    const ruleBody = el('div', 'pts-fold-body');
+    ruleSec.append(ruleBody);
+    ruleBody.append(el('div', 'pts-sec-desc', '不同类别同时满足，同一类别内任选其一；只影响这里的筛选和排序，不改任何订阅'));
+    const searchChips = {};
+    for (const key of ['resolutions', 'codecs', 'sources']) {
+      const row = el('div', 'pts-f');
+      row.style.marginBottom = '10px';
+      row.append(el('span', '', { resolutions: '分辨率', codecs: '编码', sources: '来源' }[key]));
+      searchChips[key] = chipGroup(ruleOpts[key] || [], [], null);
+      row.append(searchChips[key].node);
+      ruleBody.append(row);
+    }
+    card.append(ruleSec);
     p.append(card);
 
     const actionBar = el('div', 'pts-bar');
@@ -2770,8 +2793,14 @@ export function mountUI(root, api, opts) {
           title: mk.meta_title || '', year: mk.year || '', kind: mk.kind,
           is_anim: mk.is_anim, total_eps: mk.total_eps,
         } : null;
+        const searchRules = {};
+        for (const key of ['resolutions', 'codecs', 'sources']) {
+          const picked = searchChips[key].get();
+          if (picked.length) searchRules[key] = picked;
+        }
         const r = await call('POST', 'search', {
           keyword: fKeyword.value.trim(), domains, preview: true,
+          rules: Object.keys(searchRules).length ? searchRules : null,
         });
         if (!r.ok) { status.textContent = r.message || '搜索失败'; return; }
         state.result = r;
