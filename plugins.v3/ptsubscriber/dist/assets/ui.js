@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.30';
+const UI_VERSION = '1.5.31';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -974,7 +974,7 @@ export function mountUI(root, api, opts) {
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
     onlyMatch: false,     // 找资源页：只显示真正对得上认准作品的那些
     resultSort: 'ep_desc', // 找资源页：默认最新集在前，一集一集排
-    resultGroup: 'spec',  // 找资源页：默认按整季包/分集 → 分辨率 → 编码分层
+    resultGroup: 'spec',  // 找资源页：默认全集一类 + 分辨率×编码一栏一栏
   };
   let activeOverlay = null;
 
@@ -2205,7 +2205,7 @@ export function mountUI(root, api, opts) {
     sec2.className = 'pts-sec pts-fold';
     const sum2 = document.createElement('summary');
     sum2.className = 'pts-sec-h';
-    sum2.append(el('h4', '', '资源规则'), el('span', 'pts-muted', '可选 · 不填就是不限，一般不用动'));
+    sum2.append(el('h4', '', '资源规则'), el('span', 'pts-muted', '已按固定设置带出 · 点开可给这一条单独改'));
     sec2.append(sum2);
     const foldBody = el('div', 'pts-fold-body');
     sec2.append(foldBody);
@@ -2213,7 +2213,7 @@ export function mountUI(root, api, opts) {
     // 与「找资源」「固定设置」共用同一套控件：后端新增维度这里自动出现
     const ruleCtl = ruleControls(opts, rules, sync);
     foldBody.append(ruleCtl.node);
-    if (!ruleCtl.isEmpty()) sec2.open = true;
+    // 固定设置已带出默认规则，就不再自动展开占版面；要改这一条自己点开
     mainCol.append(sec2);
 
     // ③ 执行时间（原「执行计划」）：默认跟着 TMDB 推荐时间走，也可切成自定义每天/每周
@@ -2894,7 +2894,7 @@ export function mountUI(root, api, opts) {
     ruleSec.className = 'pts-sec pts-fold';
     const ruleSum = document.createElement('summary');
     ruleSum.className = 'pts-sec-h';
-    ruleSum.append(el('h4', '', '资源规则'), el('span', 'pts-muted', '可选 · 按分辨率/编码/来源筛选，不填就是不限'));
+    ruleSum.append(el('h4', '', '资源规则'), el('span', 'pts-muted', '已按固定设置带出 · 点开可临时改，不填就是不限'));
     ruleSec.append(ruleSum);
     const ruleBody = el('div', 'pts-fold-body');
     ruleSec.append(ruleBody);
@@ -2903,7 +2903,7 @@ export function mountUI(root, api, opts) {
     const searchRuleCtl = ruleControls(
       ruleOpts, effectiveRules((state.options.defaults || {}).rules || {}), null);
     ruleBody.append(searchRuleCtl.node);
-    if (!searchRuleCtl.isEmpty()) ruleSec.open = true;
+    // 固定设置里已经设好默认规则，找资源页也不自动展开这一大块，不占版面
     card.append(ruleSec);
     p.append(card);
 
@@ -3154,45 +3154,56 @@ export function mountUI(root, api, opts) {
           for (const item of bucket) addCard(item);
         });
       } else {
-        // 默认分类：整季包 / 分集（写明第几集到第几集）→ 1080p / 4K → H.265 / H.264。
-        // 分桶只做归类，组内顺序仍是上面排好的「认准作品 → 符合规则 → 所选排序」。
-        const shapes = { pack: [], ep: [], other: [] };
-        for (const it of items) shapes[shapeOf(it)].push(it);
-        for (const shape of ['pack', 'ep', 'other']) {
-          const rows = shapes[shape];
-          if (!rows.length) continue;
-          const label = shape === 'pack' ? `整季包 · ${epRange(rows) || '合集'}`
-            : shape === 'ep' ? `分集 · ${epRange(rows)}` : '其它资源';
-          addHead(`${label} · ${rows.length} 条`, shape === 'pack' ? 'ok' : 'dim');
-          const byRes = new Map();
-          for (const it of rows) {
-            const s = specOf(it);
-            if (!byRes.has(s.res)) byRes.set(s.res, []);
-            byRes.get(s.res).push(it);
-          }
-          for (const res of RES_ORDER) {
-            const rrows = byRes.get(res) || [];
-            if (!rrows.length) continue;
-            const byCodec = new Map();
-            for (const it of rrows) {
-              const s = specOf(it);
-              if (!byCodec.has(s.codec)) byCodec.set(s.codec, []);
-              byCodec.get(s.codec).push(it);
-            }
-            // 这个分辨率下只有一种编码时，合并进一行，免得一屏全是标题
-            if (byCodec.size === 1) {
-              addHead(`${res} · ${byCodec.keys().next().value} · ${rrows.length} 条`, 'sub');
-              for (const item of rrows) addCard(item);
-              continue;
-            }
-            addHead(`${res} · ${rrows.length} 条`, 'sub');
-            for (const codec of CODEC_ORDER) {
-              const crows = byCodec.get(codec) || [];
-              if (!crows.length) continue;
-              addHead(`${codec} · ${crows.length} 条`, 'sub2');
-              for (const item of crows) addCard(item);
-            }
-          }
+        // 默认分类：全集（整季包）单独一类在最上面，下面按「分辨率 + 编码」
+        // 一栏一栏显示（1080p·H.265 / 4K·H.265 / 1080p·H.264 …）。
+        // 分桶只归类、不二次排序，栏内沿用上面全局排好的顺序：
+        // 符合规则在前 → 所选排序（默认最新集在前 40-39-38）→ 认准作品 → 原顺序。
+        const packs = [], singles = [], others = [];
+        for (const it of items) {
+          const shape = shapeOf(it);
+          if (shape === 'pack') packs.push(it);
+          else if (shape === 'ep') singles.push(it);
+          else others.push(it);
+        }
+        if (packs.length) {
+          addHead(`全集 · ${epRange(packs) || '整季包'} · ${packs.length} 条`, 'ok');
+          for (const item of packs) addCard(item);
+        }
+        // 规格栏按「编码 → 分辨率」组合，栏里写明分集第几集到第几集
+        const lanes = new Map();
+        for (const it of singles) {
+          const s = specOf(it);
+          const k = s.codec + '|' + s.res;
+          if (!lanes.has(k)) lanes.set(k, { codec: s.codec, res: s.res, rows: [] });
+          lanes.get(k).rows.push(it);
+        }
+        const laneList = Array.from(lanes.values());
+        // 有符合规则的栏排前面，纯不符合规则的栏自然沉到最下面
+        laneList.sort((a, b) => {
+          const ap = a.rows.some((it) => !it.reason) ? 0 : 1;
+          const bp = b.rows.some((it) => !it.reason) ? 0 : 1;
+          return (ap - bp)
+            || (CODEC_ORDER.indexOf(a.codec) - CODEC_ORDER.indexOf(b.codec))
+            || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res));
+        });
+        for (const lane of laneList) {
+          // 栏内严格按「符合规则在前 → 所选排序（默认集数倒序 40-39-38）」重排，
+          // 不让「认准作品等级」插到集数前面打乱一集一集的顺序
+          const ordered = lane.rows
+            .map((it, idx) => ({ it, idx }))
+            .sort((a, b) => ((a.it.reason ? 1 : 0) - (b.it.reason ? 1 : 0))
+              || sortCmp(a, b)
+              || (rankOf(a.it) - rankOf(b.it))
+              || (a.idx - b.idx))
+            .map((x) => x.it);
+          const range = epRange(ordered);
+          addHead(`${lane.res} · ${lane.codec}${range ? ' · 分集 ' + range : ''}`
+            + ` · ${ordered.length} 条`, 'sub');
+          for (const item of ordered) addCard(item);
+        }
+        if (others.length) {
+          addHead(`其它结果 · ${others.length} 条`, 'dim');
+          for (const item of others) addCard(item);
         }
       }
       resultBox.append(grid);
@@ -3203,7 +3214,8 @@ export function mountUI(root, api, opts) {
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = state.selected.has(item.key);
-      cb.disabled = !!item.reason;
+      // 规则不符的也允许勾：手动挑资源时照样能下，只是红字写明原因、
+      // 且排在同一栏的后面 / 不符合规格的栏沉到最下面。
       cb.addEventListener('change', () => cb.checked
         ? state.selected.add(item.key) : state.selected.delete(item.key));
       const main = el('div', 'pts-main');
