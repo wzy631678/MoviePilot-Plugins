@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.33';
+const UI_VERSION = '1.5.34';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -437,8 +437,29 @@ function singleEpIn(item) {
   return m ? parseInt(m[1], 10) : 0;
 }
 
-// 一条资源对应第几集：单集用 episode，整季包用 episodes 里最大的集号。
-// 认不出集数的返回 0，排序时统一沉到最后，不插队。
+// 集数范围：第19-20集 / 19-20集 / E01-E12 / S01E01-S01E12 / 1~30集。
+// 站点常把几集合在一起发（「第19-20集」「全30集」），后端 parse_episode 认不出
+// 单集号，前端必须能从描述文本兜底，否则整批资源全落进「其它结果」栏、排序也失效。
+function rangeEpIn(item) {
+  const hay = [item.title, item.display_title, item.original_title,
+    item.display_subtitle, item.description].filter(Boolean).join(' ');
+  const m = hay.match(/[sS]\d{1,2}[eE](\d{1,4})\s*[-~～至]\s*(?:[sS]\d{1,2}[eE])?(\d{1,4})(?!\d)/)
+    || hay.match(/[eE][pP]?(\d{1,4})\s*[-~～至]\s*[eE]?[pP]?(\d{1,4})(?!\d)/i)
+    || hay.match(/第?\s*(\d{1,4})\s*[-~～至]\s*(\d{1,4})\s*[集话話]/);
+  if (!m) return [0, 0];
+  const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return [0, 0];
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
+function textHay(it) {
+  return [it && it.title, it && it.display_title, it && it.original_title,
+    it && it.display_subtitle, it && it.description,
+    ((it && it.badges) || []).join(' ')].filter(Boolean).join(' ');
+}
+
+// 一条资源对应第几集：结构化字段优先，其次单集文本，再其次范围型取最大集号，
+// 最后「全30集」用标称总集数兜底。认不出的返回 0，排序时沉到最后。
 function epOf(it) {
   const e = Number(it && it.episode);
   if (Number.isFinite(e) && e > 0) return e;
@@ -447,13 +468,21 @@ function epOf(it) {
     const nums = list.map(Number).filter((n) => Number.isFinite(n) && n > 0);
     if (nums.length) return Math.max.apply(null, nums);
   }
-  return 0;
+  const single = singleEpIn(it);
+  if (single) return single;
+  const range = rangeEpIn(it);
+  if (range[1]) return range[1];
+  return epsIn(it) || 0;
 }
 
-// 资源形态：整季包 / 分集 / 认不出集数。分集按「第几集到第几集」归类，
-// 不再用「集数对不上」这种含糊说法。
+// 资源形态：整季包 / 分集 / 认不出集数。
+// 「全30集 / 30集全 / 更新至30集 / 全集 / 整季包 / Season Pack」都算全集，
+// 单独一类恒在最前；「第19-20集」这种小合集按分集处理，用最大集号参与排序。
 function shapeOf(it) {
   if (it.pack || (Array.isArray(it.episodes) && it.episodes.length > 1)) return 'pack';
+  if (epsIn(it)) return 'pack';
+  if (/全集|整季包|合集|complete|full[\s._-]*season|season[\s._-]*pack|boxset|box[\s._-]*set/i
+    .test(textHay(it))) return 'pack';
   return epOf(it) ? 'ep' : 'other';
 }
 
@@ -462,10 +491,26 @@ function epRange(rows) {
   const nums = [];
   let packOnly = rows.length > 0;
   for (const it of rows) {
-    if (shapeOf(it) === 'pack' && Array.isArray(it.episodes) && it.episodes.length) {
-      for (const e of it.episodes) {
-        const n = Number(e);
-        if (Number.isFinite(n) && n > 0) nums.push(n);
+    if (shapeOf(it) === 'pack') {
+      const list = it.episodes;
+      if (Array.isArray(list) && list.length) {
+        for (const e of list) {
+          const n = Number(e);
+          if (Number.isFinite(n) && n > 0) nums.push(n);
+        }
+        continue;
+      }
+      // 后端没解析出 episodes 时，从「1~30集 / 全30集」文本补出覆盖范围
+      const r = rangeEpIn(it);
+      const total = epsIn(it);
+      if (r[0] && r[1] && r[1] - r[0] <= 500) {
+        for (let n = r[0]; n <= r[1]; n++) nums.push(n);
+      } else if (total && total <= 500) {
+        for (let n = 1; n <= total; n++) nums.push(n);
+      } else {
+        packOnly = false;
+        const n = epOf(it);
+        if (n) nums.push(n);
       }
     } else {
       packOnly = false;
@@ -3167,9 +3212,12 @@ export function mountUI(root, api, opts) {
         }
         return 0; // default：保留站点规则/做种数排过的原始顺序
       };
+      // 全集（整季包）永远单独在最前面，不受认准作品等级 / 符合规则 / 排序方式影响；
+      // 其余仍是「认准作品 → 符合规则在前 → 所选排序（默认最新集在前）→ 原顺序」。
       let items = state.result.items
         .map((it, idx) => ({ it, idx }))
-        .sort((a, b) => (rankOf(a.it) - rankOf(b.it))
+        .sort((a, b) => ((shapeOf(b.it) === 'pack' ? 1 : 0) - (shapeOf(a.it) === 'pack' ? 1 : 0))
+          || (rankOf(a.it) - rankOf(b.it))
           || ((a.it.reason ? 1 : 0) - (b.it.reason ? 1 : 0))
           || sortCmp(a, b)
           || (a.idx - b.idx))
@@ -3268,8 +3316,17 @@ export function mountUI(root, api, opts) {
           else others.push(it);
         }
         if (packs.length) {
-          addHead(`全集 · ${epRange(packs) || '整季包'} · ${packs.length} 条`, 'ok', packs);
-          for (const item of packs) addCard(item);
+          // 全集栏内也按「符合规则在前 → 最新集在前」排，和分集栏口径一致
+          const orderedPacks = packs
+            .map((it, idx) => ({ it, idx }))
+            .sort((a, b) => ((a.it.reason ? 1 : 0) - (b.it.reason ? 1 : 0))
+              || sortCmp(a, b)
+              || (rankOf(a.it) - rankOf(b.it))
+              || (a.idx - b.idx))
+            .map((x) => x.it);
+          addHead(`全集 · ${epRange(orderedPacks) || '整季包'} · ${orderedPacks.length} 条`,
+            'ok', orderedPacks);
+          for (const item of orderedPacks) addCard(item);
         }
         // 规格栏按「编码 → 分辨率 → 色调类型」组合，栏里写明分集第几集到第几集。
         // 1080p 与 4K 一样按 SDR / HDR / HDR 60fps / 杜比视界 / 单 X 细分。
