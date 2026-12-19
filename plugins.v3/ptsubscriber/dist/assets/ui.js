@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.32';
+const UI_VERSION = '1.5.33';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -282,6 +282,7 @@ const CSS = `
 .pts-badge.ok{background:rgba(34,197,94,.14);color:var(--ok)}
 .pts-badge.match{background:rgba(34,197,94,.2);color:var(--ok);box-shadow:inset 0 0 0 1px rgba(34,197,94,.5)}
 .pts-badge.mid{background:rgba(245,158,11,.16);color:var(--warn)}
+.pts-badge.tone{background:rgba(139,92,246,.14);color:var(--acc);box-shadow:inset 0 0 0 1px rgba(139,92,246,.28)}
 .pts-meta{display:flex;gap:10px;flex-wrap:wrap;font-size:11.6px;color:var(--muted);margin-top:6px}
 .pts-dot{width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.5;display:inline-block;margin:0 2px}
 /* 窄屏按可用宽度降列：5 一直留到 860px（笔记本半屏也还是 5 个），再窄才降 4/3/2，
@@ -479,13 +480,43 @@ function epRange(rows) {
   return packOnly ? `${lo}~${hi} 集` : `第 ${hi} ~ ${lo} 集`;
 }
 
+// 色调 / 动态范围类型：SDR / HDR / HDR 60fps / 杜比视界 / 单 4K（只有分辨率、没标 HDR 类）。
+// 站点常写「4K SDR」「4K 杜比视界」，后端 attrs.hdr 把杜比视界也算进 HDR，
+// 所以先认最专的杜比视界，再认高帧率 HDR、普通 HDR、SDR，最后才是裸分辨率。
+const TONE_ORDER = ['SDR', 'HDR', 'HDR 60fps', '杜比视界',
+  '单 4K', '单 1080p', '单 720p', '未标注类型'];
+const TONE_DV_RE = /dolby\s*vision|杜比视界|\bdovi\b|\bdv\b/i;
+const TONE_HDR_RE = /hdr10\+?|\bhdr\b|\bhlg\b/i;
+const TONE_SDR_RE = /\bsdr\b/i;
+const TONE_60_RE = /60\s*fps|\b60p\b|高帧率/i;
+function toneOf(it) {
+  const attrs = (it && it.attrs) || {};
+  const badges = (it && it.badges) || [];
+  const hay = [it && it.title, it && it.display_title, it && it.original_title,
+    it && it.display_subtitle, it && it.description, badges.join(' ')]
+    .filter(Boolean).join(' ');
+  const dv = TONE_DV_RE.test(hay);
+  const fps = TONE_60_RE.test(hay) || (attrs.effects || []).includes('60fps');
+  const hdr = TONE_HDR_RE.test(hay) || !!attrs.hdr;
+  if (dv) return '杜比视界';
+  if (hdr) return fps ? 'HDR 60fps' : 'HDR';
+  if (fps) return 'HDR 60fps'; // 只标高帧率没写 HDR 的，也归到高帧率那一栏
+  if (TONE_SDR_RE.test(hay)) return 'SDR';
+  const res = specOf(it).res;
+  if (res === '4K') return '单 4K';
+  if (res === '1080p') return '单 1080p';
+  if (res === '720p') return '单 720p';
+  return '未标注类型';
+}
+
 // 分辨率 / 编码归类：优先用后端解析好的 attrs，其次徽章，最后兜底看标题文本。
-// 找资源页按这两维再分层：1080p 一类、4K 一类，细到 H.265 / H.264 分开。
+// 找资源页按这几维再分层：1080p 一类、4K 一类，细到 H.265 / H.264，再细到色调类型。
 function specOf(it) {
   const attrs = (it && it.attrs) || {};
   const badges = ((it && it.badges) || []).map((b) => String(b).toLowerCase());
   const hay = [it && it.title, it && it.display_title, it && it.original_title,
-    it && it.display_subtitle].filter(Boolean).join(' ').toLowerCase();
+    it && it.display_subtitle, it && it.description, badges.join(' ')]
+    .filter(Boolean).join(' ').toLowerCase();
   const resList = attrs.resolutions || [];
   let res = '其它规格';
   if (resList.includes('4k') || /2160p|\b4k\b|uhd/.test(hay) || badges.includes('4k')) res = '4K';
@@ -3147,12 +3178,13 @@ export function mountUI(root, api, opts) {
       const grid = el('div', 'pts-grid');
       const groupMode = state.resultGroup || 'spec';
       const addCard = (item) => grid.append(resultCard(item, cmpMap.get(item.key)));
-      // 「栏优先」下拉只列当前结果里真实存在的规格栏，按编码→分辨率排；
+      // 「栏优先」下拉只列当前结果里真实存在的规格栏，按编码→分辨率→色调类型排；
       // 切换分组或重新搜索后，失效的选中值自动回到默认。
       const refreshLaneOptions = (lanes) => {
         const opts = [{ value: '', label: '栏优先：符合规则在前' }];
         for (const lane of lanes) {
-          opts.push({ value: lane.key, label: `栏优先：${lane.res} · ${lane.codec}` });
+          opts.push({ value: lane.key,
+            label: `栏优先：${lane.res} · ${lane.codec} · ${lane.tone}` });
         }
         if (state.resultLane && !opts.some((o) => o.value === state.resultLane)) state.resultLane = '';
         laneSel.innerHTML = '';
@@ -3169,13 +3201,15 @@ export function mountUI(root, api, opts) {
         for (const it of items) {
           if (shapeOf(it) !== 'ep') continue;
           const s = specOf(it);
-          const key = s.codec + '|' + s.res;
+          const tone = toneOf(it);
+          const key = s.codec + '|' + s.res + '|' + tone;
           if (seen.has(key)) continue;
           seen.add(key);
-          lanes.push({ key, codec: s.codec, res: s.res });
+          lanes.push({ key, codec: s.codec, res: s.res, tone });
         }
         lanes.sort((a, b) => (CODEC_ORDER.indexOf(a.codec) - CODEC_ORDER.indexOf(b.codec))
-          || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res)));
+          || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res))
+          || (TONE_ORDER.indexOf(a.tone) - TONE_ORDER.indexOf(b.tone)));
         refreshLaneOptions(lanes);
       }
       // 分组头带「全选本栏」：勾上把这一栏（含不符合规则的）整栏加进下载选择，取消则整栏移除。
@@ -3222,8 +3256,8 @@ export function mountUI(root, api, opts) {
           for (const item of bucket) addCard(item);
         });
       } else {
-        // 默认分类：全集（整季包）单独一类在最上面，下面按「分辨率 + 编码」
-        // 一栏一栏显示（1080p·H.265 / 4K·H.265 / 1080p·H.264 …）。
+        // 默认分类：全集（整季包）单独一类在最上面，下面按「分辨率 + 编码 + 色调类型」
+        // 一栏一栏显示（4K·H.265·SDR / 4K·H.265·杜比视界 / 1080p·H.265·HDR …）。
         // 分桶只归类、不二次排序，栏内沿用上面全局排好的顺序：
         // 符合规则在前 → 所选排序（默认最新集在前 40-39-38）→ 认准作品 → 原顺序。
         const packs = [], singles = [], others = [];
@@ -3237,12 +3271,14 @@ export function mountUI(root, api, opts) {
           addHead(`全集 · ${epRange(packs) || '整季包'} · ${packs.length} 条`, 'ok', packs);
           for (const item of packs) addCard(item);
         }
-        // 规格栏按「编码 → 分辨率」组合，栏里写明分集第几集到第几集
+        // 规格栏按「编码 → 分辨率 → 色调类型」组合，栏里写明分集第几集到第几集。
+        // 1080p 与 4K 一样按 SDR / HDR / HDR 60fps / 杜比视界 / 单 X 细分。
         const lanes = new Map();
         for (const it of singles) {
           const s = specOf(it);
-          const k = s.codec + '|' + s.res;
-          if (!lanes.has(k)) lanes.set(k, { codec: s.codec, res: s.res, rows: [] });
+          const tone = toneOf(it);
+          const k = s.codec + '|' + s.res + '|' + tone;
+          if (!lanes.has(k)) lanes.set(k, { codec: s.codec, res: s.res, tone, rows: [] });
           lanes.get(k).rows.push(it);
         }
         const laneList = Array.from(lanes.values());
@@ -3250,13 +3286,16 @@ export function mountUI(root, api, opts) {
         // 有符合规则的栏排前面、纯不符合规则的栏沉到最下面；栏内顺序一律不动。
         const firstLane = state.resultLane || '';
         laneList.sort((a, b) => {
-          const af = firstLane && a.codec + '|' + a.res === firstLane ? 0 : 2;
-          const bf = firstLane && b.codec + '|' + b.res === firstLane ? 0 : 2;
+          const ak = a.codec + '|' + a.res + '|' + a.tone;
+          const bk = b.codec + '|' + b.res + '|' + b.tone;
+          const af = firstLane && ak === firstLane ? 0 : 2;
+          const bf = firstLane && bk === firstLane ? 0 : 2;
           const ap = af + (a.rows.some((it) => !it.reason) ? 0 : 1);
           const bp = bf + (b.rows.some((it) => !it.reason) ? 0 : 1);
           return (ap - bp)
             || (CODEC_ORDER.indexOf(a.codec) - CODEC_ORDER.indexOf(b.codec))
-            || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res));
+            || (RES_ORDER.indexOf(a.res) - RES_ORDER.indexOf(b.res))
+            || (TONE_ORDER.indexOf(a.tone) - TONE_ORDER.indexOf(b.tone));
         });
         for (const lane of laneList) {
           // 栏内严格按「符合规则在前 → 所选排序（默认集数倒序 40-39-38）」重排，
@@ -3269,7 +3308,7 @@ export function mountUI(root, api, opts) {
               || (a.idx - b.idx))
             .map((x) => x.it);
           const range = epRange(ordered);
-          addHead(`${lane.res} · ${lane.codec}${range ? ' · 分集 ' + range : ''}`
+          addHead(`${lane.res} · ${lane.codec} · ${lane.tone}${range ? ' · 分集 ' + range : ''}`
             + ` · ${ordered.length} 条`, 'sub', ordered);
           for (const item of ordered) addCard(item);
         }
@@ -3306,6 +3345,12 @@ export function mountUI(root, api, opts) {
           ? `整季包（${Math.min.apply(null, eps.map(Number))}~${epNo} 集）`
           : `第 ${epNo} 集`;
         badges.append(el('span', 'pts-badge', epText));
+      }
+      // 色调类型徽章：和分类栏用的是同一套判定，方便核对这条归到哪一栏
+      const tone = toneOf(item);
+      const labelSet = (item.badges || []).map((b) => String(b));
+      if (tone && tone !== '未标注类型' && !labelSet.includes(tone)) {
+        badges.append(el('span', 'pts-badge tone', tone));
       }
       for (const b of item.badges || []) badges.append(el('span', 'pts-badge', b));
       if (item.reason) badges.append(el('span', 'pts-badge warn', item.reason));
