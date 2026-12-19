@@ -43,6 +43,13 @@ class SearchCache:
             self._purge()
             return self._data.get(token, {}).get(key)
 
+    def extend(self, token: str, items: dict[str, Any]) -> None:
+        """把后补的原始 TorrentInfo 并进已有 token，下载时仍走同一个缓存。"""
+        with self._lock:
+            self._purge()
+            if token in self._data and items:
+                self._data[token].update(items)
+
     def _purge(self) -> None:
         now = time.time()
         for token in [t for t, ts in self._ts.items() if now - ts > self.ttl]:
@@ -439,6 +446,70 @@ class MPBridge:
                 break
         token = self.cache.put(raw_by_key)
         return {"token": token, "items": items, "errors": errors}
+
+    # ------------------------------------------------------- 站点直搜（找资源用）
+    def browse(self, sites, keyword: str, limit: int = 500) -> dict:
+        """按关键词直搜站点，与 MP「浏览」弹窗同一条链（TorrentsChain.browse）。
+
+        SearchChain.search_by_title 要先认 TMDB 作品、再按作品信息与规则过滤，
+        站点里明明有的资源常被识别/促销/规则层筛掉；找资源页要「条数全」，
+        所以额外按关键词翻站点页面。返回的卡片与 search() 同格式，raw 由调用方
+        并进同一个 token 的缓存，下载时照常走 DownloadChain.download_torrent。
+        """
+        from app.chain.torrents import TorrentsChain
+
+        items: list[dict] = []
+        raw_by_key: dict[str, Any] = {}
+        errors: list[dict] = []
+        by_sid: dict[int, dict] = {}
+        try:
+            by_sid = {int(s.get("sid")): s for s in self.list_sites() if s.get("sid")}
+        except Exception:
+            pass
+        # browse 要的是 MP 索引器认得的域名；站点 id 是权威入口，先统一成 id
+        domains: list[tuple[str, str]] = []
+        for sid in self.resolve_site_ids(sites):
+            cfg = by_sid.get(sid) or {}
+            dom = self.resolve_domain(str(cfg.get("domain") or ""))
+            if dom:
+                # domain 用站点表 name，与 search() 保持一致，key 才能对齐去重
+                domains.append((dom, str(cfg.get("name") or dom)))
+        if not domains:
+            errors.append({"domain": ",".join(str(s) for s in (sites or [])),
+                           "message": "没有匹配到 MP 站点"})
+            return {"items": items, "raw": raw_by_key, "errors": errors}
+
+        chain = TorrentsChain()
+        deadline = time.monotonic() + 90
+        for dom, name in domains:
+            for page in range(10):
+                if len(items) >= limit or time.monotonic() > deadline:
+                    break
+                try:
+                    infos = self._run_with_timeout(
+                        lambda p=page: chain.browse(domain=dom, keyword=keyword or None, page=p),
+                        25.0, "站点浏览") or []
+                except Exception as exc:  # noqa: BLE001 - 单个站点挂了不影响其它站点
+                    errors.append({"domain": dom, "message": f"{type(exc).__name__}: {exc}"[:160]})
+                    break
+                if not infos:
+                    break
+                fresh = 0
+                for info in infos:
+                    card = enrich_item(name, name, _torrent_to_raw(info))
+                    key = card["key"]
+                    if key in raw_by_key:
+                        continue
+                    raw_by_key[key] = info
+                    items.append(card)
+                    fresh += 1
+                    if len(items) >= limit:
+                        break
+                if not fresh:
+                    break  # 整页都是重复的，别一直翻
+            if len(items) >= limit or time.monotonic() > deadline:
+                break
+        return {"items": items, "raw": raw_by_key, "errors": errors}
 
     # ---------------------------------------------------------------- 提交
     @staticmethod

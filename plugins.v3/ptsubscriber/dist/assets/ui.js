@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.26';
+const UI_VERSION = '1.5.27';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2713,7 +2713,7 @@ export function mountUI(root, api, opts) {
     const h = el('div', 'pts-sec-h');
     h.append(el('h4', '', '搜站点资源'));
     card.append(h, el('div', 'pts-sec-desc',
-      '填关键词（会先到 TMDB 认准是哪个作品）、勾站点，搜到直接挑一条提交到下载器；不建订阅，也不影响任何任务的补搜进度'));
+      '填关键词（会先到 TMDB 认准是哪个作品）、勾站点，搜到直接挑一条提交到下载器；不建订阅，也不影响任何任务的补搜进度。除按作品搜索外还会按关键词直搜站点，站点「浏览」里能收到的资源都会列出来'));
 
     const g = el('div', 'pts-grid3');
     const fKeyword = textInput('', 'text', '剧名 / 关键词（会先到 TMDB 认一下作品）');
