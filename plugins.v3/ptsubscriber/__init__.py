@@ -88,6 +88,10 @@ def _register(etype):
 _PLUGIN_ACTION_EVENT = getattr(EventType, "PluginAction", None) if EventType is not None else None
 # 卡片按钮点下去会以 MessageAction 事件回到插件（宿主 app/chain/message.py 派发）
 _MESSAGE_ACTION_EVENT = getattr(EventType, "MessageAction", None) if EventType is not None else None
+# MP 探索页点「订阅」成功后，宿主会广播 SubscribeAdded（见 app/api/endpoints/subscribe.py
+# 的 create_subscribe → SubscribeChain().async_add()）。插件监听它，就能把用户在探索页
+# 点的订阅自动转投成插件订阅，不用再手动进插件「从 MP 导入」。
+_SUBSCRIBE_ADDED_EVENT = getattr(EventType, "SubscribeAdded", None) if EventType is not None else None
 
 
 class PluginDataBackend:
@@ -371,7 +375,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.83"
+    plugin_version = "1.10.84"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -406,6 +410,10 @@ class PtSubscriber(_PluginBase):
         self._enabled = bool(cfg.get("enabled", True))
         self._max_results = max(10, min(200, int(cfg.get("max_results") or 50)))
         self._qq_image_proxy = bool(cfg.get("qq_image_proxy", True))
+        # 接管 MP 探索页的「订阅」：开启后，探索页点订阅自动复制成插件订阅，
+        # 并可顺手删掉 MP 那条，这样用户就只走插件订阅，不用再碰 MP 自带的。
+        self._capture_mp = bool(cfg.get("capture_mp_subscribe", False))
+        self._capture_mp_delete = bool(cfg.get("capture_mp_delete", False))
         self.store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
         # 老订阅里插件早/上一版默认的 03:00、20:00 统一搬到晚上 19:00（自己定过时间的模式不动）
@@ -577,10 +585,22 @@ class PtSubscriber(_PluginBase):
                 "default": True,
                 "help": "QQ 的 Markdown 图片由开放平台去下载转存公网 URL，TMDB 图床在它那侧常拉不到，只剩破图。开启后插件把图片上传到 QQ 官方素材库，通知里改用 qqbot-media:// 引用（发送时由平台转存，不依赖外部网络）；同一张图会缓存复用。上传失败时才回退到 media.themoviedb.org 域名。",
             },
+            {
+                "name": "capture_mp_subscribe", "label": "接管探索页的「订阅」", "type": "switch",
+                "default": False,
+                "help": "开启后，在 MoviePilot 探索页点「订阅」时，插件会自动把这条订阅复制成本插件订阅（站点/分辨率/包含词/总集数照搬），你就不用再手动进插件「从 MP 导入」。关闭则完全不动 MP 自带订阅，两边互不影响。",
+            },
+            {
+                "name": "capture_mp_delete", "label": "接管后删除 MP 那条订阅", "type": "switch",
+                "default": False,
+                "help": "配合上方「接管探索页的订阅」使用：复制进插件成功后，顺手把 MoviePilot 自带的那条删掉，避免插件和 MP 各下一遍。关闭则 MP 里保留原订阅。",
+            },
         ]
         return form, {
             "enabled": self._enabled, "max_results": self._max_results,
             "qq_image_proxy": self._qq_image_proxy,
+            "capture_mp_subscribe": self._capture_mp,
+            "capture_mp_delete": self._capture_mp_delete,
         }
 
     def get_page(self) -> Optional[List[dict]]:
@@ -677,6 +697,33 @@ class PtSubscriber(_PluginBase):
                               "这个按钮对应的那一步已经过期了。\n"
                               "发「订阅列表」看订阅，或发「收 片名」重新搜资源。",
                               username="")
+
+    @_register(_SUBSCRIBE_ADDED_EVENT)
+    def on_mp_subscribe_added(self, event: Any) -> None:
+        """探索页点「订阅」后，把这条 MP 订阅自动复制成插件订阅。
+
+        MP 的 ``create_subscribe``（app/api/endpoints/subscribe.py）在
+        ``SubscribeChain().async_add()`` 成功后广播 ``EventType.SubscribeAdded``，
+        事件数据是 ``{"subscribe_id": sid, "username": ..., "mediainfo": {...}}``。
+        这里只有开了「接管探索页的订阅」才动手：按 subscribe_id 直查那条订阅行，
+        用和「从 MP 导入」同一套字段映射复制成插件订阅；开启「接管后删除」时
+        顺手把 MP 那条删掉，避免插件和 MP 各下一遍。
+        """
+        # 开关关着（或没开插件）：完全不插手，MP 自带订阅照常工作
+        if not getattr(self, "_capture_mp", False):
+            return
+        data = (event.event_data or {}) if event is not None else {}
+        try:
+            sid = int(data.get("subscribe_id") or 0)
+        except (TypeError, ValueError):
+            sid = 0
+        if sid <= 0:
+            return
+        try:
+            self._import_one_mp_sub(sid, remove=self._capture_mp_delete)
+        except Exception as exc:  # noqa: BLE001 - 接管失败不能把事件总线搞挂
+            logger.warning(f"[{self.plugin_name}] 接管探索页订阅 {sid} 失败："
+                           f"{type(exc).__name__}: {exc}")
 
     def get_service(self) -> Optional[List[dict]]:
         # 每条订阅独立计划，用插件自有调度器动态增删，不占用宿主公共服务表。
@@ -3036,56 +3083,14 @@ class PtSubscriber(_PluginBase):
             if row is None:
                 notes.append(f"#{sid} MP 里已经没有了")
                 continue
-            try:
-                item = self._mp_item(row, site_map, {})
-            except Exception as exc:
-                notes.append(f"#{sid} 解析失败：{type(exc).__name__}")
-                continue
-            if not item["name"]:
-                notes.append(f"#{sid} 没有名字，跳过")
-                continue
-            body = {
-                "name": item["name"],
-                "kind": item["kind"],
-                "season": item["season"],
-                "site_ids": item["site_ids"],
-                # MP 的 start_episode 是「接下来要补的集」，语义和本插件的 ep_start 一致
-                "ep_start": item["start_episode"] or 1,
-                "ep_end": item["total_episode"] or None,
-                "include_words": self._mp_words(item["include"]),
-                "exclude_words": self._mp_words(item["exclude"]),
-                "rules": self._mp_rules(item["quality"], item["resolution"]),
-                "downloader_id": item["downloader"] or "",
-                "save_path": item["save_path"] or "",
-                "notify": True,
-                "enabled": bool(item["enabled"]),
-            }
-            try:
-                sub = self.store.upsert_sub(body)
-            except Exception as exc:
-                notes.append(f"{item['name']} 落库失败：{str(exc)[:60]}")
-                continue
-            # 媒体库已入库 + 转移历史 + 下载历史里下到过（含已删）的集并进台账
-            if with_library and item["tmdb_id"]:
-                try:
-                    done = set(meta_library_eps(int(item["tmdb_id"]), item["season"]) or [])
-                    done.update(meta_transferred_eps(int(item["tmdb_id"]), item["season"]) or [])
-                    done.update(meta_downloaded_eps(int(item["tmdb_id"]), item["season"]) or [])
-                    if done:
-                        self.store.mark_delivered(str(sub.get("id") or ""), sorted(done))
-                except Exception as exc:  # noqa: BLE001 - 媒体库读不到不影响导入
-                    logger.debug(f"[{self.plugin_name}] 导入时读媒体库/转移历史失败：{type(exc).__name__}: {exc}")
-            try:
-                sub2 = self._fill_meta(self.store.get_sub(str(sub.get("id") or "")) or sub,
-                                       int(item["tmdb_id"]) or None)
-                self._refresh_schedule_cache(sub2)
-            except Exception:
-                pass
-            imported += 1
-            if remove and not self._mp_delete_one(sid):
-                notes.append(f"{item['name']} 已导入，但 MP 那条没删掉")
-            elif remove:
-                removed += 1
+            ok, note = self._import_one_mp_sub(sid, row=row, site_map=site_map,
+                                               remove=remove, with_library=with_library)
+            if ok:
+                imported += 1
+                if remove:
+                    removed += 1
+            elif note:
+                notes.append(note)
         self._rebuild_jobs()
         head = f"已导入 {imported} 条订阅"
         if remove:
@@ -3094,6 +3099,70 @@ class PtSubscriber(_PluginBase):
             head += "；" + "、".join(notes[:5])
         return {"ok": imported > 0, "imported": imported, "removed": removed,
                 "notes": notes, "message": head if imported else (head or "没有可导入的订阅")}
+
+    def _import_one_mp_sub(self, sid: int, *, row: Any = None,
+                           site_map: dict | None = None, remove: bool = False,
+                           with_library: bool = True) -> tuple[bool, str]:
+        """把一条 MP 订阅（subscribe 表行）复制成插件订阅。返回 (成功, 备注)。
+
+        供「从 MP 导入」和「接管探索页的订阅」两条路共用：字段映射、媒体库台账
+        补全、TMDB 元数据、可选的删除 MP 那条，全在这里收口。
+        """
+        site_map = site_map if site_map is not None else self._mp_site_map()
+        if row is None:
+            try:
+                row = next((r for r in self._mp_rows()
+                            if int(getattr(r, "id", 0) or 0) == int(sid)), None)
+            except Exception as exc:
+                return False, f"#{sid} 读取 MP 订阅失败：{type(exc).__name__}"
+        if row is None:
+            return False, f"#{sid} MP 里已经没有了"
+        try:
+            item = self._mp_item(row, site_map, {})
+        except Exception as exc:
+            return False, f"#{sid} 解析失败：{type(exc).__name__}"
+        if not item["name"]:
+            return False, f"#{sid} 没有名字，跳过"
+        body = {
+            "name": item["name"],
+            "kind": item["kind"],
+            "season": item["season"],
+            "site_ids": item["site_ids"],
+            # MP 的 start_episode 是「接下来要补的集」，语义和本插件的 ep_start 一致
+            "ep_start": item["start_episode"] or 1,
+            "ep_end": item["total_episode"] or None,
+            "include_words": self._mp_words(item["include"]),
+            "exclude_words": self._mp_words(item["exclude"]),
+            "rules": self._mp_rules(item["quality"], item["resolution"]),
+            "downloader_id": item["downloader"] or "",
+            "save_path": item["save_path"] or "",
+            "notify": True,
+            "enabled": bool(item["enabled"]),
+        }
+        try:
+            sub = self.store.upsert_sub(body)
+        except Exception as exc:
+            return False, f"{item['name']} 落库失败：{str(exc)[:60]}"
+        # 媒体库已入库 + 转移历史 + 下载历史里下到过（含已删）的集并进台账
+        if with_library and item["tmdb_id"]:
+            try:
+                done = set(meta_library_eps(int(item["tmdb_id"]), item["season"]) or [])
+                done.update(meta_transferred_eps(int(item["tmdb_id"]), item["season"]) or [])
+                done.update(meta_downloaded_eps(int(item["tmdb_id"]), item["season"]) or [])
+                if done:
+                    self.store.mark_delivered(str(sub.get("id") or ""), sorted(done))
+            except Exception as exc:  # noqa: BLE001 - 媒体库读不到不影响导入
+                logger.debug(f"[{self.plugin_name}] 导入时读媒体库/转移历史失败：{type(exc).__name__}: {exc}")
+        try:
+            sub2 = self._fill_meta(self.store.get_sub(str(sub.get("id") or "")) or sub,
+                                   int(item["tmdb_id"]) or None)
+            self._refresh_schedule_cache(sub2)
+        except Exception:
+            pass
+        note = ""
+        if remove and not self._mp_delete_one(sid):
+            note = f"{item['name']} 已导入，但 MP 那条没删掉"
+        return True, note
 
     def _mp_delete_one(self, sid: int) -> bool:
         """删 MP 那一条订阅：优先走官方 Oper（会维护缓存与一致性），失败再直删。"""
