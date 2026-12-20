@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.38';
+const UI_VERSION = '1.5.39';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -272,6 +272,25 @@ const CSS = `
 .pts-hit-ep{min-width:24px;text-align:center;padding:1.5px 6px;border-radius:7px;background:var(--soft);color:var(--acc);font-size:11.4px;font-weight:650;border:1px solid rgba(139,92,246,.22)}
 .pts-hit .pts-tablewrap{margin-bottom:0;background:var(--sur)}
 .pts-hit-sub{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+/* 执行记录：按订阅归组，一行一个订阅（像文件夹），点开看该订阅每次执行的卡片 */
+.pts-log-list{display:flex;flex-direction:column;gap:10px;margin-bottom:18px}
+.pts-log{border:1px solid var(--line);border-radius:14px;background:var(--sur);overflow:hidden}
+.pts-log-row{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;padding:11px 14px;cursor:pointer;user-select:none}
+.pts-log-row:hover{background:var(--sur2)}
+.pts-log.open .pts-hit-caret{transform:rotate(90deg)}
+.pts-log-body{display:none;border-top:1px solid var(--line);background:var(--sur2);padding:0 14px}
+.pts-log.open .pts-log-body{display:block}
+.pts-log-item{padding:10px 0;border-bottom:1px solid var(--line)}
+.pts-log-item:last-child{border-bottom:0}
+.pts-log-line{display:flex;align-items:center;gap:5px 10px;flex-wrap:wrap;font-size:11.8px;color:var(--muted)}
+.pts-log-line .pts-lg-msg{max-width:none}
+.pts-log-item > .pts-lg-msg{display:block;max-width:none;margin-top:6px;font-size:12px;line-height:1.65;word-break:break-word;overflow-wrap:anywhere}
+.pts-log-chip{display:inline-flex;align-items:center;padding:1px 7px;border-radius:7px;background:var(--soft);color:var(--muted);font-size:11.4px;line-height:1.55;max-width:100%;word-break:break-word}
+.pts-hit-items{display:flex;flex-direction:column}
+.pts-hit-item{padding:10px 0;border-bottom:1px solid var(--line)}
+.pts-hit-item:last-child{border-bottom:0}
+.pts-hit-item-title{display:block;margin-top:5px;font-size:12px;line-height:1.55;color:var(--on);word-break:break-word;overflow-wrap:anywhere}
+.pts-hit-item-spec{display:block;margin-top:3px;font-size:11.4px;line-height:1.55;color:var(--muted);word-break:break-word;overflow-wrap:anywhere}
 .pts-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(348px,1fr));gap:12px}
 .pts-group{grid-column:1/-1;display:flex;align-items:center;gap:9px;margin:6px 0 -4px;font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.2px}
 .pts-group::after{content:'';flex:1;height:1px;background:var(--line)}
@@ -3459,6 +3478,7 @@ export function mountUI(root, api, opts) {
   // -------------------------------------------------------------- 运行记录
   // 记录页的筛选用模块级变量记住，刷新数据后不会跳回「全部」
   let logFilter = 'hits';
+  const logOpen = new Set();
   function shortTime(s) {
     const t = String(s || '');
     const m = t.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
@@ -3476,6 +3496,7 @@ export function mountUI(root, api, opts) {
     if (st === 'waiting') return el('span', 'pts-badge mid', '等待更新');
     if (st === 'error') return el('span', 'pts-badge warn', '出错');
     if (st === 'fixing') return el('span', 'pts-badge mid', '自动重整');
+    if (st === 'skip') return el('span', 'pts-badge', '未到更新日');
     return el('span', 'pts-badge', st || '—');
   }
   function hitCell(l) {
@@ -3631,29 +3652,36 @@ export function mountUI(root, api, opts) {
           for (const h of g.hits) epWrap.append(el('span', 'pts-hit-ep', h.pack ? '全集' : '正片'));
         }
         body.append(epWrap);
-        body.append(table(['时间', '集数', '标题', '站点', '分辨率', '规格', '大小', '下载器'],
-          g.hits.map((h) => {
-            const tAt = el('span', 'pts-lg-time', shortTime(h.at));
-            tAt.title = h.at || '';
-            const tTitle = el('span', 'pts-lg-msg', h.title || '');
-            tTitle.style.maxWidth = '360px';
-            const tips = [h.title || ''];
-            if (h.original_title && h.original_title !== h.title) tips.push(h.original_title);
-            if (h.pubdate) tips.push('种子发布：' + h.pubdate);
-            if (h.description) tips.push(h.description);
-            if (h.page_url) tips.push(h.page_url);
-            tTitle.title = tips.filter(Boolean).join('\n');
-            return [
-              tAt,
-              hitEpText(h),
-              tTitle,
-              h.site || h.domain || '',
-              hitResText(h),
-              hitSpecText(h),
-              hitSizeText(h),
-              h.downloader || '',
-            ];
-          })));
+        // 明细改成卡片流式排版：窄屏下不再被 8 列表格挤成「一个字符一行」
+        const items = el('div', 'pts-hit-items');
+        for (const h of g.hits) {
+          const item = el('div', 'pts-hit-item');
+          const line = el('div', 'pts-log-line');
+          const tAt = el('span', 'pts-lg-time', shortTime(h.at));
+          tAt.title = h.at || '';
+          line.append(tAt);
+          const epText = hitEpText(h);
+          if (epText) line.append(el('span', 'pts-log-chip', epText));
+          const resText = hitResText(h);
+          if (resText) line.append(el('span', 'pts-hit-meta', resText));
+          if (h.site || h.domain) line.append(el('span', 'pts-hit-meta', h.site || h.domain));
+          const sizeText = hitSizeText(h);
+          if (sizeText) line.append(el('span', 'pts-hit-meta', sizeText));
+          if (h.downloader) line.append(el('span', 'pts-hit-meta', h.downloader));
+          item.append(line);
+          const tTitle = el('span', 'pts-hit-item-title', h.title || '');
+          const tips = [h.title || ''];
+          if (h.original_title && h.original_title !== h.title) tips.push(h.original_title);
+          if (h.pubdate) tips.push('种子发布：' + h.pubdate);
+          if (h.description) tips.push(h.description);
+          if (h.page_url) tips.push(h.page_url);
+          tTitle.title = tips.filter(Boolean).join('\n');
+          item.append(tTitle);
+          const specText = hitSpecText(h);
+          if (specText) item.append(el('span', 'pts-hit-item-spec', specText));
+          items.append(item);
+        }
+        body.append(items);
         box.append(body);
       }
       list.append(box);
@@ -3769,26 +3797,70 @@ export function mountUI(root, api, opts) {
         ? '这个筛选下没有记录，换「全部」看看。'
         : '最近没有执行记录。创建订阅并启用后，到点执行会在这里留痕。'));
     } else {
-      p.append(table(['时间', '订阅', '状态', '目标', '分辨率', '站点', '提交', '结果'],
-        shown.map((l) => {
+      p.append(renderLogGroups(shown));
+    }
+  }
+
+  // 执行记录按订阅归组：一行一个订阅（像文件夹），点开看该订阅每次执行的卡片；
+  // 窄屏（手机）下不再被多列表格挤成「一行一个字」。
+  function renderLogGroups(shown) {
+    const groups = new Map();
+    for (const l of shown) {
+      const key = String(l.sub_id || l.sub || '—');
+      const name = String(l.sub || '—');
+      if (!groups.has(key)) groups.set(key, { key, name, items: [] });
+      groups.get(key).items.push(l);
+    }
+    const list = el('div', 'pts-log-list');
+    for (const g of groups.values()) {
+      const open = logOpen.has(g.key);
+      const latest = g.items[0] || {};
+      const sent = g.items.reduce((n, x) => n + Number(x.submitted || 0), 0);
+      const box = el('div', 'pts-log' + (open ? ' open' : ''));
+      const row = el('div', 'pts-log-row');
+      row.setAttribute('role', 'button');
+      row.tabIndex = 0;
+      row.title = open ? '点击收起该订阅的执行记录' : '点击展开该订阅每次执行的详情';
+      row.append(el('span', 'pts-hit-caret', '▶'),
+        el('b', 'pts-hit-name', g.name),
+        statusBadge(latest),
+        el('span', 'pts-hit-meta', shortTime(latest.at)));
+      if (latest.target) row.append(el('span', 'pts-hit-meta', latest.target));
+      row.append(el('span', 'pts-hit-meta',
+        `${g.items.length} 条` + (sent ? ` · 已提交 ${sent} 条` : '')));
+      const flip = () => {
+        if (logOpen.has(g.key)) logOpen.delete(g.key); else logOpen.add(g.key);
+        renderLogs();
+      };
+      row.addEventListener('click', flip);
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); }
+      });
+      box.append(row);
+      if (open) {
+        const body = el('div', 'pts-log-body');
+        for (const l of g.items) {
+          const item = el('div', 'pts-log-item');
+          const line = el('div', 'pts-log-line');
           const tAt = el('span', 'pts-lg-time', shortTime(l.at));
           tAt.title = l.at || '';
-          const tSub = el('span', 'pts-lg-sub', l.sub || '—');
-          if (l.note) { tSub.title = l.note; }
-          const tMsg = el('span', 'pts-lg-msg', l.message || l.status || '');
-          if (l.message) tMsg.title = l.message;
-          return [
-            tAt,
-            tSub,
-            statusBadge(l),
-            l.target || '',
-            l.resolution || '',
-            l.site || '',
-            hitCell(l),
-            tMsg,
-          ];
-        })));
+          line.append(tAt, statusBadge(l));
+          if (l.note) line.append(el('span', 'pts-log-chip', l.note));
+          if (l.target) line.append(el('span', 'pts-hit-meta', l.target));
+          if (l.resolution) line.append(el('span', 'pts-hit-meta', l.resolution));
+          if (l.site) line.append(el('span', 'pts-hit-meta', l.site));
+          line.append(hitCell(l));
+          item.append(line);
+          const msg = el('span', 'pts-lg-msg', l.message || l.status || '');
+          if (l.message) msg.title = l.message;
+          item.append(msg);
+          body.append(item);
+        }
+        box.append(body);
+      }
+      list.append(box);
     }
+    return list;
   }
 
   function table(headers, rows) {

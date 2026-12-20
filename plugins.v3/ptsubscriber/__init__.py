@@ -371,7 +371,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.82"
+    plugin_version = "1.10.83"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1054,6 +1054,46 @@ class PtSubscriber(_PluginBase):
                 out.append(ep)
         return sorted(out)
 
+    def _no_new_episode_note(self, sub: dict, now) -> str:
+        """追更中的订阅还没到更新日 → 返回「本次不搜」的说明；该搜就返回空串。
+
+        用户规则：分集追更只在 TMDB 更新日（有新集播出的那天）才去站点找，
+        其余日子（重播、停更周、刚下完等下一周）根本不去搜，省站点请求。
+        判断依据只有节目表（TMDB）：
+          - 有「已播、台账还没下」的集 → 去搜（正常追更 / 补漏）；
+          - 下一集还没播（next_air_date 在未来）→ 跳过，不去站点；
+          - 查不到节目表 / 没填 tmdb_id / 没有分集区间 → 不拦，宁可多搜一次也别漏。
+        完结补缺（season_done / archived）、电影不走这里，各自逻辑照旧。
+        """
+        if (sub.get("kind") or "series") == "movie":
+            return ""
+        if sub.get("archived"):
+            return ""
+        if not (sub.get("ep_start") or sub.get("ep_end")):
+            return ""
+        tmdb_id = sub.get("tmdb_id")
+        if not tmdb_id:
+            return ""
+        try:
+            air = meta_air_dates(int(tmdb_id), sub.get("season")) or {}
+        except Exception as exc:  # noqa: BLE001 - 查不到就按原计划搜
+            logger.debug(f"[{self.plugin_name}] 更新日门控查节目表失败：{type(exc).__name__}: {exc}")
+            return ""
+        eps = air.get("eps") or []
+        if not eps and not air.get("next_air_date"):
+            return ""
+        # 有已播未下的集（含今天到了计划时间点的）→ 该去站点找了
+        if self._pending_episodes(sub, now):
+            return ""
+        nxt_ep = air.get("next_ep") or next_episode(sub)
+        nxt_day = str(air.get("next_air_date") or "")[:10]
+        if nxt_day:
+            label = f"第 {nxt_ep} 集" if nxt_ep else "下一集"
+            return f"{label} {nxt_day} 才播，未到更新日，本次不搜站点"
+        if nxt_ep:
+            return f"第 {nxt_ep} 集还没到播出时间，本次不搜站点"
+        return "区间内已补齐，下一集还没排期，本次不搜站点"
+
     def _need_catchup(self, sub: dict, now) -> bool:
         """是不是真有「已经播出、但还没下到」的集？没有就别白搜一趟。
 
@@ -1617,6 +1657,7 @@ class PtSubscriber(_PluginBase):
         # 剩下的靠 2 分钟接力一轮一轮排队。这里先把「节目表确认播过、台账还没下」的集
         # 一次拿全，一轮全提交；节目表查不到时退回单集水位，行为和以前一致。
         targets: List[int] = self._pending_episodes(sub, self._now_dt()) if one_by_one else []
+        pending_eps = list(targets)  # 节目表确认「已播未下」的集；空 = 还没到更新日
         if gap_eps:
             # 完结补缺：区间里没下过的集全部排进这一轮，站内已出的种一次全提交
             # （以前每轮最多只补 6 集、还要等 30 分钟一轮，16 集要拖一个多小时）。
@@ -1645,6 +1686,15 @@ class PtSubscriber(_PluginBase):
             # 明细：站点 / 分辨率 / 集数 / 每条资源，运行记录里直接展示
             "site": "", "resolution": "", "episode": "", "items": [],
         }
+        # 更新日门控：追更中的订阅只在 TMDB 更新日（有新集已播）才去站点找，
+        # 没到更新日直接跳过——不搜站点、不推通知，只留一条记录说明下次哪天播。
+        if (not force and not gap_eps and one_by_one
+                and not pending_eps):
+            skip_note = self._no_new_episode_note(sub, self._now_dt())
+            if skip_note:
+                entry.update(status="skip", message=skip_note)
+                self._finish(sub, entry)
+                return
         if not domains:
             entry.update(status="skipped", message="未勾选站点")
             self._finish(sub, entry)
