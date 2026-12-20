@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.40';
+const UI_VERSION = '1.5.41';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -193,13 +193,26 @@ const CSS = `
 .pts-picker{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--sur)}
 .pts-picker-bar{display:flex;gap:8px;align-items:center;padding:8px 9px;border-bottom:1px solid var(--line);background:var(--sur2);flex-wrap:wrap}
 .pts-picker-bar .pts-in{padding:6px 10px;font-size:12.5px;flex:1;min-width:120px}
-.pts-sites{max-height:190px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:2px;padding:8px}
+/* v1.10.86 站点分栏：常用站点默认展开、非常用站点收起（固定设置里勾好常用的） */
+.pts-picker-body{display:flex;flex-direction:column;gap:6px;padding:8px}
+.pts-site-group{display:flex;flex-direction:column;gap:3px}
+.pts-site-group-h{font-size:11.5px;color:var(--muted);font-weight:600;padding:1px 4px}
+.pts-sites{max-height:190px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:2px;padding:0}
 .pts-site{display:flex;align-items:center;gap:8px;padding:8px;border-radius:8px;cursor:pointer;font-size:12.6px;min-width:0}
 .pts-site:hover{background:var(--sur2)}
 .pts-site input{accent-color:var(--acc);margin:0;flex:none}
 .pts-site .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.35}
 .pts-site .dom{color:var(--muted);font-size:10.6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.2}
 .pts-site .pts-pill{grid-column:1 / -1;justify-self:start;margin-top:2px}
+/* 非常用站点折叠块 */
+.pts-sites-fold{background:var(--sur2);border:1px dashed var(--line);border-radius:10px;padding:7px 9px}
+.pts-sites-fold>summary{list-style:none;user-select:none;cursor:pointer;display:flex;align-items:center;gap:7px;margin:0}
+.pts-sites-fold>summary::-webkit-details-marker{display:none}
+.pts-sites-fold>summary::after{content:"展开";font-size:11.5px;color:var(--acc);margin-left:auto;font-weight:600}
+.pts-sites-fold[open]>summary::after{content:"收起"}
+.pts-sites-fold[open]>summary{margin-bottom:7px}
+.pts-sites-fold .pts-sites{max-height:150px}
+.pts-sites-fold .pts-site-group-h{display:none}
 .pts-hint{font-size:11.8px;color:var(--muted);background:var(--sur2);border-radius:9px;padding:9px 11px;line-height:1.6;border:1px solid var(--line)}
 .pts-seg{display:inline-flex;gap:3px;padding:3px;border-radius:10px;background:var(--sur2);border:1px solid var(--line);align-self:flex-start}
 .pts-seg-btn{border:0;background:transparent;color:var(--muted);padding:6px 13px;border-radius:8px;cursor:pointer;font-size:12.6px;font-family:inherit;font-weight:500}
@@ -2269,10 +2282,12 @@ export function mountUI(root, api, opts) {
     // 站点选择（直接读取 MP）
     const sites = state.options.sites || [];
     const chosen = new Set(sub ? sub.site_ids || [] : (subDefaults.site_ids || []));
+    // v1.10.86 常用站点分栏：固定设置里勾的站点作为「常用」默认展开，其余收进「非常用」
+    const favSites = subDefaults.site_ids || [];
     const pickerWrap = el('div', 'pts-f');
     pickerWrap.style.marginTop = '12px';
     pickerWrap.append(el('span', '', `到哪些站点找资源（来自 MoviePilot，共 ${sites.length} 个）`));
-    const picker = sitePicker(sites, chosen, sync);
+    const picker = sitePicker(sites, chosen, sync, favSites);
     pickerWrap.append(picker.node);
     sec1.append(pickerWrap);
 
@@ -2886,7 +2901,9 @@ export function mountUI(root, api, opts) {
     return { node: wrap, get: () => on };
   }
 
-  function sitePicker(sites, chosen, onChange) {
+  // favSites：常用站点域名数组（来自固定设置里勾的「常用站点」）。
+  // 有常用站点时分成两栏：常用（默认展开）+ 非常用（收起）；没有就平铺全部（固定设置用它配常用）。
+  function sitePicker(sites, chosen, onChange, favSites) {
     const node = el('div', 'pts-picker');
     const bar = el('div', 'pts-picker-bar');
     const search = textInput('', 'text', '搜索站点名称');
@@ -2902,25 +2919,62 @@ export function mountUI(root, api, opts) {
     });
     const btnNone = mkMini('清空', () => { chosen.clear(); paint(true); });
     bar.append(search, count, btnAll, btnNone);
-    const list = el('div', 'pts-sites');
-    node.append(bar, list);
+    const body = el('div', 'pts-picker-body');
+    node.append(bar, body);
 
     const boxes = {};
-    for (const site of sites) {
-      const row = el('label', 'pts-site');
-      row.dataset.text = (site.name + ' ' + site.domain).toLowerCase();
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = chosen.has(site.domain);
-      cb.addEventListener('change', () => {
-        if (cb.checked) chosen.add(site.domain); else chosen.delete(site.domain);
-        paint();
-      });
-      boxes[site.domain] = cb;
-      // 只显示站名：域名、是否可索引都不再露出
-      const nm = el('span', 'nm', site.name);
-      row.append(cb, nm);
-      list.append(row);
+    const rows = [];
+
+    // 一栏站点：标题 + 网格
+    function mkGroup(items, label) {
+      const wrap = el('div', 'pts-site-group');
+      if (label) wrap.append(el('div', 'pts-site-group-h', label));
+      const grid = el('div', 'pts-sites');
+      wrap.append(grid);
+      for (const site of items) {
+        const row = el('label', 'pts-site');
+        row.dataset.text = (site.name + ' ' + site.domain).toLowerCase();
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = chosen.has(site.domain);
+        cb.addEventListener('change', () => {
+          if (cb.checked) chosen.add(site.domain); else chosen.delete(site.domain);
+          paint();
+        });
+        boxes[site.domain] = cb;
+        // 只显示站名：域名、是否可索引都不再露出
+        const nm = el('span', 'nm', site.name);
+        row.append(cb, nm);
+        grid.append(row);
+        rows.push(row);
+      }
+      return wrap;
+    }
+
+    const favSet = new Set((favSites || []).map((d) => String(d)));
+    // 已勾选的站点也放进常用栏：订阅里选了非常用站点时，下次打开得让用户能看见（否则收在折叠里看不见）
+    for (const d of chosen) favSet.add(String(d));
+    const favs = sites.filter((s) => favSet.has(String(s.domain)));
+    const others = sites.filter((s) => !favSet.has(String(s.domain)));
+    const hasFav = (favSites || []).length > 0;
+
+    if (hasFav && favs.length) {
+      // 常用站点：默认展开
+      body.append(mkGroup(favs, '常用站点'));
+    }
+    if (hasFav && others.length) {
+      // 非常用站点：默认收起，想用再点开
+      const det = document.createElement('details');
+      det.className = 'pts-sites-fold';
+      const sum = document.createElement('summary');
+      sum.append(el('span', '', `非常用站点（${others.length}）`));
+      det.append(sum);
+      det.append(mkGroup(others, ''));
+      body.append(det);
+    }
+    if (!hasFav) {
+      // 没配常用站点（或固定设置里）：平铺全部，方便一口气勾
+      body.append(mkGroup(sites, ''));
     }
 
     function paint(full, silent) {
@@ -2931,7 +2985,7 @@ export function mountUI(root, api, opts) {
 
     search.addEventListener('input', () => {
       const kw = search.value.trim().toLowerCase();
-      for (const row of list.children) {
+      for (const row of rows) {
         row.style.display = !kw || (row.dataset.text || '').includes(kw) ? '' : 'none';
       }
     });
@@ -2995,10 +3049,12 @@ export function mountUI(root, api, opts) {
     const sites = state.options.sites || [];
     // 默认勾「固定设置」里的站点；没设就一个都不勾，避免一上来对 60 个站全量搜索
     const chosen = new Set((state.options.defaults || {}).site_ids || []);
+    // v1.10.86 常用站点分栏：固定设置勾的站点默认展开，其余收进「非常用」
+    const favSites = (state.options.defaults || {}).site_ids || [];
     const pickerWrap = el('div', 'pts-f');
     pickerWrap.style.marginTop = '12px';
     pickerWrap.append(el('span', '', '搜索站点'));
-    const picker = sitePicker(sites, chosen);
+    const picker = sitePicker(sites, chosen, undefined, favSites);
     pickerWrap.append(picker.node);
     card.append(pickerWrap);
 
@@ -3730,11 +3786,11 @@ export function mountUI(root, api, opts) {
     const defBody = el('div', 'pts-fold-body');
     defSec.append(defBody);
     defBody.append(el('div', 'pts-sec-desc',
-      '设好后新建订阅会自动带上这些站点与资源规则，不用每次都选一遍；已有订阅不会被改动，需要例外时在那个订阅里单独改即可。「找资源」也会默认勾上这些站点。'));
+      '这里勾选的站点同时是「常用站点」：新建订阅自动带上它们，订阅编辑和「找资源」里也默认展开、排在前面，没勾的站点收进「非常用站点」折叠里（想用再点开）。资源规则同理，已有订阅不会被改动，需要例外时在那个订阅里单独改即可。'));
     const defSites = new Set(def.site_ids || []);
     const defPicker = sitePicker(state.options.sites || [], defSites);
     const defPf = el('div', 'pts-f');
-    defPf.append(el('span', '', '默认站点'), defPicker.node);
+    defPf.append(el('span', '', '常用站点（默认展开）'), defPicker.node);
     defBody.append(defPf);
     const defRuleH = el('div', 'pts-sec-h');
     defRuleH.append(el('h4', '', '默认资源规则'));

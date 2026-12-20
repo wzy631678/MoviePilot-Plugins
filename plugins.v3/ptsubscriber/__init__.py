@@ -375,7 +375,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.85"
+    plugin_version = "1.10.86"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2192,9 +2192,11 @@ class PtSubscriber(_PluginBase):
                 else:
                     tail = (f"；下一集等第 {nxt} 集" if nxt
                             else ("；区间内已补齐" if one_by_one else ""))
-                entry["message"] = (f"{head}：{titles[0][:40]}" + tail
+                # v1.10.86：结果通知精简。以前这里拼「：种子名截断 + 规格齐全度」，
+                # 通知里资源行已经写了完整种子名与规格，结果行再重复一遍全是废话。
+                # 现在只留「已提交 N 条 + 剩余状态」，种子名/规格信息看上面的资源行。
+                entry["message"] = (f"{head}" + tail
                                     + (f"；{entry['spec_switch']}" if entry.get("spec_switch") else "")
-                                    + (f"；{spec_text}" if spec_text else "")
                                     + (f"；{entry['cross_site_fill']}" if entry.get("cross_site_fill")
                                        else (f"；{entry['gap_fill']}" if entry.get("gap_fill") else "")))
                 if is_movie:
@@ -2289,7 +2291,10 @@ class PtSubscriber(_PluginBase):
             lines.append(f"补齐：{entry['cross_site_fill']}")
         elif entry.get("gap_fill"):
             lines.append(f"补齐：{entry['gap_fill']}")
-        if entry.get("spec_readiness"):
+        # v1.10.86：成功提交时不写「规格齐全度」——那是选种器内部诊断，
+        # 用户要的是种子名+规格+站点常规信息，资源行已经写清了。没下到时
+        # 才保留（等待场景用户需要看清是 1080p 差 2 集还是 4K 全齐被挡）。
+        if entry.get("spec_readiness") and not submitted:
             lines.append(f"规格：{entry['spec_readiness']}")
         for item in (entry.get("items") or [])[:3]:
             eps = item.get("episodes") or []
