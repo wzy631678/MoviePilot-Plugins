@@ -469,28 +469,81 @@ def rule_chain(sub: dict) -> list[tuple[str, "RuleSet"]]:
     return chain
 
 
+_REASON_TEXT = {
+    "分辨率不符": "分辨率不符",
+    "编码不符": "编码不符",
+    "来源不符": "来源不符",
+    "无中文字幕": "无中文字幕",
+    "无特效字幕": "无特效字幕",
+    "字幕不全": "字幕不全",
+    "无字幕": "无字幕",
+    "非促销": "非免费/促销",
+    "H&R": "H&R",
+    "无 HDR": "无 HDR",
+    "含 HDR": "含 HDR",
+    "音轨不符": "音轨不符",
+    "画质不符": "画质不符",
+    "非官组": "非官组",
+    "含广告": "含广告",
+    "精简版": "精简版",
+    "体积未知": "体积未知",
+    "体积过小": "体积过小",
+    "体积过大": "体积过大",
+    "做种未知": "做种未知",
+    "做种不足": "做种不足",
+    "完成数未知": "完成数未知",
+    "完成数不足": "完成数不足",
+    "媒体库已有单集，跳过整季包": "整季包（库里已有单集）",
+    "整季包不含待补集": "整季包不含待补集",
+}
+
+
 def fallback_advice(rejected: list[dict], rules: "RuleSet") -> str:
-    """主规则 0 命中时，从被挡掉的资源里算出「站点实际有什么规格」。
+    """主规则 0 命中时，说清「站点到底有什么、卡在哪一维度」。
 
     返回 ``4K(12条)`` 这种人能读的摘要；没有可用规格时返回空串。纯函数，便于单测。
     只对「关键词/集数对得上、只是规格不符」的资源给建议，避免拿不相干的种子
     忽悠用户放宽规则。
+
+    以前只数分辨率，于是出现「站点实际有 1080p(1条)，主规则限 1080p」这种
+    自相矛盾的提示（真实原因是编码/来源/字幕不符，用户以为插件坏了）。
+    现在同时给出各维度被挡的条数，并且**主规则本来就限 1080p、站点也只有
+    1080p 时不再重复写「主规则限 1080p」**。
     """
     from collections import Counter
 
     counts: Counter[str] = Counter()
+    reasons: Counter[str] = Counter()
     for row in rejected or []:
         if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
             continue
         attrs = attrs_from_public(row.get("attrs") or {})
         for res in attrs.resolutions:
             counts[res] += 1
-    if not counts:
+        why = str(row.get("reason") or "").strip()
+        if why and why in _REASON_TEXT:
+            reasons[_REASON_TEXT[why]] += 1
+    if not counts and not reasons:
         return ""
     label = {"4k": "4K", "1080p": "1080p", "720p": "720p", "480p": "480p/SD"}
     bits = [f"{label.get(k, k)}({v}条)" for k, v in counts.most_common(3)]
-    want = "/".join(label.get(x, x) for x in (parse_rules(rules).resolutions or []))
-    return f"站点实际有 {'、'.join(bits)}" + (f"，主规则限 {want}" if want else "")
+    want_res = [str(x).lower() for x in (parse_rules(rules).resolutions or [])]
+    want = "/".join(label.get(x, x) for x in want_res)
+    parts: list[str] = []
+    if bits:
+        parts.append(f"站点实际有 {'、'.join(bits)}")
+    # 被挡的真实维度：编码 / 来源 / 字幕 / 促销…（分辨率不符就不重复说了）
+    dims = [f"{k} {v} 条" for k, v in reasons.most_common(3) if k != "分辨率不符"]
+    if dims:
+        parts.append("被挡原因：" + "、".join(dims))
+    # 只有「站点规格确实超出主规则」时才补这句；两者一致就是自相矛盾
+    if want and bits:
+        site_res = {str(k).lower() for k in counts}
+        if not site_res <= set(want_res):
+            parts.append(f"主规则限 {want}")
+    elif want:
+        parts.append(f"主规则限 {want}")
+    return "，".join(parts)
 
 
 def match_rules(

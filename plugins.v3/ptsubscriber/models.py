@@ -198,7 +198,20 @@ _PACK_RANGE_PATTERNS = (
 _PACK_WORDS = re.compile(
     r"complete|full[\s._-]*season|season[\s._-]*pack|boxset|box[\s._-]*set|"
     r"全季|整季|全集|合集|全\d{1,3}\s*[集话話]|第[0-9一二三四五六七八九十]{1,3}\s*[季部]|"
-    r"\bseason\s*\d{1,2}\b|\bs\d{1,2}\b(?!\s*[eE]\d)", re.I
+    r"\bseason\s*\d{1,2}\b", re.I
+)
+# 裸季号（Show.S01.1080p / Show.S01.2023.1080p）只是「弱整季标志」：
+# 站点写 `Renegade Immortal S01 2023 172 1080p` 是第 172 集单集，写
+# `A Record of a Mortals Journey S01 2023 1080p` 才是整季包——区别只在有没有独立集号。
+# 以前把 \bs\d{1,2}\b 直接算整季词，单集同时得到 ep=172 和 pack=True，
+# 库里已有单集时被「跳过整季包」整批挡掉，站点有资源却一直「还没更新」。
+_PACK_WEAK_WORDS = re.compile(r"\bs\d{1,2}\b(?!\s*[eE]\d)", re.I)
+# 裸季号后面跟的「独立数字」＝集号候选：S01 2023 206 / S01.206 / S01 2023 1080p(无)
+# 只取 1~3 位、且不是年份/分辨率/编码的数字，避免把 2023、1080 当集号。
+_LOOSE_EP_AFTER_SEASON = re.compile(
+    r"\bs\d{1,2}\b(?!\s*[eE]\d)(?:\s*[.\-_ ]\s*(?:19|20)\d{2})?"
+    r"\s*[.\-_ ]\s*(\d{1,3})(?!\d)",
+    re.I,
 )
 _MAX_PACK_EPS = 999
 
@@ -228,8 +241,6 @@ def episode_coverage(
     # 有明确单集号且没有集数范围，就是单集——哪怕标题里写了「第一季 第3集」
     if not text or (strict_ep is not None and not has_range):
         return False, []
-    if not (has_range or _PACK_WORDS.search(text)):
-        return False, []
 
     def _span() -> tuple[int, int]:
         start = int(ep_start or 0) or 1
@@ -242,6 +253,25 @@ def episode_coverage(
     if not hi:
         return False, []
     scope = set(range(lo, hi + 1))
+
+    # 站点常把年份粘在季号后面（S01 2023 206 / S01 2023 1080p），这种写法里
+    # 独立出现的数字可能正是集号。有集号就按单集处理，绝不判成整季包。
+    loose_ep = None
+    if not has_range and _PACK_WEAK_WORDS.search(text):
+        m = _LOOSE_EP_AFTER_SEASON.search(text)
+        if m:
+            try:
+                loose_ep = int(m.group(1))
+            except (TypeError, ValueError):
+                loose_ep = None
+        if loose_ep is not None and not (1 <= loose_ep <= _MAX_PACK_EPS):
+            loose_ep = None
+    if loose_ep is not None:
+        return False, []
+
+    has_strong = bool(_PACK_WORDS.search(text))
+    if not (has_range or has_strong or _PACK_WEAK_WORDS.search(text)):
+        return False, []
 
     ranged: set[int] = set()
     for pattern in _PACK_RANGE_PATTERNS:
@@ -261,11 +291,59 @@ def episode_coverage(
         break
     if ranged:
         return True, sorted(ranged)
-    # 没有明确集数范围，但有整季词（Season 1 / 全集 / Complete / S01）：
+    # 没有明确集数范围，但有整季词（Season 1 / 全集 / Complete）或裸季号 S01：
     # 按订阅区间认定覆盖，之后由选种器只挑真正缺的集。
-    if _PACK_WORDS.search(text):
+    if has_strong or _PACK_WEAK_WORDS.search(text):
         return True, sorted(scope)
     return False, []
+
+
+_SPEC_TAIL = re.compile(
+    r"^(?:[0-9]{3,4}p|[248]k|4k|web[-._]?dl|webrip|bluray|blu[-._]ray|remux|hdtv|"
+    r"dvdrip|h\.?26[45]|x26[45]|hevc|avc|aac|ac3|ddp?[0-9.]*|flac|atmos|truehd|"
+    r"10bit|8bit|hdr[0-9]*|sdr|dv|dovi|chs|cht|eng|gb|big5|"
+    r"内嵌|中字|中文字幕|国语|双语|简中|繁中|国配|粤语)$", re.I)
+_TAIL_EP = re.compile(r"^(?:[sS]\d{1,2}[eE]\d{1,4}|[eE][pP]?\d{1,4}|\d{1,3})$")
+_YEAR = re.compile(r"^(?:19|20)\d{2}$")
+_SEASON_TOKEN = re.compile(r"^[sS]\d{1,2}$")
+
+
+def short_title(title: str, limit: int = 28) -> str:
+    """把种子标题压短，但绝不把集号截掉。
+
+    运行记录里以前直接 ``title[:28]``，结果 ``Renegade Immortal S01 2023 172
+    1080p`` 被切成 ``Renegade Immortal S01 2023 1``、``A Good Day to Ascend
+    S01E2026`` 被切成 ``A Good Day to Ascend S01E202``——用户看到「第 1 集 /
+    第 202 集 关键词/集数不符」，而种子实际是第 172 / 26 集，记录自己打自己的脸。
+    这里先剥掉尾部规格词（1080p/WEB-DL/H265…），再保证集号原样保留。
+    """
+    text = " ".join(str(title or "").split())
+    if len(text) <= limit:
+        return text
+    tokens = text.split(" ")
+    # 1) 剥尾部规格词，标题变短往往就够了
+    while len(" ".join(tokens)) > limit and len(tokens) > 1 and _SPEC_TAIL.match(tokens[-1]):
+        tokens.pop()
+    out = " ".join(tokens)
+    if len(out) <= limit:
+        return out
+    # 2) 末尾若是集号（172 / S01E26 / EP26），整段保留，只压前面的剧名。
+    #    注意排除年份（2023）和裸季号（S01）——它们不是集号，压掉才不误导。
+    tail = tokens[-1] if len(tokens) > 1 else ""
+    if (tail and _TAIL_EP.match(tail) and not _YEAR.match(tail)
+            and not _SEASON_TOKEN.match(tail) and len(tail) + 4 <= limit):
+        head = " ".join(tokens[:-1])
+        room = limit - len(tail) - 2          # 留出 "… "
+        if len(head) > room:
+            head = head[:room]
+            if " " in head:
+                head = head[:head.rfind(" ")]
+        return f"{head.rstrip(' ._-')}… {tail}"
+    # 3) 兜底：按词边界截断
+    cut = out[:limit]
+    if " " in cut:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip(" ._-") + "…"
 
 
 def parse_season(title: str) -> int | None:
@@ -394,6 +472,58 @@ def parse_episode(title: str) -> int | None:
     return None
 
 
+def parse_episode_in_range(title: str, ep_start: int | None = None,
+                           ep_end: int | None = None,
+                           total_eps: int | None = None) -> int | None:
+    """带区间校正的集号解析：修「S01E2026」这种年份粘在集号后面被认成第 202 集。
+
+    站点标题经常把年份直接贴在集号后面、中间不带空格：
+    ``A Good Day to Ascend S01E2026 1080p``（实际是第 26 集 + 2026 年）。
+    正则 ``S\\d{1,2}E(\\d{1,3})`` 会贪婪地先吃到 ``202``，于是目标第 26 集
+    被判成「关键词/集数不符」，站点明明有资源却一直等——用户反馈的正是这种。
+
+    这里只在「解析出的集号明显超出订阅区间」时才退化：把数字串的前缀逐位去掉，
+    取第一个落回区间内的后缀（``2026`` → ``026`` → 26）。区间内解析出来的
+    结果一律不动，避免把真正的第 202 集改坏。
+    """
+    text = str(title or "")
+    plain = parse_episode(text)
+    try:
+        lo = int(ep_start or 0) or 1
+        hi = int(ep_end or 0) or int(total_eps or 0) or 0
+    except (TypeError, ValueError):
+        return plain
+    # 区间不清楚、或集号本来就在区间里：保持原样
+    if not hi or (plain is not None and plain <= hi):
+        return plain
+    # 只在 SxxEyy / 第N集 这种「明确单集」格式上退化，裸数字规则容易误伤。
+    # 注意 EPISODE_PATTERNS 里是 \d{1,3}，遇到 S01E2026 只会吃到 202，
+    # 所以这里用宽松正则重新抓完整数字串，再按「区间上限的位数」截后缀。
+    width = len(str(hi))
+    loose = (
+        re.compile(r"[sS]\d{1,2}[eE](\d+)"),
+        re.compile(r"[eE][pP]?(\d+)"),
+        re.compile(r"第\s*(\d+)\s*[集话話]"),
+    )
+    for pattern in loose:
+        m = pattern.search(text)
+        if not m:
+            continue
+        raw = m.group(1)
+        if len(raw) <= width:
+            break
+        # 2026 → 26（区间 1-30）：集号 + 年份粘连时取等长后缀；
+        # 落在区间内才认，否则按原值，不把真正的第 202 集改坏。
+        try:
+            num = int(raw[-width:])
+        except (TypeError, ValueError):
+            break
+        if lo <= num <= hi:
+            return num
+        break
+    return plain
+
+
 _RES_LABELS = {"4k": "4K", "1080p": "1080p", "720p": "720p", "480p": "480p"}
 
 
@@ -445,7 +575,9 @@ def match_title(
             return False, None
     if kind == "movie":
         return True, None
-    episode = parse_episode(title)
+    # 带区间解析：站点把年份贴在集号后面（S01E2026 = 第 26 集 + 2026 年）时
+    # 会先被认成第 202 集，目标集永远对不上，站点有资源却一直「还没更新」。
+    episode = parse_episode_in_range(title, ep_start, ep_end)
     if season is not None:
         found = parse_season(title)
         # 标题里能认出季/部且对不上，才排除；认不出的（纯集数命名）放行
