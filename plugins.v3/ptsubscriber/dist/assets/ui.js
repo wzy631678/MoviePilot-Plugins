@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.41';
+const UI_VERSION = '1.5.42';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -150,10 +150,10 @@ const CSS = `
 .pts-tgl{display:inline-flex;align-items:center;gap:9px;font-size:13px;cursor:pointer;user-select:none}
 .pts-ov{position:fixed;inset:0;background:rgba(15,17,23,.55);backdrop-filter:blur(3px);z-index:3000;display:flex;align-items:center;justify-content:center;padding:22px}
 .pts-form{background:var(--sur);color:var(--on);border-radius:18px;width:min(1100px,100%);max-height:calc(100vh - 44px);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 26px 70px rgba(0,0,0,.4);border:1px solid var(--line)}
-.pts-form-head{display:flex;align-items:center;gap:12px;padding:15px 20px;border-bottom:1px solid var(--line);flex:none}
+.pts-form-head{display:flex;align-items:center;gap:12px;padding:13px 18px;border-bottom:1px solid var(--line);flex:none}
 .pts-form-head .mid{flex:1;min-width:0}
-.pts-form-title{font-size:15.5px;font-weight:750}
-.pts-form-sub{font-size:12px;color:var(--muted);margin-top:1px}
+.pts-form-title{font-size:15px;font-weight:750;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pts-form-sub{font-size:11.8px;color:var(--muted);margin-top:2px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pts-form-body{display:grid;grid-template-columns:1fr 302px;overflow:hidden;flex:1;min-height:0}
 .pts-form-main{padding:20px;overflow:auto}
 .pts-summary{border-left:1px solid var(--line);padding:20px;overflow:auto;background:var(--sur2)}
@@ -204,6 +204,15 @@ const CSS = `
 .pts-site .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.35}
 .pts-site .dom{color:var(--muted);font-size:10.6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.2}
 .pts-site .pts-pill{grid-column:1 / -1;justify-self:start;margin-top:2px}
+/* v1.10.87 固定设置·常用站点行：站名勾选 + 「默认自带」子勾选并排，互不干扰 */
+.pts-site-fix{justify-content:space-between;gap:10px;padding:6px 8px;cursor:default}
+.pts-site-fix:hover{background:var(--sur2)}
+.pts-site-main{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;flex:1}
+.pts-site-main .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.35}
+.pts-site-def{display:inline-flex;align-items:center;gap:5px;cursor:pointer;flex:none;font-size:11px;color:var(--muted);padding:2px 7px;border:1px solid var(--line);border-radius:999px;background:var(--sur);transition:.15s}
+.pts-site-def:hover{color:var(--acc);border-color:rgba(139,92,246,.4)}
+.pts-site-def input{accent-color:var(--acc);margin:0;flex:none;width:13px;height:13px}
+.pts-site-def:has(input:checked){color:var(--acc);border-color:rgba(139,92,246,.5);background:rgba(139,92,246,.08);font-weight:650}
 /* 非常用站点折叠块 */
 .pts-sites-fold{background:var(--sur2);border:1px dashed var(--line);border-radius:10px;padding:7px 9px}
 .pts-sites-fold>summary{list-style:none;user-select:none;cursor:pointer;display:flex;align-items:center;gap:7px;margin:0}
@@ -351,6 +360,12 @@ const CSS = `
   .pts-grid2,.pts-grid3{grid-template-columns:1fr}
   .pts-ov{padding:0}
   .pts-form{border-radius:0;max-height:100vh;height:100vh;width:100%}
+  /* 窄屏头部更紧凑：标题/说明不竖排、按钮收窄，减少标头空隙 */
+  .pts-form-head{padding:10px 13px;gap:8px}
+  .pts-form-title{font-size:14px}
+  .pts-form-sub{font-size:11px;max-width:46vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pts-form-head .pts-btn{padding:7px 11px;font-size:12.4px}
+  .pts-form-head .pts-btn svg{width:13px;height:13px}
 }
 `;
 
@@ -2281,9 +2296,10 @@ export function mountUI(root, api, opts) {
 
     // 站点选择（直接读取 MP）
     const sites = state.options.sites || [];
+    // chosen=新建订阅时默认自带的站点（固定设置 site_ids），编辑时用订阅自己的
     const chosen = new Set(sub ? sub.site_ids || [] : (subDefaults.site_ids || []));
-    // v1.10.86 常用站点分栏：固定设置里勾的站点作为「常用」默认展开，其余收进「非常用」
-    const favSites = subDefaults.site_ids || [];
+    // v1.10.87 常用站点分栏：固定设置里勾的「常用站点」默认展开，其余收进「非常用」
+    const favSites = subDefaults.fav_site_ids || subDefaults.site_ids || [];
     const pickerWrap = el('div', 'pts-f');
     pickerWrap.style.marginTop = '12px';
     pickerWrap.append(el('span', '', `到哪些站点找资源（来自 MoviePilot，共 ${sites.length} 个）`));
@@ -2310,7 +2326,9 @@ export function mountUI(root, api, opts) {
     const tglWrap = el('div', 'pts-bar');
     tglWrap.style.margin = '14px 0 0';
     tglWrap.style.gap = '22px';
-    const tglEnabled = toggle('启用任务', sub ? !!sub.enabled : true, sync);
+    // 保存任务/保存并执行后自动启用：默认打开，用户想停用再点掉即可
+    const tglEnabled = toggle('启用任务', true, sync);
+    tglEnabled.node.title = '保存任务 / 保存并执行后任务自动启用，到点自动去找资源；不想追了可在任务卡片上停用';
     const tglNotify = toggle('发送通知', sub ? sub.notify !== false : true, sync);
     tglNotify.node.title = '下到资源后推到 MoviePilot 通知（QQ / 微信 / TG 等，取决于 MP 设置 → 通知）';
     const tglPack = toggle('优先整季包', sub ? sub.pack_first !== false : true, sync);
@@ -2903,7 +2921,12 @@ export function mountUI(root, api, opts) {
 
   // favSites：常用站点域名数组（来自固定设置里勾的「常用站点」）。
   // 有常用站点时分成两栏：常用（默认展开）+ 非常用（收起）；没有就平铺全部（固定设置用它配常用）。
-  function sitePicker(sites, chosen, onChange, favSites) {
+  // opts.mode==='fix' 时是「固定设置」模式：chosen 表示常用站点，每个常用站点旁再多勾
+  // 「默认自带」（defaultSites），决定新建订阅/找资源时是否自动勾上。订阅/找资源用默认模式。
+  function sitePicker(sites, chosen, onChange, favSites, opts) {
+    opts = opts || {};
+    const fixMode = opts.mode === 'fix';
+    const defSites = opts.defaultSites || new Set();   // fix 模式下：默认自带站点集合
     const node = el('div', 'pts-picker');
     const bar = el('div', 'pts-picker-bar');
     const search = textInput('', 'text', '搜索站点名称');
@@ -2915,36 +2938,72 @@ export function mountUI(root, api, opts) {
     };
     const btnAll = mkMini('全选', () => {
       sites.forEach((s) => { if (s.is_active !== false) chosen.add(s.domain); });
+      // 全选进常用栏的站点，默认也全部设为默认自带（固定设置里一键常用即默认）
+      if (fixMode) sites.forEach((s) => { if (s.is_active !== false) defSites.add(s.domain); });
       paint(true);
     });
-    const btnNone = mkMini('清空', () => { chosen.clear(); paint(true); });
+    const btnNone = mkMini('清空', () => { chosen.clear(); if (fixMode) defSites.clear(); paint(true); });
     bar.append(search, count, btnAll, btnNone);
     const body = el('div', 'pts-picker-body');
     node.append(bar, body);
 
     const boxes = {};
+    const defBoxes = {};
     const rows = [];
 
-    // 一栏站点：标题 + 网格
-    function mkGroup(items, label) {
+    // 一栏站点：标题 + 网格。fixMode 的常用栏里每行是 div，站名勾选和「默认自带」勾选分开。
+    function mkGroup(items, label, isFav) {
       const wrap = el('div', 'pts-site-group');
       if (label) wrap.append(el('div', 'pts-site-group-h', label));
       const grid = el('div', 'pts-sites');
       wrap.append(grid);
       for (const site of items) {
+        const text = (site.name + ' ' + site.domain).toLowerCase();
+        if (fixMode && isFav) {
+          // 固定设置·常用站点栏：站名勾选 + 「默认自带」子勾选分开，不互相干扰
+          const row = el('div', 'pts-site pts-site-fix');
+          row.dataset.text = text;
+          const main = el('label', 'pts-site-main');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = chosen.has(site.domain);
+          cb.addEventListener('change', () => {
+            if (cb.checked) chosen.add(site.domain); else { chosen.delete(site.domain); defSites.delete(site.domain); }
+            paint();
+          });
+          boxes[site.domain] = cb;
+          main.append(cb, el('span', 'nm', site.name));
+          const dlab = el('label', 'pts-site-def');
+          dlab.title = '新建订阅 / 找资源时自动勾选这个站点';
+          const dc = document.createElement('input');
+          dc.type = 'checkbox';
+          dc.checked = defSites.has(site.domain);
+          dc.addEventListener('change', () => {
+            if (dc.checked) defSites.add(site.domain); else defSites.delete(site.domain);
+            paint();
+          });
+          defBoxes[site.domain] = dc;
+          dlab.append(dc, el('span', '', '默认自带'));
+          row.append(main, dlab);
+          grid.append(row);
+          rows.push(row);
+          continue;
+        }
+        // 非常用栏 / 订阅·找资源页：整行 label，点击即勾选
         const row = el('label', 'pts-site');
-        row.dataset.text = (site.name + ' ' + site.domain).toLowerCase();
+        row.dataset.text = text;
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.checked = chosen.has(site.domain);
         cb.addEventListener('change', () => {
           if (cb.checked) chosen.add(site.domain); else chosen.delete(site.domain);
+          // 从常用栏取消勾选时，默认自带也一并清掉，避免留着看不见的默认值
+          if (fixMode && !cb.checked) defSites.delete(site.domain);
           paint();
         });
         boxes[site.domain] = cb;
         // 只显示站名：域名、是否可索引都不再露出
-        const nm = el('span', 'nm', site.name);
-        row.append(cb, nm);
+        row.append(cb, el('span', 'nm', site.name));
         grid.append(row);
         rows.push(row);
       }
@@ -2960,7 +3019,7 @@ export function mountUI(root, api, opts) {
 
     if (hasFav && favs.length) {
       // 常用站点：默认展开
-      body.append(mkGroup(favs, '常用站点'));
+      body.append(mkGroup(favs, '常用站点', true));
     }
     if (hasFav && others.length) {
       // 非常用站点：默认收起，想用再点开
@@ -2978,8 +3037,13 @@ export function mountUI(root, api, opts) {
     }
 
     function paint(full, silent) {
-      if (full) for (const [domain, cb] of Object.entries(boxes)) cb.checked = chosen.has(domain);
-      count.textContent = `已选 ${chosen.size}`;
+      if (full) {
+        for (const [domain, cb] of Object.entries(boxes)) cb.checked = chosen.has(domain);
+        for (const [domain, dc] of Object.entries(defBoxes)) dc.checked = defSites.has(domain);
+      }
+      count.textContent = fixMode
+        ? `常用 ${chosen.size} · 默认自带 ${defSites.size}`
+        : `已选 ${chosen.size}`;
       if (onChange && !silent) onChange();
     }
 
@@ -2994,6 +3058,7 @@ export function mountUI(root, api, opts) {
     return {
       node,
       get: () => Array.from(chosen),
+      getDefaults: () => (fixMode ? Array.from(defSites) : Array.from(chosen)),
       // 「找资源」切换订阅时，把这条订阅的站点一次性勾上（传空数组就是全清）
       set: (list) => {
         chosen.clear();
@@ -3047,10 +3112,11 @@ export function mountUI(root, api, opts) {
     card.append(metaPicker.node);
 
     const sites = state.options.sites || [];
-    // 默认勾「固定设置」里的站点；没设就一个都不勾，避免一上来对 60 个站全量搜索
+    // 默认勾「固定设置」里的默认自带站点；没设就一个都不勾，避免一上来对 60 个站全量搜索
     const chosen = new Set((state.options.defaults || {}).site_ids || []);
-    // v1.10.86 常用站点分栏：固定设置勾的站点默认展开，其余收进「非常用」
-    const favSites = (state.options.defaults || {}).site_ids || [];
+    // v1.10.87 常用站点分栏：固定设置勾的「常用站点」默认展开，其余收进「非常用」
+    const favSites = (state.options.defaults || {}).fav_site_ids
+      || (state.options.defaults || {}).site_ids || [];
     const pickerWrap = el('div', 'pts-f');
     pickerWrap.style.marginTop = '12px';
     pickerWrap.append(el('span', '', '搜索站点'));
@@ -3780,17 +3846,20 @@ export function mountUI(root, api, opts) {
     const defSum = document.createElement('summary');
     defSum.className = 'pts-sec-h';
     defSum.append(el('h4', '', '固定设置（新建订阅默认）'),
-      el('span', 'pts-muted', (def.site_ids || []).length
-        ? `已设 ${def.site_ids.length} 个站点 · 点开修改` : '可选 · 提前设好默认站点与规则'));
+      el('span', 'pts-muted', (def.fav_site_ids || def.site_ids || []).length
+        ? `已设 ${(def.fav_site_ids || def.site_ids || []).length} 个常用站点 · 点开修改`
+        : '可选 · 提前设好常用站点、默认自带与规则'));
     defSec.append(defSum);
     const defBody = el('div', 'pts-fold-body');
     defSec.append(defBody);
     defBody.append(el('div', 'pts-sec-desc',
-      '这里勾选的站点同时是「常用站点」：新建订阅自动带上它们，订阅编辑和「找资源」里也默认展开、排在前面，没勾的站点收进「非常用站点」折叠里（想用再点开）。资源规则同理，已有订阅不会被改动，需要例外时在那个订阅里单独改即可。'));
-    const defSites = new Set(def.site_ids || []);
-    const defPicker = sitePicker(state.options.sites || [], defSites);
+      '分两层：先勾「常用站点」（订阅编辑和「找资源」里默认展开、排在前面，没勾的收进「非常用站点」折叠）；再在常用站点里勾「默认自带」——只有默认自带的站点会在新建订阅 / 找资源时自动勾上，常用但没勾默认自带只是展示方便，不强制带出。资源规则同理，已有订阅不会被改动，需要例外时在那个订阅里单独改即可。'));
+    const defFavSet = new Set((def.fav_site_ids || def.site_ids || []).map(String));
+    const defDefSet = new Set((def.site_ids || []).map(String));
+    const defPicker = sitePicker(state.options.sites || [], defFavSet, null,
+      Array.from(defFavSet), { mode: 'fix', defaultSites: defDefSet });
     const defPf = el('div', 'pts-f');
-    defPf.append(el('span', '', '常用站点（默认展开）'), defPicker.node);
+    defPf.append(el('span', '', '常用站点（默认展开）· 常用站点里再勾「默认自带」'), defPicker.node);
     defBody.append(defPf);
     const defRuleH = el('div', 'pts-sec-h');
     defRuleH.append(el('h4', '', '默认资源规则'));
@@ -3804,7 +3873,10 @@ export function mountUI(root, api, opts) {
       defStatus.textContent = '保存中…';
       try {
         const r = await call('POST', 'defaults', {
-          site_ids: defPicker.get(), rules: effectiveRules(defRuleCtl.collect()),
+          // 常用站点 = 分栏里勾的；默认自带 = 常用站点里再勾「默认自带」的
+          fav_site_ids: defPicker.get(),
+          site_ids: defPicker.getDefaults(),
+          rules: effectiveRules(defRuleCtl.collect()),
         });
         defStatus.textContent = r.ok ? (r.message || '已保存') : (r.message || '保存失败');
         if (r.ok && r.defaults && state.options) state.options.defaults = r.defaults;

@@ -331,18 +331,34 @@ class Store:
         """「运行记录 → 固定设置」里存的默认站点与默认规则。
 
         只影响新建订阅 / 找资源的初始值，已有订阅不受影响，随时可在单个订阅里改。
+
+        两个站点概念（v1.10.87 起区分）：
+          - fav_site_ids  常用站点：订阅编辑 / 找资源里默认展开、排在前面；
+          - site_ids      默认自带：新建订阅 / 找资源时自动勾选上。
+        老数据只有 site_ids 时，fav_site_ids 回退成 site_ids（常用=默认自带），不破坏旧配置。
         """
         raw = self.backend.load("defaults", {}) or {}
-        return raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict) or not raw:
+            return {}
+        data = dict(raw)
+        if not data.get("fav_site_ids"):
+            data["fav_site_ids"] = list(data.get("site_ids") or [])
+        return data
 
     def save_defaults(self, payload: dict) -> dict:
         payload = payload or {}
         site_ids = [str(x).strip() for x in (payload.get("site_ids") or [])
                     if str(x or "").strip()]
+        fav_site_ids = [str(x).strip() for x in (payload.get("fav_site_ids") or [])
+                        if str(x or "").strip()]
+        # 常用站点没传时回退成默认自带（兼容旧前端只传 site_ids 的场景）
+        if not fav_site_ids:
+            fav_site_ids = list(site_ids)
         # 用 parse_rules 规范化：非法字段/值直接丢掉，前端拿到的永远是一份干净规则
         rules = parse_rules(payload.get("rules") or {}).model_dump(mode="json")
-        data = {"site_ids": list(dict.fromkeys(site_ids)), "rules": rules,
-                "updated_at": _now()}
+        data = {"site_ids": list(dict.fromkeys(site_ids)),
+                "fav_site_ids": list(dict.fromkeys(fav_site_ids)),
+                "rules": rules, "updated_at": _now()}
         self.backend.save("defaults", data)
         return data
 
