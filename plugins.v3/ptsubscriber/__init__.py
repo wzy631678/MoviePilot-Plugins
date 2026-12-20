@@ -375,7 +375,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.84"
+    plugin_version = "1.10.85"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -412,8 +412,12 @@ class PtSubscriber(_PluginBase):
         self._qq_image_proxy = bool(cfg.get("qq_image_proxy", True))
         # 接管 MP 探索页的「订阅」：开启后，探索页点订阅自动复制成插件订阅，
         # 并可顺手删掉 MP 那条，这样用户就只走插件订阅，不用再碰 MP 自带的。
-        self._capture_mp = bool(cfg.get("capture_mp_subscribe", False))
-        self._capture_mp_delete = bool(cfg.get("capture_mp_delete", False))
+        # 默认开启（装了这个插件就是为了走插件订阅）；老用户若显式关过则保持关闭。
+        self._capture_mp = bool(cfg.get("capture_mp_subscribe", True))
+        self._capture_mp_delete = bool(cfg.get("capture_mp_delete", True))
+        # 首次升级到「接管默认开启」版本时，把两个开关持久化为开启，让升级用户也默认走插件订阅。
+        # 之后用户想关就关（迁移标记已写入，不会被重置）。
+        self._migrate_capture_defaults(cfg)
         self.store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
         # 老订阅里插件早/上一版默认的 03:00、20:00 统一搬到晚上 19:00（自己定过时间的模式不动）
@@ -473,6 +477,30 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:
             logger.error(f"[{self.plugin_name}] 调度器启动失败：{type(exc).__name__}: {exc}")
             self._scheduler = None
+
+    def _migrate_capture_defaults(self, cfg: dict) -> None:
+        """首次升级到「接管默认开启」版本时，把两个开关持久化为开启。
+
+        老版本（≤1.10.84）里这两个开关默认是 False；用户升级到默认开启的版本后，
+        若配置里存的是 False（旧默认被保存过），就一次性改回 True，让升级用户也
+        默认走插件订阅。迁移标记写入后，用户想关就关，不会被再次重置。
+        """
+        try:
+            if self.get_data(key="_capture_default_migrated"):
+                return
+            new_cfg = dict(cfg)
+            dirty = False
+            for key in ("capture_mp_subscribe", "capture_mp_delete"):
+                if not new_cfg.get(key, True):
+                    new_cfg[key] = True
+                    dirty = True
+            if dirty:
+                self.update_config(new_cfg)
+                self._capture_mp = bool(new_cfg.get("capture_mp_subscribe", True))
+                self._capture_mp_delete = bool(new_cfg.get("capture_mp_delete", True))
+            self.save_data(key="_capture_default_migrated", value=True)
+        except Exception as exc:  # noqa: BLE001 - 迁移失败不影响启动
+            logger.debug(f"[{self.plugin_name}] 接管开关默认迁移跳过：{type(exc).__name__}: {exc}")
 
     def _self_check(self) -> None:
         """在 MP 主进程内自检数据源（此时启动组合根已就绪），只记数量不记凭据。"""
@@ -576,6 +604,21 @@ class PtSubscriber(_PluginBase):
                 "name": "enabled", "label": "启用插件", "type": "switch",
                 "default": True, "help": "关闭后所有订阅与远程指令都停用。",
             },
+            # ---- 固定设置：探索页订阅接管（装了这个插件就是为了走插件订阅）----
+            {
+                "name": "capture_mp_subscribe", "label": "接管探索页的「订阅」", "type": "switch",
+                "default": True,
+                "help": "开启后，在 MoviePilot 探索页点「订阅」时，插件会自动把这条订阅复制成本插件订阅（站点/分辨率/包含词/总集数照搬），你就不用再手动进插件「从 MP 导入」。关闭则完全不动 MP 自带订阅，两边互不影响。默认开启。",
+            },
+            {
+                "name": "capture_mp_delete", "label": "接管后删除 MP 那条订阅", "type": "switch",
+                "default": True,
+                "help": "配合上方「接管探索页的订阅」使用：复制进插件成功后，顺手把 MoviePilot 自带的那条删掉，避免插件和 MP 各下一遍。关闭则 MP 里保留原订阅。默认开启。",
+            },
+            {
+                "type": "divider", "name": "ptsub_capture_divider",
+            },
+            # ---- 通用设置 ----
             {
                 "name": "max_results", "label": "每站最多抓多少条", "type": "number",
                 "default": 50, "help": "站点搜索时每个站点最多取多少条资源，10-200。",
@@ -584,16 +627,6 @@ class PtSubscriber(_PluginBase):
                 "name": "qq_image_proxy", "label": "QQ 通知图片走官方素材库", "type": "switch",
                 "default": True,
                 "help": "QQ 的 Markdown 图片由开放平台去下载转存公网 URL，TMDB 图床在它那侧常拉不到，只剩破图。开启后插件把图片上传到 QQ 官方素材库，通知里改用 qqbot-media:// 引用（发送时由平台转存，不依赖外部网络）；同一张图会缓存复用。上传失败时才回退到 media.themoviedb.org 域名。",
-            },
-            {
-                "name": "capture_mp_subscribe", "label": "接管探索页的「订阅」", "type": "switch",
-                "default": False,
-                "help": "开启后，在 MoviePilot 探索页点「订阅」时，插件会自动把这条订阅复制成本插件订阅（站点/分辨率/包含词/总集数照搬），你就不用再手动进插件「从 MP 导入」。关闭则完全不动 MP 自带订阅，两边互不影响。",
-            },
-            {
-                "name": "capture_mp_delete", "label": "接管后删除 MP 那条订阅", "type": "switch",
-                "default": False,
-                "help": "配合上方「接管探索页的订阅」使用：复制进插件成功后，顺手把 MoviePilot 自带的那条删掉，避免插件和 MP 各下一遍。关闭则 MP 里保留原订阅。",
             },
         ]
         return form, {
