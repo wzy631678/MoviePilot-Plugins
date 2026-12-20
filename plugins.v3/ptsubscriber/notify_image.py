@@ -185,7 +185,7 @@ def _upload_media(url: str, token: str) -> dict:
     """下载原图并上传到 QQ 素材库，返回 {ref, image_id, used}。
 
     图床域名互为备选：补丁把 image 换成 media.themoviedb.org 后再传进来，
-    个别海报在换过的域名上拉不动，就回原域名再试一次，别让通知变破图。
+    个别海报在换过的域名上拉不动，就回原域名 / wsrv.nl 代理再试，别让通知变破图。
     """
     from app.adapters.network.http import RequestUtils
 
@@ -193,9 +193,18 @@ def _upload_media(url: str, token: str) -> dict:
     cands = [url, _cache_key(url)]
     if url.startswith("https://image.tmdb.org"):
         cands.append(proxy_tmdb_image(url))
+    # v1.10.90：media.themoviedb.org 也拉不动时，再加 wsrv.nl 反代兜底
+    # （QQ 平台拉公网 TMDB 不稳定，多一个可下载的源多一分成功率）
+    for base in ("https://media.themoviedb.org", "https://image.tmdb.org"):
+        if url.startswith(base):
+            tail = url[len(base):]
+            cands.append("https://wsrv.nl/?url=image.tmdb.org" + tail)
+            break
     data = b""
     err = ""
+    tried: list[str] = []
     for cand in dict.fromkeys(c for c in cands if str(c or "").startswith("http")):
+        tried.append(str(cand)[:80])
         try:
             resp = req.get_res(cand, headers={"User-Agent": "PtSubscriber/1.0"})
         except Exception as exc:  # noqa: BLE001
@@ -206,7 +215,7 @@ def _upload_media(url: str, token: str) -> dict:
             break
         err = "无响应或空内容"
     if not data:
-        raise RuntimeError(f"原图下载失败（{err}）")
+        raise RuntimeError(f"原图下载失败（{err}；试过：{'、'.join(tried) or '无'}）")
     if len(data) > 10 * 1024 * 1024:
         raise RuntimeError("原图超过 10MB 上限")
     md5 = hashlib.md5(data).hexdigest()
@@ -280,14 +289,14 @@ def qq_media_ref(url: str) -> str:
             return ""
         entry = None
         err = ""
-        for attempt in range(2):
+        # v1.10.90：重试从 2 次提到 3 次，间歇递增，扛住 QQ 素材库偶发抖动
+        for attempt in range(3):
             try:
                 entry = _upload_media(text, token)
                 break
             except Exception as exc:  # noqa: BLE001 - 上传失败不能影响通知
                 err = f"{type(exc).__name__}: {exc}"
-                if attempt == 0:
-                    time.sleep(0.6)
+                time.sleep(0.5 + 0.7 * attempt)
         if not entry:
             _last_error.update(at=time.time(), url=text, message=err)
             logger.warning(f"[PtSubscriber] QQ 素材上传失败，本次沿用原图 URL：{err}")
