@@ -194,6 +194,10 @@ _PACK_RANGE_PATTERNS = (
     re.compile(r"[全共]\s*(\d{1,3})\s*[集话話]", re.I),
     # [01-12] / 【1-12】
     re.compile(r"[\[【]\s*(\d{1,3})\s*[-~～至]\s*(\d{1,3})\s*[\]】]"),
+    # 裸数字区间（站点分季打包最常这么写）：S01 2023 1-50 / 51-100 / 101-200 1080p
+    # 必须要求前后是分隔符或字符串边界，避免把 1080p 的 "080"、编码里的数字当区间。
+    re.compile(
+        r"(?<![\d])(\d{1,3})\s*[-~～至]\s*(\d{1,3})(?![\d]|p\b|P\b)", re.I),
 )
 _PACK_WORDS = re.compile(
     r"complete|full[\s._-]*season|season[\s._-]*pack|boxset|box[\s._-]*set|"

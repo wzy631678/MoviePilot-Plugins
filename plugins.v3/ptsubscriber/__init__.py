@@ -25,6 +25,7 @@ except ImportError:  # 兼容旧版宿主
 
 from . import intercept, notify_image, remote, remote_ui, transferfix
 from .core import (
+    PACK_GAP_MIN,
     Store, candidate_group, cross_site_rescue, downloaded_spec, filter_candidates,
     gap_fill_text, pick_cross_site_fill, pick_for_episodes, pick_gap_fill,
     pref_from_attrs, pref_score, pref_summary, pref_text, pubdate_hhmm,
@@ -370,7 +371,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.81"
+    plugin_version = "1.10.82"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -798,21 +799,15 @@ class PtSubscriber(_PluginBase):
 
     @staticmethod
     def _allow_pack(sub: dict) -> bool:
-        """媒体库里已经有单集资源了，就没必要再下整季包。
+        """「优先整季包」总开关：允许不允许考虑整季包 / 分季打包。
 
-        订阅表单里的「优先整季包」是总开关；关掉或库里已有单集时，一律只按
-        缺集下单集，省得整季包把已入库的集再下一遍、还和单集刮削成两个条目。
-        站点只有整季包时不会闷着等：运行记录里会写清「站点只有整季包」，
-        见 ``_run_sub`` 的 0 命中分支。
+        这里只读用户的开关，不再因为「库里已有单集」就一律拒绝——
+        值不值得下这个包要按「这个包能补多少集」算，那是候选级的事，
+        在 ``filter_candidates`` 里逐条判断（见 PACK_GAP_MIN）。
+        以前在这里一刀切，凡人修仙传这种「1-200 有分季打包、201 之后才是分集」
+        的剧，只要下过一集单集就再也下不了打包季，0 命中死等。
         """
-        if not bool(sub.get("pack_first", True)):
-            return False
-        try:
-            lib = {int(x) for x in (sub.get("library_eps") or [])}
-            done = {int(x) for x in (sub.get("delivered_eps") or [])}
-        except (TypeError, ValueError):
-            return False
-        return not (lib or done)
+        return bool(sub.get("pack_first", True))
 
     @staticmethod
     def _season_finished(sub: dict, reason: str = "") -> bool:
@@ -1865,22 +1860,20 @@ class PtSubscriber(_PluginBase):
                 # 没下到时也要说清各规格齐不齐全：是 1080p 差 2 集、还是 4K 全齐但被规则挡了
                 if spec_text:
                     seen_note += f"；{spec_text}"
+                # 整季包 / 分季打包被挡时把原因说清：是补不足（只差一两集，
+                # 交给单集更划算），还是用户关掉了「优先整季包」。
                 if not allow_pack and (done_eps or (sub.get("library_eps") or [])):
-                    seen_note += "；媒体库已有单集，本轮只补缺集、不下整季包"
-                    # 站点只给整季包时，上面那句会让人以为「有资源却不下」。
-                    # 说清是被「只补缺集」挡的，并给出唯一的解法（关掉只补缺集/等单集）。
-                    blocked_pack = [r for r in (main_rejected or rejected)
-                                    if r.get("pack")]
-                    if blocked_pack:
-                        gaps = self._gap_eps(sub)
-                        gap_text = ""
-                        if gaps:
-                            gap_text = (f"，当前还缺 {len(gaps)} 集"
-                                        f"（第 {gaps[0]}~{gaps[-1]} 集）"
-                                        if len(gaps) > 1 else f"，当前还缺第 {gaps[0]} 集")
-                        seen_note += (f"；站点有 {len(blocked_pack)} 个整季包{gap_text}，"
-                                      f"但库里已有单集，按设置不会重下整季包——"
-                                      f"若想用它补齐，请把订阅的「优先整季包」打开并清空已入库集")
+                    seen_note += "；「优先整季包」已关闭，本轮只按单集补缺"
+                blocked_pack = [r for r in (main_rejected or rejected)
+                                if r.get("pack") and r.get("reason")]
+                if blocked_pack and allow_pack:
+                    why = str(blocked_pack[0].get("reason") or "")
+                    if "交给单集" in why:
+                        seen_note += (f"；站点有 {len(blocked_pack)} 个整季包，"
+                                      f"但每个只能补 {PACK_GAP_MIN} 集以内，"
+                                      f"按单集补齐更省（不重下已入库的集）")
+                    elif "不含待补集" in why:
+                        seen_note += f"；站点有 {len(blocked_pack)} 个整季包，但都不含当前待补集"
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 # 已播完却还缺集：挂上「完结补缺」低频任务，站内一出种下一轮自动补，

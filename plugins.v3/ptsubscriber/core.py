@@ -639,6 +639,13 @@ def _safe_page_url(url: Any) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
+# 整季包至少要能补这么多集才值得下。只差一两集时下单集更划算：
+# 不重下已入库的集，也不会和单集刮削成两个条目。
+# 但「1-50 / 51-100 / 101-200 分季打包」这种正经打包必须放行——否则库里有
+# 一集单集就再也下不了打包季，站点有资源却 0 命中死等。
+PACK_GAP_MIN = 3
+
+
 def filter_candidates(
     sub: dict,
     items: list[dict],
@@ -650,9 +657,14 @@ def filter_candidates(
 ) -> tuple[list[dict], list[dict]]:
     """关键词/季/集数 → 规则 → 去重。返回 (通过, 淘汰含原因)。
 
-    整季包单独走一套集数识别：它不对应某一集，而是覆盖一段集数，所以不能被
-    ``target_ep`` 的「只认这几集」挡掉；覆盖集数写在 ``episodes`` 里交给选种器。
-    ``allow_pack=False`` 表示媒体库里已经有单集资源了，没必要再下整季包。
+    整季包（含分季打包，如 1-50 / 51-100 / 101-200）单独走一套集数识别：它不对应
+    某一集，而是覆盖一段集数，所以不能被 ``target_ep`` 的「只认这几集」挡掉；
+    覆盖集数写在 ``episodes`` 里交给选种器。
+
+    ``allow_pack`` 是用户的「优先整季包」总开关。打开时，整季包只要**能补到缺口**
+    就放行——哪怕库里已经有几集单集（以前这里一刀切拒绝，导致「1-200 有分季打包、
+    201 之后才是分集」的剧下过一集就再也下不了打包季，0 命中死等）。一个包能补
+    几集由 ``PACK_GAP_MIN`` 判断：补得多就下包，只补一两集就留给单集更划算。
     """
     passed: list[dict] = []
     rejected: list[dict] = []
@@ -667,6 +679,13 @@ def filter_candidates(
             wants = set()
     else:
         wants = set()
+    # 缺口集：订阅区间内既没入库也没下过的集。整季包值不值得下按「能补几集」算。
+    try:
+        have = {int(x) for x in (sub.get("library_eps") or [])}
+        have |= {int(x) for x in (sub.get("delivered_eps") or [])}
+    except (TypeError, ValueError):
+        have = set()
+    gaps = (wants - have) if wants else set()
     kind = sub.get("kind", "series")
     for item in items:
         key = item.get("key") or ""
@@ -691,13 +710,22 @@ def filter_candidates(
             elif wants and not (set(covered) & wants):
                 ok, reason = False, "整季包不含待补集"
             elif not allow_pack:
-                ok, reason = False, "媒体库已有单集，跳过整季包"
+                ok, reason = False, "已关闭优先整季包"
             else:
-                ok, reason = match_rules(
-                    item.get("attrs") or {}, rules,
-                    size_gb=item.get("size_gb"), seeders=item.get("seeders"),
-                    grabs=item.get("grabs"),
-                )
+                # 这个包能补多少「还没入库 / 还没下过」的集？
+                # 库里一集都没有时整季包是最自然的选择，一律放行。
+                # 库里有集了才比较：补得多（>PACK_GAP_MIN）说明是正经的分季打包，
+                # 值得下；只补一两集就交给单集更划算，不重下已入库的集、
+                # 也不会和单集刮削成两个条目。
+                fill = set(covered) & (gaps or set(covered))
+                if wants and have and len(fill) <= PACK_GAP_MIN:
+                    ok, reason = False, f"整季包只能补 {PACK_GAP_MIN} 集以内，交给单集"
+                else:
+                    ok, reason = match_rules(
+                        item.get("attrs") or {}, rules,
+                        size_gb=item.get("size_gb"), seeders=item.get("seeders"),
+                        grabs=item.get("grabs"),
+                    )
             row = {**item, "reason": reason or ("已下载过" if (ok and duplicate) else ""),
                    "duplicate": duplicate, "episode": None,
                    "episodes": covered, "pack": True}
