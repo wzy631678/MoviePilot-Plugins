@@ -406,7 +406,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.101"
+    plugin_version = "1.10.102"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -431,8 +431,9 @@ class PtSubscriber(_PluginBase):
         self._fallback_notified: Dict[str, float] = {}
         # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
         self._switch_notified: Dict[str, str] = {}
-        # 实时入库通知：非订阅内容入库是否推送（默认关，用户手动开）
-        self._notify_library_other = False
+        # 实时入库通知主开关：默认关，用户手动开。开启后 MP 刮削完成进媒体库都推：
+        # 插件订阅的带「订阅推送｜」标记，非订阅的不带。v1.10.102 起统管订阅+非订阅。
+        self._notify_library_push = False
         # 已通过 TransferComplete 事件推过入库的 (tmdb_id, season, "ep1,ep2") 集，
         # 轮询 _sync_library 不再重推，避免事件 + 巡检各推一遍。值=推送时间戳。
         self._transfer_notified: Dict[tuple, float] = {}
@@ -446,7 +447,11 @@ class PtSubscriber(_PluginBase):
         self._enabled = bool(cfg.get("enabled", True))
         self._max_results = max(10, min(200, int(cfg.get("max_results") or 50)))
         self._qq_image_proxy = bool(cfg.get("qq_image_proxy", True))
-        self._notify_library_other = bool(cfg.get("notify_library_other", False))
+        # v1.10.102：入库刮削推送统管主开关，默认关（订阅+非订阅都关，用户自己开）。
+        # 老版本只有「非订阅内容入库通知」(notify_library_other) 且默认关；若老用户
+        # 曾把那个打开，主开关继承为开，避免升级后他想要的非订阅推送突然没了。
+        self._notify_library_push = bool(cfg.get("notify_library_push",
+                                                 cfg.get("notify_library_other", False)))
         # 接管 MP 探索页的「订阅」：开启后，探索页点订阅自动复制成插件订阅，
         # 并可顺手删掉 MP 那条，这样用户就只走插件订阅，不用再碰 MP 自带的。
         # 默认开启（装了这个插件就是为了走插件订阅）；老用户若显式关过则保持关闭。
@@ -665,16 +670,10 @@ class PtSubscriber(_PluginBase):
                 "default": True,
                 "help": "QQ 的 Markdown 图片由开放平台去下载转存公网 URL，TMDB 图床在它那侧常拉不到，只剩破图。开启后插件把图片上传到 QQ 官方素材库，通知里改用 qqbot-media:// 引用（发送时由平台转存，不依赖外部网络）；同一张图会缓存复用。上传失败时才回退到 media.themoviedb.org 域名。",
             },
-            {
-                "name": "notify_library_other", "label": "非订阅内容入库通知", "type": "switch",
-                "default": False,
-                "help": "默认关闭。开启后，只要 MoviePilot 刮削完成、有内容进了媒体库（不限于本插件的订阅），就按「已入库」格式推一条实时通知；属于本插件订阅的内容会在标题前加「订阅推送｜」，不属于的则不加。关闭时只通知本插件订阅的入库（默认开启）。",
-            },
         ]
         return form, {
             "enabled": self._enabled, "max_results": self._max_results,
             "qq_image_proxy": self._qq_image_proxy,
-            "notify_library_other": self._notify_library_other,
             "capture_mp_subscribe": self._capture_mp,
             "capture_mp_delete": self._capture_mp_delete,
         }
@@ -880,8 +879,10 @@ class PtSubscriber(_PluginBase):
         """MP 整理入库完成（刮削后进媒体库）的实时通知。
 
         事件数据来自 app/chain/transfer.py：{meta, mediainfo, transferinfo}。
-        - 属于本插件订阅的内容：总是推，标题前加「订阅推送｜」；
-        - 非订阅内容：仅当用户开了「非订阅内容入库通知」才推，不加标记。
+        v1.10.102 起由主开关「入库刮削推送」统管，默认关（订阅+非订阅都关）：
+        - 主开关关着：一律不推；
+        - 主开关开着：属于本插件订阅的内容推 + 标题前加「订阅推送｜」，
+          非订阅内容也推但不加标记。
         同一批集短时间内不重复推（事件 + 轮询各来一遍只推一次）。
         """
         data = (event.event_data or {}) if event is not None else {}
@@ -943,8 +944,8 @@ class PtSubscriber(_PluginBase):
 
         # 属于插件订阅？
         sub = self._sub_match_by_tmdb(tmdb_id, season, is_movie)
-        # 非订阅内容：开关关着就不推
-        if not sub and not self._notify_library_other:
+        # 入库刮削推送主开关（默认关）：关着就一律不推（订阅和非订阅都不推）
+        if not self._notify_library_push:
             return
         key = self._transfer_key(tmdb_id, season, eps)
         if self._already_transfer_notified(key):
@@ -981,6 +982,7 @@ class PtSubscriber(_PluginBase):
             {"path": "/mp/import", "endpoint": self.api_mp_import, "methods": ["POST"], "summary": "把 MP 自带订阅导入本插件（可同时删除 MP 里的）"},
             {"path": "/mp/delete", "endpoint": self.api_mp_delete, "methods": ["POST"], "summary": "删除 MoviePilot 自带的订阅"},
             {"path": "/notify/test", "endpoint": self.api_notify_test, "methods": ["POST"], "summary": "发送测试通知"},
+            {"path": "/notify/import-toggle", "endpoint": self.api_notify_import_toggle, "methods": ["POST"], "summary": "开关「入库刮削推送」（实时入库通知主开关，默认关）"},
             {"path": "/downloaders/test", "endpoint": self.api_downloader_test, "methods": ["GET"], "summary": "测试下载器连接"},
             {"path": "/sub", "endpoint": self.api_sub_save, "methods": ["POST"], "summary": "新增或修改订阅"},
             {"path": "/sub/delete", "endpoint": self.api_sub_delete, "methods": ["POST"], "summary": "删除订阅"},
@@ -3436,6 +3438,7 @@ class PtSubscriber(_PluginBase):
             return {"ok": True, "sites": sites, "downloaders": downloaders,
                     "rule_options": RULE_OPTIONS, "defaults": self.store.defaults(),
                     "timezone": TZ,
+                    "notify_library_push": self._notify_library_push,
                     "save_paths": paths[:20], "default_save_path": default_path,
                     "scheduler_running": bool(self._scheduler and self._scheduler.running)}
         except Exception as exc:
@@ -3550,6 +3553,27 @@ class PtSubscriber(_PluginBase):
                     "message": "已交给 MoviePilot，但 MP 里还没配置通知渠道（设置 → 通知）"}
         return {"ok": True, "channels": channels,
                 "message": f"已推送，MP 通知渠道 {len(channels)} 个：" + "、".join(channels[:5])}
+
+    def api_notify_import_toggle(self, payload: dict = Body(default={})) -> dict:
+        """开关「入库刮削推送」实时通知主开关（默认关，订阅+非订阅都关，用户自己开）。
+
+        从运行记录页顶栏开关调用：持久化到插件配置，插件重载后保持。
+        ``payload.enabled`` 缺省时取反（前端拨一下就算切换）。
+        """
+        try:
+            enabled = bool(payload.get("enabled", not self._notify_library_push))
+            self._notify_library_push = enabled
+            # 持久化：update_config 走宿主插件配置存储，重启后 init_plugin 读回
+            self.update_config({"notify_library_push": enabled})
+            logger.info(f"[{self.plugin_name}] 入库刮削推送主开关："
+                        f"{'开启' if enabled else '关闭'}")
+            return {"ok": True, "enabled": enabled,
+                    "message": "已开启「入库刮削推送」：刮削完成进媒体库就实时推送"
+                               "（插件订阅的带「订阅推送｜」，非订阅的不带）"
+                               if enabled else "已关闭「入库刮削推送」：不再推送入库通知"}
+        except Exception as exc:
+            return {"ok": False, "enabled": self._notify_library_push,
+                    "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
     def api_downloader_test(self, name: str = "") -> dict:
         if not name:

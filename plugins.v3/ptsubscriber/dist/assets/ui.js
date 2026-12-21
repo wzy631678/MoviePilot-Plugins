@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.47';
+const UI_VERSION = '1.5.48';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2958,14 +2958,17 @@ export function mountUI(root, api, opts) {
     const sw = el('button', 'pts-switch' + (on ? ' on' : ''));
     sw.type = 'button';
     sw.append(el('span'));
+    const apply = (v) => {
+      on = !!v;
+      sw.classList.toggle('on', on);
+    };
     sw.addEventListener('click', (e) => {
       e.preventDefault();
-      on = !on;
-      sw.classList.toggle('on', on);
+      apply(!on);
       if (onChange) onChange();
     });
     wrap.append(sw, el('span', '', text));
-    return { node: wrap, get: () => on };
+    return { node: wrap, get: () => on, set: apply };
   }
 
   // favSites：常用站点域名数组（来自固定设置里勾的「常用站点」）。
@@ -3978,8 +3981,25 @@ export function mountUI(root, api, opts) {
       }
     });
     btnSample.title = '按真实「已入库」通知格式推一条示例（用订阅里的真实片名/集数拼，不改数据、不记台账）';
-    btnSample.append(iconEl('bell', 15), el('span', '', '入库示例'));
-    bar.append(btn, btnNotify, btnSample, el('span', 'pts-muted',
+    btnSample.append(iconEl('bell', 15), el('span', '', '入库刮削推送'));
+    // 「入库刮削推送」主开关：默认关（订阅+非订阅都关），用户自己开。
+    // 开启后 MP 刮削完成进媒体库就实时推送；插件订阅的带「订阅推送｜」，非订阅的不带。
+    const libToggle = toggle('自动入库推送', !!((state.options || {}).notify_library_push), async () => {
+      try {
+        const r = await call('POST', 'notify/import-toggle', { enabled: libToggle.get() });
+        if (!r.ok) {
+          libToggle.set(!libToggle.get());
+          alert('设置失败：' + (r.message || ''));
+        } else {
+          if (state.options) state.options.notify_library_push = !!r.enabled;
+        }
+      } catch (e) {
+        libToggle.set(!libToggle.get());
+        alert('设置失败：' + String(e && e.message ? e.message : e));
+      }
+    });
+    libToggle.node.title = '「入库刮削推送」总开关，默认关闭：刮削完成进媒体库就实时推一条「已入库」（插件订阅的标题带「订阅推送｜」，非订阅的不带）；关着就一律不推';
+    bar.append(btn, btnNotify, btnSample, libToggle.node, el('span', 'pts-muted',
       `运行记录 ${state.logs.length} 条 · 已下载 ${state.hits.length} 条`));
     p.append(bar);
 
