@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.43';
+const UI_VERSION = '1.5.44';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2242,6 +2242,42 @@ export function mountUI(root, api, opts) {
     epFold.append(epSum);
     const epBody = el('div', 'pts-fold-body');
     epFold.append(epBody);
+    // 按「我订阅的集数区间」算播出状态（与后端 air_scope_state 同口径）：
+    // 完结规格变通 / 「已全部播完」只看订阅的这几集播完没有，
+    // 不能拿整季或整季包的完结状态顶替（用户 2026-12-21 规则）。
+    function scopeAirInfo() {
+      const all = (advance && advance.eps) || [];
+      const from = numOrNull(fEpStart) || 0;
+      const to = numOrNull(fEpEnd) || 0;
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const today = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+      const whole = {
+        next_ep: advance && advance.next_ep,
+        next_air_date: (advance && advance.next_air_date) || '',
+        done: !!(advance && advance.last_air_date && !advance.next_ep),
+      };
+      if (!all.length) return whole;
+      const inScope = all.filter((x) => (!from || x.ep >= from) && (!to || x.ep <= to));
+      if (!inScope.length) return whole;
+      const future = inScope
+        .filter((x) => String(x.air_date || '').slice(0, 10) > today)
+        .sort((a, b) => (String(a.air_date).slice(0, 10) < String(b.air_date).slice(0, 10) ? -1 : 1));
+      if (future.length) {
+        return {
+          next_ep: future[0].ep,
+          next_air_date: String(future[0].air_date).slice(0, 10),
+          done: false,
+        };
+      }
+      // 订阅填了结束集、但 TMDB 播出表还没排到那一集（如订阅到 338、只排到 290）：
+      // 区间后面还有没播/没公布的集，不能当「我订阅的这部分已播完」，保守不变通。
+      if (to && all.length) {
+        const knownMax = all.reduce((mx, x) => (x.ep > mx ? x.ep : mx), 0);
+        if (knownMax < to) return { next_ep: null, next_air_date: '', done: false };
+      }
+      return { next_ep: null, next_air_date: '', done: true };
+    }
     function renderEpSchedule() {
       const all = (advance && advance.eps) || [];
       const movie = segKind.get() === 'movie';
@@ -2264,7 +2300,8 @@ export function mountUI(root, api, opts) {
         }
       }
       epFold.style.display = '';
-      const nextEp = advance && advance.next_ep;
+      const airInfo = scopeAirInfo();
+      const nextEp = airInfo.next_ep;
       const grid = el('div', 'pts-epgrid');
       for (const item of eps) {
         const row = el('div', 'pts-eprow' + (item.ep === nextEp ? ' next' : ''));
@@ -2278,7 +2315,7 @@ export function mountUI(root, api, opts) {
       }
       epBody.innerHTML = '';
       epBody.append(grid);
-      const aired = !nextEp;
+      const aired = !!airInfo.done;
       epSum.querySelector('.pts-muted').textContent =
         `第 ${eps[0].ep}~${eps[eps.length - 1].ep} 集 · 共 ${eps.length} 集`
         + (aired ? '（已全部播完）' : '播出表') + note;
@@ -2338,7 +2375,7 @@ export function mountUI(root, api, opts) {
     tglPack.node.title = '库里还没有单集时，先找整季包一次盖住多集；库里已有单集就只补缺集，不重复下整季包。关掉则始终只按缺集下单集。';
     // 完结规格变通总开关，默认开；不需要的人关掉就严格按订阅规则
     const tglSeason = toggle('完结规格变通', sub ? sub.season_switch !== false : true, sync);
-    tglSeason.node.title = '默认开启：全季完结且站点里订阅规则的种子不全时，自动切到集数更全的 1080p / 4K 下载并通知原因；主站点实在没种时，去别的站点按已下载的规格补齐缺集，不用苦苦等待。关掉则严格按规则，新剧追更不变。';
+    tglSeason.node.title = '默认开启：我订阅的集数区间全部播完（TMDB 显示已全部播完）且站点里订阅规则的种子不全时，自动切到集数更全的 1080p / 4K 下载并通知原因；主站点实在没种时，去别的站点按已下载的规格补齐缺集，不用苦苦等待。关掉则严格按规则；还没播完 / 追更中不变通。';
     tglWrap.append(tglEnabled.node, tglNotify.node, tglPack.node, tglSeason.node);
     sec1.append(tglWrap);
     // 说明默认收起，点一下才展开：不占版面，想看规则的人自己点
@@ -2348,7 +2385,7 @@ export function mountUI(root, api, opts) {
     const helpSum = document.createElement('summary');
     helpSum.append(el('span', '', '完结规格变通说明'));
     help.append(helpSum, el('div', 'pts-sec-desc',
-      '这个开关默认开启，只用于全季完结、站点里符合订阅规则的种子不全的剧：完结后先读站点数据，比较订阅规则（如 1080p）和 4K 各有多少集，自动切到集数更全/齐全的规格下整季，并推送通知说明为什么变规则。切过去后只差 ≤3 集时，再按同一发布组用 1080p 或 4K 补齐，一轮下完且刮削格式一致；发布组认不出来、或缺 4 集以上不会混规格。默认尽量全在一个站点、同一发布组下载；这个站点实在没种时，才去其它订阅站点按「已下载规格」补齐缺集（下了 4K 就补 4K、下了 1080p 就补 1080p），跨站点发布组可以不同，规格保持一致就不会苦苦等待。新剧追更严格按订阅规则下载，完全不受影响；单站点、没开开关也同样严格按规则。不需要这种变通就关掉开关。'));
+      '这个开关默认开启，只用于「我订阅的集数区间已全部播完」（TMDB 显示已全部播完）、站点里符合订阅规则的种子不全的剧：播完后先读站点数据，比较订阅规则（如 1080p）和 4K 各有多少集，自动切到集数更全/齐全的规格下整季，并推送通知说明为什么变规则。切过去后只差 ≤3 集时，再按同一发布组用 1080p 或 4K 补齐，一轮下完且刮削格式一致；发布组认不出来、或缺 4 集以上不会混规格。默认尽量全在一个站点、同一发布组下载；这个站点实在没种时，才去其它订阅站点按「已下载规格」补齐缺集（下了 4K 就补 4K、下了 1080p 就补 1080p），跨站点发布组可以不同，规格保持一致就不会苦苦等待。订阅区间里还有没播的集（比如完美世界 280-338，第 289 集还没播）或整季包只是打包完结，都严格按订阅规则下载，不会变通；单站点、没开开关也同样严格按规则。不需要这种变通就关掉开关。'));
     sec1.append(help);
 
     // ② 资源规则：默认收起，不填就是不限（避免和 MP 订阅规则重复填一遍）
@@ -2482,8 +2519,9 @@ export function mountUI(root, api, opts) {
         : '；只按计划搜一次，没更新就等下次';
       const tail = '。每轮只补「下一个还没下到的集」，下过的（含你删掉的）不会再下。';
       const recDate = fRecommend.value.trim();
-      const nextEpRec = advance && advance.next_ep;
-      const finishedRec = !!(advance && advance.last_air_date && !advance.next_ep);
+      const airInfo = scopeAirInfo();
+      const nextEpRec = airInfo.next_ep;
+      const finishedRec = !!airInfo.done;
       if (recMode) {
         const epName = nextEpRec ? `第 ${nextEpRec} 集` : '下一集';
         const day = recDate ? shortDay(recDate) : '';
@@ -2595,16 +2633,16 @@ export function mountUI(root, api, opts) {
         + (lib.length ? `媒体库现在有 ${lib.length} 集入库，保存时自动跳过` : '保存时先读媒体库，只补没入库的集');
       // 推荐更新日：写「2026年11月21日 · 第 21 集」，不再用 11/21 这种和集数撞车的写法
       const rec = fRecommend.value.trim();
-      const finished = !!(advance && advance.last_air_date && !advance.next_air_date);
+      const finished = !!airInfo.done;
       if (rec) {
-        const epText = advance && advance.next_ep ? `第 ${advance.next_ep} 集`
+        const epText = airInfo.next_ep ? `第 ${airInfo.next_ep} 集`
           : (finished ? '已完结' : '');
         sum.recommend.textContent = [longDay(rec), epText].filter(Boolean).join(' · ');
         sum.recommend.className = '';
         if (sum.recommendRow) {
-          sum.recommendRow.title = advance && advance.next_air_date
-            ? 'TMDB 显示第 ' + advance.next_ep + ' 集 ' + longDay(advance.next_air_date) + ' 播出；可自己改'
-            : (finished ? 'TMDB 上这一季已经播完，日期只是最后一次更新；仍会每天补缺的集'
+          sum.recommendRow.title = airInfo.next_air_date
+            ? 'TMDB 显示第 ' + airInfo.next_ep + ' 集 ' + longDay(airInfo.next_air_date) + ' 播出；可自己改'
+            : (finished ? 'TMDB 上我订阅的集数已经播完，日期只是最后一次更新；仍会每天补缺的集'
                         : '推荐更新时间，可自己改');
         }
       } else {
@@ -2618,8 +2656,8 @@ export function mountUI(root, api, opts) {
       // ⑥ 推荐时间选错提醒：TMDB 说 11/21 就播了，用户却选了 11/22，当场提醒
       let wText = '';
       let wCls = 'pts-warn';
-      const nextAir = (advance && advance.next_air_date) || '';
-      const nextEp = advance && advance.next_ep;
+      const nextAir = airInfo.next_air_date || '';
+      const nextEp = airInfo.next_ep;
       if (rec && nextAir && segKind.get() !== 'movie') {
         const late = dayDiff(nextAir, rec);
         const epName = nextEp ? `第 ${nextEp} 集` : '下一集';
@@ -2670,12 +2708,12 @@ export function mountUI(root, api, opts) {
       err.classList.remove('on');
       // ⑥ 保存前再拦一次：推荐日比 TMDB 播出日还晚，说明多半是手滑选错，
       //    直接问要不要改成真实播出日（用户原话：怕错过免费种子和观影时间）。
-      const airDate = (advance && advance.next_air_date) || '';
+      const airDate = scopeAirInfo().next_air_date || '';
       const recDate = fRecommend.value.trim();
       if (airDate && recDate && segKind.get() !== 'movie') {
         const late = dayDiff(airDate, recDate);
         if (late > 0) {
-          const epName = advance && advance.next_ep ? `第 ${advance.next_ep} 集` : '下一集';
+          const epName = scopeAirInfo().next_ep ? `第 ${scopeAirInfo().next_ep} 集` : '下一集';
           const fix = confirm(`提醒：TMDB 上${epName} ${airDate} 就播出了，`
             + `你选的推荐更新日是 ${recDate}（晚 ${late} 天）。\n\n`
             + '免费种子大多播出当天就出，晚一天很可能就错过免费期。\n\n'

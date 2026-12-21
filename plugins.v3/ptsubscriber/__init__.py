@@ -45,6 +45,8 @@ from .meta import library_movie as meta_library_movie
 from .meta import transferred_eps as meta_transferred_eps
 from .meta import downloaded_eps as meta_downloaded_eps
 from .models import (
+    AIR_SCOPE_VERSION,
+    air_scope_state,
     episode_coverage,
     episode_scope,
     next_episode,
@@ -394,7 +396,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.91"
+    plugin_version = "1.10.92"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -910,8 +912,13 @@ class PtSubscriber(_PluginBase):
 
     @staticmethod
     def _season_finished(sub: dict, reason: str = "") -> bool:
-        """这一季是不是「全季完结」了（只看台账里已有的缓存，不打 TMDB）。
+        """我订阅的这段集数是不是「全部播完了」（只看台账里已有的缓存，不打 TMDB）。
 
+        v1.10.92：口径改成「按订阅区间 [ep_start, ep_end] 判断」——
+        ``air_done`` / ``air_state`` 由 :func:`air_scope_state` 按订阅区间算好缓存，
+        只有 TMDB 播出表里订阅区间已经没有未播的集，才算完结。整季还有别的集没播
+        不影响「我订阅的这部分已播完」；反过来整季包/整季完结也不能顶替我订阅的区间
+        （订阅 280-338、第 289 集 12-31 才播 → 追更中，不做规格变通）。
         完结变通只在完结后生效：新剧追更时站点当场更新的种子本来就是完整的，
         严格按订阅规则下，绝不因为别的规格集数多就变规则。
         """
@@ -1780,6 +1787,10 @@ class PtSubscriber(_PluginBase):
             try:
                 self._sync_library(sub)
                 sub = self.store.get_sub(sid) or sub
+                # v1.10.92：播出状态按订阅区间重算——老缓存（按整季算）或已过期的
+                # 先对齐，完结规格变通才不会误开/误关（只认「我订阅的这几集播完没有」）
+                if not is_movie and self._air_stale(sub):
+                    sub = self._refresh_schedule_cache(sub)
             except Exception as exc:  # noqa: BLE001 - 媒体库/历史读不到不影响补搜
                 logger.debug(f"[{self.plugin_name}] 补搜前读媒体库/转移历史失败：{type(exc).__name__}: {exc}")
         # 已播完（含已归档）的订阅：缺口直接按「区间里从没下过的集」算，
@@ -2037,7 +2048,7 @@ class PtSubscriber(_PluginBase):
                     if not season_switch:
                         seen_note += "；完结变通已关闭，严格按主规则等待"
                     elif not season_done:
-                        seen_note += "；仍在追更，严格按主规则等待（完结后才做规格变通）"
+                        seen_note += "；订阅的集数还没全部播完，严格按主规则等待（全部播完才做规格变通）"
                     elif len(chain) > 1:
                         seen_note += "；已配置替代规则但仍无匹配"
                     else:
@@ -2410,8 +2421,9 @@ class PtSubscriber(_PluginBase):
             f"目标：{entry.get('target') or '—'}",
             f"为什么变规则：{entry.get('spec_switch') or ''}",
             f"规格：{entry.get('spec_readiness') or '—'}",
-            "说明：这是全季完结、站点里符合订阅规则的种子不全时的变通方法，"
-            "优先把整季补齐并尽量保持同一发布组；新剧追更仍严格按订阅规则，不受影响。",
+            "说明：这是订阅的集数区间已全部播完（TMDB 显示已全部播完）、站点里符合"
+            "订阅规则的种子不全时的变通方法，优先把缺的集补齐并尽量保持同一发布组；"
+            "还在更新 / 订阅区间还有没播的集时仍严格按订阅规则，不受影响。",
         ]
         if entry.get("cross_site_fill"):
             lines.append(f"补齐：{entry['cross_site_fill']}")
@@ -2450,12 +2462,12 @@ class PtSubscriber(_PluginBase):
         if not entry.get("season_switch", True):
             lines.append("完结变通已关闭，严格按主规则等待；需要时在订阅里打开该开关。")
         elif not entry.get("season_done"):
-            lines.append("仍在追更，严格按主规则等待（全季完结后才做规格变通）。")
+            lines.append("订阅的集数还没全部播完，严格按主规则等待（全部播完才做规格变通）。")
         elif len(chain) > 1:
             lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
         else:
             lines.append("完结变通已开启但仍未命中，继续按主规则等待。")
-            lines.append("全季完结且主规则种子不全时，插件会自动切到集数更全的 1080p / 4K；"
+            lines.append("订阅的集数全部播完且主规则种子不全时，插件会自动切到集数更全的 1080p / 4K；"
                          "只差 ≤3 集再按同一发布组补齐，发布组认不出来则不混规格。")
         # v1.10.89：结果行只留「站点搜到 N 条都不符合当前规则」这个关键结论，
         # 不把 message 整段重复（里面又带规则链/站点实际/等待原因，又长又绕）
@@ -2494,16 +2506,26 @@ class PtSubscriber(_PluginBase):
 
     # ------------------------------------------------------- TMDB 元数据
     @staticmethod
-    def _air_patch(air: dict) -> dict:
+    def _air_patch(air: dict, sub: dict | None = None, today: str = "") -> dict:
         """把 TMDB 播出表压成三个字段：下一集、下一集播出日、这一季播完没有。
 
         ``air_done`` 只有在「TMDB 这一季已经没有未播的集」时才给 True，前端据此才敢
         写「已完成」；只要 TMDB 还挂着下一集，就老老实实显示那一集的播出日。
         用户的原话是「tm说完成了才是完成了」——本地下载台账只说明我们下过哪些集，
         说明不了这部剧还有没有续集。
+
+        v1.10.92：传了 ``sub`` 就按订阅区间 [ep_start, ep_end] 算（见
+        :func:`air_scope_state`）——完结规格变通只看我订阅的这几集播完没有，
+        不能拿整季 / 整季包的完结状态顶替；不传 ``sub`` 保持老的整季口径。
         """
         if not air:
             return {}
+        if sub is not None and (sub.get("kind") or "series") != "movie":
+            st = air_scope_state(sub, air, today)
+            return {"air_done": bool(st["done"]),
+                    "air_next_ep": int(st["next_ep"]) if st["next_ep"] else "",
+                    "air_next_date": str(st["next_air_date"] or st["last_air_date"] or ""),
+                    "air_scope_v": AIR_SCOPE_VERSION}
         if air.get("next_ep"):
             return {"air_done": False,
                     "air_next_ep": int(air["next_ep"]),
@@ -2657,15 +2679,18 @@ class PtSubscriber(_PluginBase):
 
         「过去」指严格早于今天：播出当天仍显示当天，等第二天再往后翻一集，
         不然一到 00:00 就把「今晚 19:00 要下」换成下周的日期了。
+        v1.10.92：老缓存是按整季算的（没有 air_scope_v），要重算一次，改成按订阅区间。
         """
         if not sub.get("tmdb_id") or (sub.get("kind") or "series") == "movie":
             return False
         if not sub.get("air_state") or not (sub.get("recommend_date") or "").strip():
             return True
-        cached = str(sub.get("air_next_date") or "")[:10]
-        if not cached:
+        if int(sub.get("air_scope_v") or 0) < AIR_SCOPE_VERSION:
             return True
+        cached = str(sub.get("air_next_date") or "")[:10]
         if sub.get("air_done"):
+            return False
+        if not cached:
             return False
         return cached < self._now_dt().strftime("%Y-%m-%d")
 
@@ -2706,8 +2731,25 @@ class PtSubscriber(_PluginBase):
             # 以前只在没 air_state 时查一次，导致日期永远冻在第一次查到的那集上。
             if self._air_stale(sub):
                 air = meta_air_dates(int(sub["tmdb_id"]), sub.get("season")) or {}
-                rec, state = recommend_from_air(air)
-                patch: dict = {"air_state": state, **self._air_patch(air)}
+                # 一个日期都没查到：保留原缓存别冲掉（否则会把已有的「已完成」写成 unknown）
+                if not air:
+                    return self.store.get_sub(sid) or sub
+                today = self._now_dt().strftime("%Y-%m-%d")
+                # v1.10.92：按「订阅区间」算完结状态——我订阅的这几集播完没有，
+                # 不拿整季的完结状态顶替（见 air_scope_state）
+                st = air_scope_state(sub, air, today)
+                if st["done"]:
+                    state = "finished"
+                elif st["next_ep"]:
+                    state = "airing"
+                else:
+                    state = "unknown"
+                rec = st["next_air_date"] or st["last_air_date"]
+                if not rec:
+                    rec, state2 = recommend_from_air(air)
+                    if state == "unknown":
+                        state = state2
+                patch: dict = {"air_state": state, **self._air_patch(air, sub, today)}
                 if rec and not (sub.get("recommend_date") or "").strip():
                     patch["recommend_date"] = rec
                 self.store.set_sub_fields(sid, **patch)
@@ -2843,7 +2885,7 @@ class PtSubscriber(_PluginBase):
                     and not item.get("air_done")):
                 try:
                     air = meta_air_dates(int(item["tmdb_id"]), item.get("season")) or {}
-                    patch = self._air_patch(air)
+                    patch = self._air_patch(air, item)
                     if patch:
                         item.update(patch)
                         if item.get("id"):

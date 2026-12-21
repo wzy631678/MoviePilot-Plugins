@@ -1302,11 +1302,11 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
         # 主规格几乎没种：站点有多少就先下多少，缺集是站点本身就缺，只能提示继续等
         tail = (f"；站点种子不全，已先自动改用 {label_best} 下载现有的 "
                 f"{len(best['covered'])} 集，剩下 {len(best['missing'])} 集站点暂无、继续等更新")
-    text = (f"全季完结·规格变通：站点里订阅规则 {label_main} 只有 "
+    text = (f"订阅区间全部播完·规格变通：站点里订阅规则 {label_main} 只有 "
             f"{len(main_cov)}/{len(wanted)} 集，{label_best} "
             f"{len(best['covered'])}/{len(wanted)}"
             + (" 齐全" if not best["missing"] else " 更全")
-            + tail + "（本季已完结且主规则种子不全的变通，追更订阅不受影响）")
+            + tail + "（订阅的集数已全部播完且主规则种子不全的变通，追更订阅不受影响）")
     best["main_spec"] = main_spec
     best["main_covered"] = main_cov
     best["text"] = text

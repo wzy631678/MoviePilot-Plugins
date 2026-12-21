@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -38,9 +39,9 @@ class SubscriptionIn(BaseModel):
     # 优先整季包：媒体库里还没有单集时先找整季包一次盖住多集；已有单集就只补缺集。
     # 关掉则始终按缺集下单集，不下整季包。
     pack_first: bool = True
-    # 完结规格变通总开关：默认开。全季完结后若站点里主规则规格的种子不全，
-    # 自动切到 1080p / 4K 里集数更全的那个规格下整季，剩 ≤3 集再按同一发布组补齐。
-    # 关掉就严格按主规则；新剧追更无论开关如何都不做规格切换。
+    # 完结规格变通总开关：默认开。订阅的集数区间全部播完（TMDB 显示已全部播完）后，
+    # 若站点里主规则规格的种子不全，自动切到 1080p / 4K 里集数更全的那个规格下，
+    # 剩 ≤3 集再按同一发布组补齐。关掉就严格按主规则；还没播完 / 追更中不做规格切换。
     season_switch: bool = True
     # 兼容老订阅数据里的旧字段名（语义已升级为「完结规格变通」）
     auto_fill: bool = True
@@ -167,7 +168,10 @@ EPISODE_PATTERNS = (
     re.compile(r"[sS]\d{1,2}[eE](\d{1,3})"),
     re.compile(r"[eE][pP]?(\d{1,3})(?!\d)"),
     re.compile(r"第\s*(\d{1,3})\s*[集话話]"),
-    re.compile(r"[\[【\s](\d{1,3})[\]】\s]"),
+    # 裸数字集号（站点常补零：Show S01 2021 0289 1080p / Show [289] / Show 289 2160p）。
+    # 允许前导零（0*\d{1,3}），前后必须是分隔符或边界，避免把 2021 年份、2160/1080
+    # 分辨率、720p 里的编码当集号——这些要么后跟数字/p，要么超出 \d{1,3} 吃不下。
+    re.compile(r"[\[【\s](0*\d{1,3})[\]】\s]"),
 )
 
 SEASON_PATTERNS = (
@@ -212,9 +216,10 @@ _PACK_WORDS = re.compile(
 _PACK_WEAK_WORDS = re.compile(r"\bs\d{1,2}\b(?!\s*[eE]\d)", re.I)
 # 裸季号后面跟的「独立数字」＝集号候选：S01 2023 206 / S01.206 / S01 2023 1080p(无)
 # 只取 1~3 位、且不是年份/分辨率/编码的数字，避免把 2023、1080 当集号。
+# 允许前导零（站点 300+ 集常补零写成 0289 / 00289）：0*\d{1,3} 吃到 289 并去零。
 _LOOSE_EP_AFTER_SEASON = re.compile(
     r"\bs\d{1,2}\b(?!\s*[eE]\d)(?:\s*[.\-_ ]\s*(?:19|20)\d{2})?"
-    r"\s*[.\-_ ]\s*(\d{1,3})(?!\d)",
+    r"\s*[.\-_ ]\s*(0*\d{1,3})(?!\d)",
     re.I,
 )
 _MAX_PACK_EPS = 999
@@ -415,6 +420,64 @@ def recommend_from_air(air: dict) -> tuple[str, str]:
     if last:
         return last, "finished"
     return "", "unknown"
+
+
+# 「订阅区间是否播完」缓存口径版本：老缓存按整季算，升级后要重算一次
+AIR_SCOPE_VERSION = 2
+
+
+def _last_aired_day(scoped: list[dict], today: str) -> str:
+    days = [str(r.get("air_date") or "")[:10] for r in scoped
+            if str(r.get("air_date") or "")[:10] <= today]
+    return max(days) if days else ""
+
+
+def air_scope_state(sub: dict, air: dict, today: str = "") -> dict:
+    """按订阅的集数区间 [ep_start, ep_end] 判断「我订阅的这些集」播完没有。
+
+    用户规则（2026-12-21）：完结规格变通 / 卡片「已完成」只看**我订阅的区间**是否
+    全部播完（对应表单里那句「已全部播完」），不能拿整季或整季包的完结状态顶替。
+    例：订阅 280-338 的《完美世界》，第 289 集 12-31 才播 → 没播完，不变通；
+    订阅 1-36 的《古风风华录》全部播完 → 才允许变通。
+    整季还有别的集没播、但不在订阅区间内，也算「我订阅的这部分已播完」。
+
+    返回 ``{"done": bool, "next_ep": int|None, "next_air_date": str,
+    "last_air_date": str}``。
+    """
+    air = air or {}
+    start = int(sub.get("ep_start") or 0) or 1
+    end = int(sub.get("ep_end") or 0) or int(sub.get("total_eps") or 0) or 0
+    today = today or date.today().isoformat()
+    eps = [r for r in (air.get("eps") or []) if r.get("ep") and r.get("air_date")]
+    scoped = [r for r in eps
+              if int(r["ep"]) >= start and (not end or int(r["ep"]) <= end)]
+    future = sorted((r for r in scoped if str(r["air_date"])[:10] > today),
+                    key=lambda r: (str(r["air_date"])[:10], int(r["ep"])))
+    if future:
+        return {"done": False, "next_ep": int(future[0]["ep"]),
+                "next_air_date": str(future[0]["air_date"])[:10],
+                "last_air_date": _last_aired_day(scoped, today)}
+    nxt = air.get("next_ep")
+    nxt_date = str(air.get("next_air_date") or "")[:10]
+    in_scope = bool(nxt) and int(nxt) >= start and (not end or int(nxt) <= end)
+    if nxt and nxt_date > today and in_scope:
+        return {"done": False, "next_ep": int(nxt), "next_air_date": nxt_date,
+                "last_air_date": _last_aired_day(scoped, today)}
+    if not scoped:
+        # 播出表里没有一集落在订阅区间：判断不了「区间已播完」，保守当没完结，
+        # 不启用完结变通（宁可严格按主规则等，也不能误判成完结放宽规格）。
+        return {"done": False, "next_ep": None, "next_air_date": "",
+                "last_air_date": ""}
+    # 用户明确填了 ep_end：TMDB 播出表里连 ep_end 这一集都还没排到（已知最大集号
+    # 小于 ep_end），说明订阅的区间后面还有没播/没公布的集（如完美世界订阅到 338，
+    # TMDB 目前只排到 290）——不能当「我订阅的这几集已播完」，保守不变通。
+    if sub.get("ep_end"):
+        known_max = max(int(r["ep"]) for r in eps)
+        if known_max < end:
+            return {"done": False, "next_ep": None, "next_air_date": "",
+                    "last_air_date": _last_aired_day(scoped, today)}
+    return {"done": True, "next_ep": None, "next_air_date": "",
+            "last_air_date": _last_aired_day(scoped, today)}
 
 
 def episode_scope(sub: dict) -> dict:
