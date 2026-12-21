@@ -58,7 +58,8 @@ from .models import (
     short_title,
 )
 from .mp_adapter import MPBridge
-from .rules import RULE_OPTIONS, fallback_advice, parse_fallbacks, parse_rules, rule_chain
+from .rules import (RULE_OPTIONS, codec_swap_advice, fallback_advice,
+                    parse_fallbacks, parse_rules, rule_chain)
 
 try:
     from app.core.config import settings as _settings
@@ -396,7 +397,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.94"
+    plugin_version = "1.10.95"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2064,6 +2065,40 @@ class PtSubscriber(_PluginBase):
                         seen_note += "；已配置替代规则但仍无匹配"
                     else:
                         seen_note += "；完结变通已开启但仍无匹配，继续等待"
+                # v1.10.95：分辨率×编码错位（如 1080p 全 H.264、H.265 全 4K）导致主规则
+                # 永远无命中时，自动把编码换成目标分辨率下站点实际有的那种，保留分辨率
+                # 优先（用户反馈：下次再出现这种错位，发消息通知 + 自动调换默认 1080p 为主）。
+                # 只对「主规则」生效，且同一对 (from,to) 只自动换一次，不重复打扰。
+                swap = None
+                if used_label == "主规则":
+                    try:
+                        swap = codec_swap_advice(main_rejected, chain[0][1])
+                    except Exception:
+                        swap = None
+                if swap:
+                    done = list(sub.get("codec_auto_done") or [])
+                    key = f"{swap['from']}->{swap['to']}"
+                    if key not in done:
+                        new_rules = dict(sub.get("rules") or {})
+                        new_rules["codecs"] = [swap["to"]]
+                        new_rules["resolutions"] = [
+                            str(x).lower() for x in (chain[0][1].resolutions or [])]
+                        self.store.set_sub_fields(
+                            sid, rules=new_rules,
+                            codec_auto_done=sorted([*done, key]))
+                        swap_note = (f"；已自动将编码 {swap['from'].upper()} 调为 "
+                                     f"{swap['label']}（保留 "
+                                     f"{'/'.join(str(x) for x in new_rules['resolutions'])} 优先，"
+                                     f"因为目标分辨率下只有 {swap['label']}），下一轮按新规则补搜")
+                        seen_note += swap_note
+                        entry["codec_auto_swapped"] = swap_note.strip("；")
+                        # 手动「立即执行」0 命中后自动换了规则：马上再排一轮，让新规则
+                        # 尽快生效下到，不用用户再点一次；后台守候轮次照常按新规则跑。
+                        if force and self._scheduler:
+                            self._schedule_retry(sid, sub)
+                        self._notify_codec_auto_swap(
+                            sub, entry, swap, new_rules,
+                            site_name=self._site_names(domains))
                 # 搜索本身失败/超时（站点认证挂起、MP 搜索链抛错）必须写进记录：
                 # 以前 errors 被丢掉，日志只剩「还没更新」，分不清是站点没种还是压根没搜成。
                 errs = [str((e or {}).get("message") or "").strip()
@@ -2087,6 +2122,17 @@ class PtSubscriber(_PluginBase):
                                       f"按单集补齐更省（不重下已入库的集）")
                     elif "不含待补集" in why:
                         seen_note += f"；站点有 {len(blocked_pack)} 个整季包，但都不含当前待补集"
+                # v1.10.95：手动「立即执行」也把「下一集哪天播」写进记录。以前 force
+                # 绕过了更新日门控，立即执行 0 命中只写「还没更新」，看不出下一集何时播；
+                # 现在补一句「第 289 集 2026-12-31 才播」，和自动守候的「未到更新日」口径一致，
+                # 用户一看就知道哪天去站点等。仅当目标集确实还没播时才写。
+                if force and not is_movie:
+                    try:
+                        air_note = self._no_new_episode_note(sub, self._now_dt())
+                    except Exception:
+                        air_note = ""
+                    if air_note:
+                        seen_note += f"；{air_note}"
                 entry.update(status="waiting", site=self._site_names(domains),
                              message=f"{entry['target']}还没更新{auth_note}{seen_note}；{wait}")
                 # 已播完却还缺集：挂上「完结补缺」低频任务，站内一出种下一轮自动补，
@@ -2487,6 +2533,28 @@ class PtSubscriber(_PluginBase):
         if mm:
             lines.append(f"结果：{mm.group(0)}")
         self._notify(f"⚠️ 等待原因｜{sub.get('name')}", "\n".join(lines))
+
+    def _notify_codec_auto_swap(self, sub: dict, entry: dict, swap: dict,
+                                new_rules: dict, site_name: str = "") -> None:
+        """分辨率×编码错位导致永远无命中时，告知已自动调换编码。
+
+        用户反馈：下次再出现「1080p 全 H.264、H.265 全 4K」这种错位、规则命中不了时，
+        发消息通知 + 自动调换（默认 1080p 为主）。这里把「为什么换、换成什么」说清楚，
+        让用户知道插件动了规则、不是白等。
+        """
+        if not sub.get("notify", True):
+            return
+        res_txt = "/".join(str(x) for x in (new_rules.get("resolutions") or []))
+        lines = [
+            f"订阅：{sub.get('name')}",
+            f"目标：{entry.get('target') or '—'}",
+            f"站点：{site_name or entry.get('site') or '—'}",
+            f"主规则原来：{res_txt} + {swap['from'].upper()}",
+            f"已自动调换：{res_txt} + {swap['label']}（保留 {res_txt} 优先）",
+            f"原因：{swap.get('reason') or '站点没有同时满足分辨率和编码的组合'}",
+            "下一轮会自动按新规则去站点补搜，无需再手动操作。",
+        ]
+        self._notify(f"🔁 已自动调换规则｜{sub.get('name')}", "\n".join(lines))
 
     def _next_check_text(self, sid: str) -> str:
         """把调度器里的下次执行时间写成「2026-12-06 19:00（周日）」。

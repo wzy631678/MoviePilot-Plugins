@@ -556,6 +556,62 @@ def _codec_resolution_advice(rejected: list[dict], rules: "RuleSet") -> str:
             f"没有同时满足 {want_res_txt}+{want_codec_txt} 的组合")
 
 
+def codec_swap_advice(rejected: list[dict], rules: "RuleSet") -> dict | None:
+    """规则命中不了且是「分辨率×编码错位」时，给出可自动换的编码建议。
+
+    用户要「1080p + H.265」，站点却是「1080p 全是 H.264、H.265 全是 4K」——
+    永远无命中。此时若能明确判断「目标分辨率下站点只有另一种编码」，就建议把
+    编码换成那种（保留分辨率优先，用户选的「自动调换默认是 1080p 为主」）。
+
+    返回 ``{"from": "h265", "to": "h264", "label": "H.264", "reason": "…"}``；
+    无法明确（规则不唯一 / 目标分辨率下编码不唯一 / 已有满足组合）时返回 None。
+    纯函数，便于单测。
+    """
+    from collections import Counter
+
+    try:
+        rs = parse_rules(rules)
+    except Exception:
+        return None
+    want_res = [str(x).lower() for x in (rs.resolutions or [])]
+    want_codec = [str(x).lower() for x in (rs.codecs or [])]
+    # 只有「规则同时唯一限定了分辨率和编码」才好自动换；多选时别乱动
+    if len(want_res) != 1 or len(want_codec) != 1:
+        return None
+    res, codec = want_res[0], want_codec[0]
+    combos: Counter[tuple[str, str]] = Counter()
+    for row in rejected or []:
+        if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
+            continue
+        attrs = attrs_from_public(row.get("attrs") or {})
+        if not attrs.resolutions or not attrs.codecs:
+            continue
+        for r in attrs.resolutions:
+            for c in attrs.codecs:
+                combos[(str(r), str(c))] += 1
+    if not combos:
+        return None
+    # 已有「规则分辨率+规则编码」的组合 → 无需换，是别的原因被挡
+    if any(r == res and c == codec for r, c in combos):
+        return None
+    # 目标分辨率下出现的编码集合：必须非空、且唯一（错位才明确）
+    at_res = {c for r, c in combos if r == res}
+    if not at_res or len(at_res) != 1:
+        return None
+    new_codec = at_res.pop()
+    if new_codec == codec:
+        return None
+    return {
+        "from": codec,
+        "to": new_codec,
+        "label": _CODEC_LABEL.get(new_codec, new_codec.upper()),
+        "reason": (f"站点资源是 "
+                   f"{'、'.join(f'{r}/{_CODEC_LABEL.get(c, c)}({n}条)' for (r, c), n in combos.most_common(4))}，"
+                   f"没有同时满足 {res}+{_CODEC_LABEL.get(codec, codec)} 的组合，"
+                   f"而目标分辨率 {res} 下只有 {_CODEC_LABEL.get(new_codec, new_codec)}"),
+    }
+
+
 def fallback_advice(rejected: list[dict], rules: "RuleSet") -> str:
     """主规则 0 命中时，说清「站点到底有什么、卡在哪一维度」。
 
