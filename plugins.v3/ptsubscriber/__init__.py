@@ -399,7 +399,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.96"
+    plugin_version = "1.10.97"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2425,6 +2425,43 @@ class PtSubscriber(_PluginBase):
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
         return {"ok": True}
 
+    def _notify_long(self, title: str, lines: list[str], limit: int = 600) -> bool:
+        """内容太长时按行分批发（一次提交十几条资源，一条消息会被渠道截掉）。
+
+        短内容仍是一条消息，行为不变；超过 ``limit`` 字就拆成多条，标题带
+        「（1/3）」这样的序号，每条都在渠道的正文上限内，一条不少。
+        """
+        rows = [str(x) for x in (lines or []) if str(x)]
+        if not rows:
+            return False
+        joined = "\n".join(rows)
+        if len(joined) <= limit:
+            return bool(self._notify(title, joined).get("ok"))
+        # 分页标记（「（1/3）」）也算在单条长度里，拆行时先把这点留出来
+        eff = max(120, limit - 16)
+        pages: list[list[str]] = []
+        cur: list[str] = []
+        size = 0
+        for row in rows:
+            add = len(row) + (1 if cur else 0)
+            if cur and size + add > eff:
+                pages.append(cur)
+                cur, size = [], 0
+                add = len(row)
+            cur.append(row)
+            size += add
+        if cur:
+            pages.append(cur)
+        total = len(pages)
+        ok = True
+        for i, page in enumerate(pages, 1):
+            body = "\n".join(page)
+            if total > 1:
+                body = f"（{i}/{total}）\n{body}"
+            res = self._notify(title, body)
+            ok = (bool(res.get("ok")) if isinstance(res, dict) else True) and ok
+        return ok
+
     def _notify_result(self, sub: dict, entry: dict) -> None:
         """只推有意义的结果：下到了 / 出错了。没更新那种每 10 分钟一次的不推，免得刷屏。"""
         if not sub.get("notify", True):
@@ -2460,7 +2497,9 @@ class PtSubscriber(_PluginBase):
         # 才保留（等待场景用户需要看清是 1080p 差 2 集还是 4K 全齐被挡）。
         if entry.get("spec_readiness") and not submitted:
             lines.append(f"规格：{entry['spec_readiness']}")
-        for item in (entry.get("items") or [])[:3]:
+        # 每条提交的资源都列出来：以前只列前 3 条，用户反馈一次下 9 集时
+        # 消息里只看到 3 条，以为只下了 3 条。太长由 _notify_long 分多条补全发送。
+        for item in (entry.get("items") or []):
             eps = item.get("episodes") or []
             pack_text = (f"整季包 第 {eps[0]}-{eps[-1]} 集" if item.get("pack") and eps else "")
             bits = [b for b in [
@@ -2490,7 +2529,7 @@ class PtSubscriber(_PluginBase):
             nxt = self._next_check_text(str(sub.get("id") or ""))
             if nxt:
                 lines.append(f"下次检查：{nxt}")
-        self._notify(f"{head}｜{sub.get('name')}", "\n".join(lines))
+        self._notify_long(f"{head}｜{sub.get('name')}", lines)
 
     def _notify_spec_switch(self, sub: dict, entry: dict) -> None:
         """完结变通改了下载规格：单独告知一次「为什么要变规则去下载」。
@@ -3783,11 +3822,10 @@ class PtSubscriber(_PluginBase):
             if accepted:
                 lines = [f"来源：{src}",
                          f"下载器：{result.get('downloader') or '默认'}"]
-                for title in accepted[:3]:
+                # 下几条就列几条（以前只列前 3 条）；太长自动分多条发完
+                for title in accepted:
                     lines.append(f"资源：{title}")
-                if len(accepted) > 3:
-                    lines.append(f"……共 {len(accepted)} 条")
-                self._notify(f"✅ 已提交下载｜{src} {len(accepted)} 条", "\n".join(lines))
+                self._notify_long(f"✅ 已提交下载｜{src} {len(accepted)} 条", lines)
             return result
         except Exception as exc:
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
