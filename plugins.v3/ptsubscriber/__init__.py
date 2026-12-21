@@ -28,7 +28,8 @@ from .core import (
     PACK_GAP_MIN,
     Store, candidate_group, cross_site_rescue, downloaded_spec, filter_candidates,
     gap_fill_text, pick_cross_site_fill, pick_for_episodes, pick_gap_fill,
-    pref_from_attrs, pref_score, pref_summary, pref_text, pubdate_hhmm,
+    pref_from_attrs, pref_score, pref_summary, pref_text, pubdate_dt,
+    pubdate_hhmm,
     row_episodes, sort_candidates, spec_readiness_text, spec_switch_plan,
 )
 from .meta import poster_url as meta_poster_url
@@ -247,7 +248,10 @@ def build_trigger(sub: dict, tz: str):
     return CronTrigger(hour=hour, minute=minute, start_date=start, timezone=tz)
 
 
-def pick_calibrated_time(pubdates, schedule_mode: str, current: str) -> str:
+CALIBRATE_MAX_AGE_HOURS = 48
+
+
+def pick_calibrated_time(pubdates, schedule_mode: str, current: str, now=None) -> str:
     """按本轮下到种子的发布时间，算出下一次该几点去下载（返回 HH:MM 或空串）。
 
     用户规则：这次 19:00 去下，种子其实 18:00 就发布了 → 下次提前到 18:00 守候；
@@ -257,14 +261,29 @@ def pick_calibrated_time(pubdates, schedule_mode: str, current: str) -> str:
     - interval 模式没有固定时间点，跳过；
     - 一次下多条时取最早发布的那个（出种越早，越该早点去等）；
     - 发布时间只有日期、解析不出时分时跳过，免得把时间改坏；
+    - v1.10.91：``now`` 给定时只认最近 CALIBRATE_MAX_AGE_HOURS 小时内发布的种子。
+      几年前的老整季包（如 2023-07-07 15:49 发的 1-118 集）发布时间和本周更新时刻
+      毫无关系，拿它校准会把守候时间改到 15:49，白白错过后面的更新；
     - 算出来和现在一样就返回空串，调用方据此不重建 job（省一次写盘/调度抖动）。
     """
     if str(schedule_mode or "") == "interval":
         return ""
-    times = sorted(t for t in (pubdate_hhmm(x) for x in (pubdates or [])) if t)
+    times: list[str] = []
+    for x in (pubdates or []):
+        if now is not None:
+            dt = pubdate_dt(x)
+            if dt is None:
+                continue
+            now_naive = now.replace(tzinfo=None) if getattr(now, "tzinfo", None) else now
+            age_h = (now_naive - dt).total_seconds() / 3600.0
+            if age_h > CALIBRATE_MAX_AGE_HOURS or age_h < -6:
+                continue
+        t = pubdate_hhmm(x)
+        if t:
+            times.append(t)
     if not times:
         return ""
-    new = times[0]
+    new = sorted(times)[0]
     return "" if new == str(current or "").strip() else new
 
 
@@ -375,7 +394,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.90"
+    plugin_version = "1.10.91"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2170,7 +2189,8 @@ class PtSubscriber(_PluginBase):
                     done_eps.append(int(pick["episode"]))
                 titles.append(title)
                 pub = str(pick.get("pubdate") or "").strip()
-                if pub:
+                # 整季包的发布时间是打包时间，不是「这集几点更新」，不参与校准
+                if pub and not pick.get("pack"):
                     pubdates.append(pub)
                 details.append({"title": title, "site": site, "resolution": res,
                                 "episode": pick.get("episode"),
@@ -2196,7 +2216,7 @@ class PtSubscriber(_PluginBase):
                 new_time = ("" if is_movie else
                             pick_calibrated_time(
                                 pubdates, cur.get("schedule_mode") or "",
-                                cur.get("schedule_time") or ""))
+                                cur.get("schedule_time") or "", now=self._now_dt()))
                 if new_time:
                     old_time = str(cur.get("schedule_time") or "")
                     self.store.set_sub_fields(sid, schedule_time=new_time)
@@ -3424,8 +3444,11 @@ class PtSubscriber(_PluginBase):
             text = f"{it.get('title') or ''} {it.get('description') or ''}"
             pack, covered = episode_coverage(
                 text, sub.get("ep_start"), sub.get("ep_end"), sub.get("total_eps"))
-            if pack and covered:
-                seen.update(int(x) for x in covered)
+            if pack:
+                # 整季包只按覆盖集数记；范围在订阅区间外（covered 为空）时不能
+                # 退回 parse_episode，否则「第001-118集」会被认成一个单集号。
+                if covered:
+                    seen.update(int(x) for x in covered)
                 continue
             ep = parse_episode(text)
             if ep:

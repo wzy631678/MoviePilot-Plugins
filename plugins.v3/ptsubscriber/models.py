@@ -278,6 +278,7 @@ def episode_coverage(
         return False, []
 
     ranged: set[int] = set()
+    range_seen = False
     for pattern in _PACK_RANGE_PATTERNS:
         m = pattern.search(text)
         if not m:
@@ -291,9 +292,13 @@ def episode_coverage(
             continue
         if not (1 <= a <= b <= _MAX_PACK_EPS) or b - a > 500:
             continue
+        range_seen = True
         ranged = {e for e in range(a, b + 1) if e in scope}
         break
-    if ranged:
+    if range_seen:
+        # v1.10.91：标题写明了集数范围就以它为准。范围落在订阅区间外（订阅 280-338、
+        # 资源是「第001-118集」）就是「不含待补集」，返回 (True, []) 让上层淘汰；
+        # 绝不能退回去按整个订阅区间认定覆盖——那会把 1-118 的包当成 280-338 整季包提交。
         return True, sorted(ranged)
     # 没有明确集数范围，但有整季词（Season 1 / 全集 / Complete）或裸季号 S01：
     # 按订阅区间认定覆盖，之后由选种器只挑真正缺的集。

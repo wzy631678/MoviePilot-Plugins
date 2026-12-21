@@ -606,6 +606,25 @@ def pubdate_hhmm(value: Any) -> str:
     return f"{m.group(1)}:{m.group(2)}"
 
 
+_PUBDATE_FULL = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[ T](\d{1,2}):(\d{2})")
+
+
+def pubdate_dt(value: Any):
+    """把种子发布时间解析成 datetime（无时区）；只有日期/相对时间/解析不了返回 None。"""
+    if value is None:
+        return None
+    from datetime import datetime
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    m = _PUBDATE_FULL.search(str(value).strip())
+    if not m:
+        return None
+    try:
+        return datetime(*(int(x) for x in m.groups()))
+    except ValueError:
+        return None
+
+
 _CJK = __import__("re").compile(r"[\u4e00-\u9fff]")
 
 
@@ -714,34 +733,39 @@ def filter_candidates(
         pack, covered = (episode_coverage(text, sub.get("ep_start"), sub.get("ep_end"),
                                           sub.get("total_eps"))
                          if kind != "movie" else (False, []))
-        if pack and covered:
+        if pack:
             # 关键词/季照常校验，集数交给 episode_coverage
-            ok, _ = match_title(
-                text, sub.get("include_words", ""), sub.get("exclude_words", ""),
-                None, None, kind, sub.get("season"), None,
-            )
             reason = ""
-            if not ok:
-                reason = "关键词/集数不符"
-            elif wants and not (set(covered) & wants):
+            if not covered:
+                # 标题写明的集数范围与订阅区间无交集（订阅 280-338、资源是 第001-118集）：
+                # 这是别的集数段，直接淘汰，不能落到单集判定里碰运气。
                 ok, reason = False, "整季包不含待补集"
-            elif not allow_pack:
-                ok, reason = False, "已关闭优先整季包"
             else:
-                # 这个包能补多少「还没入库 / 还没下过」的集？
-                # 库里一集都没有时整季包是最自然的选择，一律放行。
-                # 库里有集了才比较：补得多（>PACK_GAP_MIN）说明是正经的分季打包，
-                # 值得下；只补一两集就交给单集更划算，不重下已入库的集、
-                # 也不会和单集刮削成两个条目。
-                fill = set(covered) & (gaps or set(covered))
-                if wants and have and len(fill) <= PACK_GAP_MIN:
-                    ok, reason = False, f"整季包只能补 {PACK_GAP_MIN} 集以内，交给单集"
+                ok, _ = match_title(
+                    text, sub.get("include_words", ""), sub.get("exclude_words", ""),
+                    None, None, kind, sub.get("season"), None,
+                )
+                if not ok:
+                    reason = "关键词/集数不符"
+                elif wants and not (set(covered) & wants):
+                    ok, reason = False, "整季包不含待补集"
+                elif not allow_pack:
+                    ok, reason = False, "已关闭优先整季包"
                 else:
-                    ok, reason = match_rules(
-                        item.get("attrs") or {}, rules,
-                        size_gb=item.get("size_gb"), seeders=item.get("seeders"),
-                        grabs=item.get("grabs"),
-                    )
+                    # 这个包能补多少「还没入库 / 还没下过」的集？
+                    # 库里一集都没有时整季包是最自然的选择，一律放行。
+                    # 库里有集了才比较：补得多（>PACK_GAP_MIN）说明是正经的分季打包，
+                    # 值得下；只补一两集就交给单集更划算，不重下已入库的集、
+                    # 也不会和单集刮削成两个条目。
+                    fill = set(covered) & (gaps or set(covered))
+                    if wants and have and len(fill) <= PACK_GAP_MIN:
+                        ok, reason = False, f"整季包只能补 {PACK_GAP_MIN} 集以内，交给单集"
+                    else:
+                        ok, reason = match_rules(
+                            item.get("attrs") or {}, rules,
+                            size_gb=item.get("size_gb"), seeders=item.get("seeders"),
+                            grabs=item.get("grabs"),
+                        )
             row = {**item, "reason": reason or ("已下载过" if (ok and duplicate) else ""),
                    "duplicate": duplicate, "episode": None,
                    "episodes": covered, "pack": True}
