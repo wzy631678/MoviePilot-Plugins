@@ -154,12 +154,23 @@ class Store:
         return None
 
     def reset_delivered(self, sid: str) -> dict | None:
-        """清空台账，从头补（换剧源/想重下时用）。"""
+        """清空台账，从头补（换剧源/想重下时用）。
+
+        v1.10.93：清空进度 = 真正从起始集重新补。除了清空 delivered_eps，
+        还置 delivered_reset=True + reset_until=旧最高集号，让 _sync_library
+        在「新下的集越过旧水位」之前，不要拿媒体库/转移/下载历史把旧集并回
+        台账——否则刚清空，下一轮 _sync_library 又把 280-288 并回来，
+        目标又跳回 289，清空形同虚设（用户 12-21 反馈）。
+        """
         items = self.subs()
         for item in items:
             if item.get("id") != sid:
                 continue
+            old = {int(x) for x in (item.get("delivered_eps") or []) if x}
             item["delivered_eps"] = []
+            item["library_eps"] = []
+            item["delivered_reset"] = True
+            item["reset_until"] = max(old) if old else 0
             item["updated_at"] = _now()
             self.save_subs(items)
             return item
@@ -291,6 +302,34 @@ class Store:
             self.backend.save("hits", items)
             return True
         return False
+
+    def clear_hits_for_sub(self, sid: str) -> int:
+        """删掉这条订阅的「已下载资源」记录（清空进度时用）。
+
+        已下载资源（hits）以前是独立台账、清空进度不碰，导致界面仍显示旧的
+        「280~338 已下 59 集」等残留（用户 12-21 反馈「点清空没有清空已下载的资源」）。
+        """
+        sid = str(sid or "")
+        if not sid:
+            return 0
+        items = self.hits()
+        kept = [h for h in items if str(h.get("sub_id") or "") != sid]
+        removed = len(items) - len(kept)
+        if removed:
+            self.backend.save("hits", kept)
+        return removed
+
+    def clear_logs_for_sub(self, sid: str) -> int:
+        """删掉这条订阅的运行记录（清空进度时用，界面「运行记录」不留残留）。"""
+        sid = str(sid or "")
+        if not sid:
+            return 0
+        raw = list(self.backend.load("logs", []) or [])
+        kept = [x for x in raw if str(x.get("sub_id") or "") != sid]
+        removed = len(raw) - len(kept)
+        if removed:
+            self.backend.save("logs", kept)
+        return removed
 
     # ---------------------------------------------- 站点资源偏好（上次用的编码/分辨率等）
     def prefs(self) -> dict:

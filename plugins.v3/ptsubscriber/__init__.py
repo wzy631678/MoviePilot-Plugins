@@ -396,7 +396,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.92"
+    plugin_version = "1.10.93"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1403,6 +1403,17 @@ class PtSubscriber(_PluginBase):
         dl = meta_downloaded_eps(tmdb_id, season) or []
         done = {int(x) for x in (sub.get("delivered_eps") or [])}
         add = sorted({*lib, *hist, *dl} - done)
+        # v1.10.93：用户点了「清空进度」= 从起始集重新补。此时别把媒体库里旧的
+        # 下过集并回台账，否则下一轮目标立刻跳回旧进度（如 289）。直到这轮新下的集
+        # 已经越过 reset_until（清空前旧水位的最高集号），才恢复正常媒体库检测。
+        if sub.get("delivered_reset"):
+            reset_until = int(sub.get("reset_until") or 0)
+            if not reset_until or (done and max(done) >= reset_until):
+                # 新下的集已越过旧水位：恢复媒体库检测
+                self.store.set_sub_fields(sid, delivered_reset=False, reset_until=0)
+            else:
+                # 清空进度生效中：旧集不并回，等新下集越过旧水位
+                add = []
         if add:
             self.store.mark_delivered(sid, add)
             changed = True
@@ -2723,6 +2734,20 @@ class PtSubscriber(_PluginBase):
                 hist = meta_transferred_eps(tmdb_id, season) or []
                 dl = meta_downloaded_eps(tmdb_id, season) or []
                 delivered = sorted({*lib, *hist, *dl})
+                # v1.10.93：用户点了「清空进度」= 从起始集重新补。此时别把媒体库里
+                # 旧的下过集并回台账，否则下一轮目标立刻跳回旧进度（如 289）。
+                # 直到这轮新下的集已经越过 reset_until（清空前旧水位的最高集号），
+                # 才恢复正常媒体库检测，避免旧集回头重下时又误判成「已完成」。
+                if sub.get("delivered_reset"):
+                    reset_until = int(sub.get("reset_until") or 0)
+                    cur = {int(x) for x in (sub.get("delivered_eps") or []) if x}
+                    if not reset_until or (cur and max(cur) >= reset_until):
+                        # 新下的集已越过旧水位：恢复媒体库检测
+                        self.store.set_sub_fields(sid, delivered_reset=False,
+                                                  reset_until=0)
+                    else:
+                        # 清空进度生效中：旧集不并回，等新下集越过旧水位
+                        delivered = []
                 if delivered:
                     self.store.mark_delivered(sid, delivered)
                 self.store.set_sub_fields(sid, library_eps=lib, lib_synced=True,
@@ -3463,18 +3488,28 @@ class PtSubscriber(_PluginBase):
                 "message": "已在后台执行一轮，完成后会按订阅通知发送结果", "item": item}
 
     def api_sub_reset(self, payload: dict = Body(default={})) -> dict:
-        """清空「已下载集数」台账，让订阅从起始集重新补。"""
+        """清空补搜进度，让订阅从起始集重新补。
+
+        v1.10.93：以前只清 delivered_eps 台账，界面「已下载资源」和「运行记录」
+        还留着旧的「280~338 已下 59 集」等残留，且 _sync_library 下一轮又会把
+        媒体库里旧的下过集并回台账，目标立刻跳回 289，清空形同虚设
+        （用户 12-21 反馈「点清空没有清空日志或者已下载的资源…一直在289徘徊」）。
+        现在一并清掉「已下载资源」记录与运行记录，并置 delivered_reset 让
+        _sync_library 在新下集越过旧水位前不并回旧集，真正从起始集重新补。
+        """
         sid = str((payload or {}).get("id") or "")
         item = self.store.reset_delivered(sid)
         if not item:
             return {"ok": False, "message": "订阅不存在"}
+        self.store.clear_hits_for_sub(sid)      # 清空这条订阅的「已下载资源」
+        self.store.clear_logs_for_sub(sid)      # 清空这条订阅的「运行记录」
         self._retry_state.pop(sid, None)
         self._cancel_retry(sid)
         # 清空进度就是想重新补：顺手从「已完结」放回「订阅中」
         if item.get("archived"):
             self.store.set_archived(sid, False)
             self._rebuild_jobs()
-        return {"ok": True, "message": "已清空补搜进度"}
+        return {"ok": True, "message": "已清空补搜进度（含已下载资源与运行记录），之后从起始集重新补"}
 
     @staticmethod
     def _seen_eps(items: list[dict], sub: dict) -> set[int]:

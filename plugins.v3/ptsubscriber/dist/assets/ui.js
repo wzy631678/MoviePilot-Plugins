@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.44';
+const UI_VERSION = '1.5.45';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1770,10 +1770,18 @@ export function mountUI(root, api, opts) {
   }
 
   async function resetSub(sub) {
-    if (!confirm('清空「' + sub.name + '」的补搜进度？之后会从起始集重新补。')) return;
-    const r = await call('POST', 'sub/reset', { id: sub.id });
-    if (!r.ok) alert(r.message || '操作失败');
-    await reloadSubs();
+    if (!confirm('清空「' + sub.name + '」的补搜进度？\n\n'
+      + '会一并清掉它的已下载资源记录和运行记录，之后从起始集重新补。')) return;
+    try {
+      const r = await call('POST', 'sub/reset', { id: sub.id });
+      if (!r.ok) { alert(r.message || '操作失败'); return; }
+      await reloadSubs();
+      // v1.10.93：清空进度是「真清空」——已下载资源 + 运行记录一并清掉，
+      // 并抑制媒体库旧集并回，避免目标立刻跳回旧进度。明确提示用户。
+      alert(r.message || '已清空补搜进度，之后从起始集重新补');
+    } catch (e) {
+      alert('清空失败：' + String(e && e.message ? e.message : e));
+    }
   }
 
   async function deleteSub(sub) {
