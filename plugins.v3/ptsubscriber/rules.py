@@ -498,6 +498,64 @@ _REASON_TEXT = {
 }
 
 
+_CODEC_LABEL = {"h264": "H.264", "h265": "H.265", "av1": "AV1",
+                "vc1": "VC-1", "xvid": "XviD"}
+
+
+def _codec_resolution_advice(rejected: list[dict], rules: "RuleSet") -> str:
+    """规则同时限分辨率和编码时，说清站点真实的「分辨率/编码」组合。
+
+    典型坑：用户要「1080p + H.265」，站点却是「1080p 全是 H.264、H.265 全是 4K」。
+    单看「被挡原因：编码不符」看不出永远无命中；这里把站点实际组合摆出来，
+    并点明没有任何组合能同时满足规则，用户一眼就知道该放宽编码还是分辨率。
+
+    返回形如 ``站点资源是 1080p/H.264(22条)、4K/H.265(29条)，没有同时满足
+    1080p+H.265 的组合``；无矛盾或无可分析组合时返回空串。纯函数，便于单测。
+    """
+    from collections import Counter
+
+    try:
+        rs = parse_rules(rules)
+    except Exception:
+        return ""
+    want_res = set(rs.resolutions or [])
+    want_codec = set(rs.codecs or [])
+    if not want_res or not want_codec:
+        return ""  # 只限了其中一维，组合分析无意义
+    combos: Counter[tuple[str, str]] = Counter()
+    for row in rejected or []:
+        if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
+            continue
+        attrs = attrs_from_public(row.get("attrs") or {})
+        if not attrs.resolutions or not attrs.codecs:
+            continue
+        # 每个资源可能有多个分辨率/编码标签，全部计入组合，避免漏掉
+        for res in attrs.resolutions:
+            for codec in attrs.codecs:
+                combos[(str(res), str(codec))] += 1
+    if not combos:
+        return ""
+    # 站点是否已有「同时满足规则分辨率和编码」的组合
+    if any(res in want_res and codec in want_codec for res, codec in combos):
+        return ""
+    # 组合说明只在「错位」时才有价值：站点既有「分辨率符合」的资源、又有
+    # 「编码符合」的资源，但它们从不凑在一起（如 1080p 全是 H.264、H.265 全是
+    # 4K）。此时单看「编码不符/分辨率不符」都看不出永远无命中的真相，必须摆组合。
+    # 若所有资源只是纯分辨率或纯编码不符（如全是 4K/H.265、规则要 1080p/H.265），
+    # 走回原来的分辨率分布说明更直接，这里不抢话。
+    has_match_res = any(res in want_res for res, _ in combos)
+    has_match_codec = any(codec in want_codec for _, codec in combos)
+    if not (has_match_res and has_match_codec):
+        return ""
+    res_label = {"4k": "4K", "1080p": "1080p", "720p": "720p", "480p": "480p/SD"}
+    combo_bits = [f"{res_label.get(r, r)}/{_CODEC_LABEL.get(c, c)}({n}条)"
+                  for (r, c), n in combos.most_common(4)]
+    want_res_txt = "/".join(res_label.get(x, x) for x in sorted(want_res))
+    want_codec_txt = "/".join(_CODEC_LABEL.get(x, x) for x in sorted(want_codec))
+    return (f"站点资源是 {'、'.join(combo_bits)}，"
+            f"没有同时满足 {want_res_txt}+{want_codec_txt} 的组合")
+
+
 def fallback_advice(rejected: list[dict], rules: "RuleSet") -> str:
     """主规则 0 命中时，说清「站点到底有什么、卡在哪一维度」。
 
@@ -530,7 +588,15 @@ def fallback_advice(rejected: list[dict], rules: "RuleSet") -> str:
     want_res = [str(x).lower() for x in (parse_rules(rules).resolutions or [])]
     want = "/".join(label.get(x, x) for x in want_res)
     parts: list[str] = []
-    if bits:
+    # v1.10.94：分辨率×编码组合矛盾。规则同时限分辨率和编码时，站点资源往往是
+    # 「1080p 全是 H.264、H.265 全是 4K」这种错位组合，单看「被挡原因：编码不符」
+    # 根本看不出永远无命中的真相。这里把站点真实的「分辨率/编码」组合摆出来，
+    # 并点明没有任何组合能同时满足规则，用户一眼就懂该放宽哪一维。
+    combo = _codec_resolution_advice(rejected, rules)
+    if combo:
+        # 组合说明信息量更大（含分辨率+编码），直接用它，不再重复单纯分辨率分布
+        parts.append(combo)
+    elif bits:
         parts.append(f"站点实际有 {'、'.join(bits)}")
     # 被挡的真实维度：编码 / 来源 / 字幕 / 促销…（分辨率不符就不重复说了）
     dims = [f"{k} {v} 条" for k, v in reasons.most_common(3) if k != "分辨率不符"]
