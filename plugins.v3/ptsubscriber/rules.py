@@ -501,6 +501,20 @@ _REASON_TEXT = {
 _CODEC_LABEL = {"h264": "H.264", "h265": "H.265", "av1": "AV1",
                 "vc1": "VC-1", "xvid": "XviD"}
 
+# 不是「规格不符」的淘汰原因：资源本身就不是这部剧（集数不对、电影/剧场版混进来、
+# 体积和集数对不上的假整季包）。这类种子不能拿它的分辨率/编码去算「站点实际规格」，
+# 更不能触发自动换编码——否则一部 1080p/H.264 的电影会让规则被改成 H.264。
+_NOT_SPEC_REASONS = (
+    "关键词/集数不符",
+    "电影/剧场版资源，不是剧集",
+    "整季包体积和集数对不上（像电影/单集）",
+)
+
+
+def _not_a_spec_candidate(row: dict) -> bool:
+    return (bool(row.get("duplicate"))
+            or str(row.get("reason") or "") in _NOT_SPEC_REASONS)
+
 
 def _codec_resolution_advice(rejected: list[dict], rules: "RuleSet") -> str:
     """规则同时限分辨率和编码时，说清站点真实的「分辨率/编码」组合。
@@ -524,7 +538,7 @@ def _codec_resolution_advice(rejected: list[dict], rules: "RuleSet") -> str:
         return ""  # 只限了其中一维，组合分析无意义
     combos: Counter[tuple[str, str]] = Counter()
     for row in rejected or []:
-        if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
+        if _not_a_spec_candidate(row):
             continue
         attrs = attrs_from_public(row.get("attrs") or {})
         if not attrs.resolutions or not attrs.codecs:
@@ -581,7 +595,7 @@ def codec_swap_advice(rejected: list[dict], rules: "RuleSet") -> dict | None:
     res, codec = want_res[0], want_codec[0]
     combos: Counter[tuple[str, str]] = Counter()
     for row in rejected or []:
-        if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
+        if _not_a_spec_candidate(row):
             continue
         attrs = attrs_from_public(row.get("attrs") or {})
         if not attrs.resolutions or not attrs.codecs:
@@ -629,7 +643,7 @@ def fallback_advice(rejected: list[dict], rules: "RuleSet") -> str:
     counts: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
     for row in rejected or []:
-        if row.get("reason") == "关键词/集数不符" or row.get("duplicate"):
+        if _not_a_spec_candidate(row):
             continue
         attrs = attrs_from_public(row.get("attrs") or {})
         for res in attrs.resolutions:

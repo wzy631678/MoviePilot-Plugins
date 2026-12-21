@@ -16,6 +16,7 @@ from .models import (
     episode_coverage,
     episode_progress,
     episode_scope,
+    looks_like_movie,
     match_title,
     next_episode,
     schedule_label,
@@ -719,6 +720,29 @@ def _safe_page_url(url: Any) -> str:
 # 一集单集就再也下不了打包季，站点有资源却 0 命中死等。
 PACK_GAP_MIN = 3
 
+# 整季包每集体积下限（GB）：1080p / 4K 一整集不可能低于这个数。
+# 用户实测：2 GB 的「完美世界 280-338 集（59 集）整季包」其实是一部电影
+# （34 MB/集），标题带剧场版时已被 looks_like_movie 挡掉，这里按体积再兜一道，
+# 防片名没写剧场版/ Movie 却把电影或单集挂上「全集 / 第二部」混进来。
+PACK_MIN_GB_PER_EP_HD = 0.15
+PACK_MIN_GB_PER_EP_SD = 0.05
+
+
+def _pack_size_too_small(item: dict, covered: list[int]) -> bool:
+    """整季包体积 / 覆盖集数明显低于一集正常大小：不是真打包（像电影/单集）。"""
+    count = len(covered)
+    if count < 8:
+        return False
+    try:
+        size = float(item.get("size_gb") or 0)
+    except (TypeError, ValueError):
+        return False
+    if size <= 0:
+        return False
+    res = {str(x).lower() for x in ((item.get("attrs") or {}).get("resolutions") or [])}
+    floor = PACK_MIN_GB_PER_EP_HD if res & {"1080p", "4k"} else PACK_MIN_GB_PER_EP_SD
+    return size / count < floor
+
 
 def filter_candidates(
     sub: dict,
@@ -768,6 +792,14 @@ def filter_candidates(
         seen.add(key)
         text = f"{item.get('title') or ''} {item.get('description') or ''}"
         duplicate = key in known
+        if kind != "movie" and looks_like_movie(text):
+            # 剧集订阅不认电影 / 剧场版：标题带「剧场版 / Movie / 大电影」的种子是电影，
+            # 永远不会含剧集集数（实测 2 GB 的《完美世界剧场版 九劫焚天》被当成
+            # 280-338 集整季包提交，9 集台账直接记成已下）。
+            rejected.append({**item, "reason": "电影/剧场版资源，不是剧集",
+                             "duplicate": duplicate, "episode": None,
+                             "episodes": [], "pack": False})
+            continue
 
         pack, covered = (episode_coverage(text, sub.get("ep_start"), sub.get("ep_end"),
                                           sub.get("total_eps"))
@@ -788,6 +820,8 @@ def filter_candidates(
                     reason = "关键词/集数不符"
                 elif wants and not (set(covered) & wants):
                     ok, reason = False, "整季包不含待补集"
+                elif _pack_size_too_small(item, covered):
+                    ok, reason = False, "整季包体积和集数对不上（像电影/单集）"
                 elif not allow_pack:
                     ok, reason = False, "已关闭优先整季包"
                 else:

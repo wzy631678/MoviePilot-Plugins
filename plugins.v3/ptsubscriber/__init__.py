@@ -49,10 +49,12 @@ from .models import (
     air_scope_state,
     episode_coverage,
     episode_scope,
+    looks_like_movie,
     next_episode,
     parse_episode,
     recommend_from_air,
     resolution_of,
+    resource_mismatch,
     schedule_label,
     search_keyword,
     short_title,
@@ -397,7 +399,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.95"
+    plugin_version = "1.10.96"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1582,7 +1584,7 @@ class PtSubscriber(_PluginBase):
         for hit in hits:
             if hit.get("status") != "submitted":
                 continue
-            if hit.get("fix_state") in ("ok", "fixed", "gave_up", "gone"):
+            if hit.get("fix_state") in ("ok", "fixed", "gave_up", "gone", "mismatch"):
                 continue
             at = str(hit.get("at") or "")[:16]
             if cut and at and at < cut:
@@ -1633,6 +1635,35 @@ class PtSubscriber(_PluginBase):
                                  "卡片稍后会从「下载中」变成「已完成」。")
                 continue
             if state not in ("failed", "wrong"):
+                continue
+            # 整理认错/失败时先拿种子名和订阅片名对一遍：名字差太多（实测订阅
+            # 《完美世界》，下到的却是《完美世界剧场版 九劫焚天 第二部》）就不是
+            # 同一部，不能按订阅身份硬重整进库，更不能当成这集已下。
+            title_raw = str(hit.get("title") or "")
+            off = ""
+            for cand in (name, str((sub or {}).get("meta_title") or "")):
+                if not cand:
+                    continue
+                why = resource_mismatch(title_raw, cand, kind)
+                off = why
+                if not why:
+                    break
+            if off:
+                self.store.update_hit(key, fix_state="mismatch")
+                logger.warning(f"[{self.plugin_name}] 「{name}」下载的资源不是订阅的那部，不重整：{off}")
+                self.store.add_log({
+                    "sub": name, "sub_id": str((sub or {}).get("id") or ""),
+                    "target": f"资源对不上，未重整：{(title_raw or '未知资源')[:40]}",
+                    "status": "error", "submitted": 0,
+                    "message": f"{off}；没有按订阅身份硬重整，这条不算已下",
+                })
+                self._notify("⚠️ 下载的资源不是订阅的那部｜" + name,
+                             f"订阅：{name}\n"
+                             f"下载到的资源是《{title_raw or '未知资源'}》。\n"
+                             f"{off}。\n"
+                             f"没有按订阅身份硬整理（那样会把别的片当成《{name}》入库，"
+                             "还记成这一集已下）；这条已标成「资源对不上」，不再自动重整。\n"
+                             "请删掉这条下载和对应文件，下一轮会重新找对的资源。")
                 continue
             tries = int(hit.get("fix_tries") or 0)
             if tries >= self.FIX_MAX_TRIES:
@@ -2122,6 +2153,9 @@ class PtSubscriber(_PluginBase):
                                       f"按单集补齐更省（不重下已入库的集）")
                     elif "不含待补集" in why:
                         seen_note += f"；站点有 {len(blocked_pack)} 个整季包，但都不含当前待补集"
+                    elif "体积" in why:
+                        seen_note += (f"；站点有 {len(blocked_pack)} 个整季包，"
+                                      f"但体积和集数对不上（像电影/单集），没下")
                 # v1.10.95：手动「立即执行」也把「下一集哪天播」写进记录。以前 force
                 # 绕过了更新日门控，立即执行 0 命中只写「还没更新」，看不出下一集何时播；
                 # 现在补一句「第 289 集 2026-12-31 才播」，和自动守候的「未到更新日」口径一致，
@@ -3587,6 +3621,9 @@ class PtSubscriber(_PluginBase):
             if not isinstance(it, dict):
                 continue
             text = f"{it.get('title') or ''} {it.get('description') or ''}"
+            # 电影 / 剧场版不是剧集：不能把它的片名数字或「第二部」当成集号
+            if looks_like_movie(text):
+                continue
             pack, covered = episode_coverage(
                 text, sub.get("ep_start"), sub.get("ep_end"), sub.get("total_eps"))
             if pack:

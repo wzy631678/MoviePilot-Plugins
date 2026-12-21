@@ -224,6 +224,87 @@ _LOOSE_EP_AFTER_SEASON = re.compile(
 )
 _MAX_PACK_EPS = 999
 
+# 电影 / 剧场版标记：带这些词的种子是电影，不是剧集的单集或整季包。
+# 用户实测：订阅「完美世界」280-338 集，站点一条 2026 年电影
+# 「完美世界剧场版 九劫焚天 完美世界 剧场版之九劫焚天_完美世界之九劫焚天 完美世界剧场版 第二部 Perfect World」
+# 标题里的「第二部」被 _PACK_WORDS 的 第X部 当成整季词 → 认成覆盖 280-338 的整季包，
+# 2 GB 的电影被提交下载，9 集台账直接记成已下、已下载资源记成 59 集。
+_MOVIE_MARKERS = re.compile(
+    r"剧场版|劇場版|映画|映畫|电影版|電影版|大电影|大電影|动画电影|動畫電影|"
+    r"院线电影|网络电影|\bmovie\b|\btheatrical\b|\bfeature\s+film\b",
+    re.I,
+)
+
+
+def looks_like_movie(title: str) -> bool:
+    """片名写明「剧场版 / Movie / 大电影」：这是电影，不能当剧集的单集或整季包。"""
+    return bool(_MOVIE_MARKERS.search(str(title or "")))
+
+
+# 正片之外的衍生标记：订阅的是《完美世界》，资源却是《完美世界 特别篇 / 番外 / 总集篇》，
+# 片名包含订阅名也照样不是同一部，整理时不能硬按订阅身份入库。
+_EXTRA_EDITION = re.compile(
+    r"剧场版|劇場版|映画|映畫|电影版|電影版|大电影|大電影|动画电影|動畫電影|"
+    r"院线电影|网络电影|特别篇|特別篇|特别版|特別版|番外|总集篇|總集篇|"
+    r"导演剪辑|導演剪輯|剧场|劇場",
+    re.I,
+)
+
+# 比对片名前先把这些噪声去掉：季集号、分辨率、编码、年份等
+_TITLE_NOISE = re.compile(
+    r"(?i)(?:s\d{1,2}e\d{1,4}|s\d{1,2}(?![a-z])|ep?\d{1,4}|"
+    r"第\s*[0-9零一二三四五六七八九十百]{1,4}\s*[集话話期季部]|"
+    r"2160p|1080p|720p|480p|4k|8k|web-?dl|webrip|blu-?ray|bdrip|hdtv|"
+    r"h\.?264|h\.?265|x264|x265|hevc|avc|aac|ddp?|dts|flac|10bit|hdr10?|"
+    r"(?<!\d)(?:19|20)\d{2}(?!\d))"
+)
+# 订阅名末尾的「第X季 / 第X部 / Season N」不算片名的一部分
+_SUB_TAIL = re.compile(
+    r"(?i)\s*(?:第\s*[0-9零一二三四五六七八九十]{1,3}\s*[季部]|season\s*\d{1,2})\s*$"
+)
+
+
+def _name_key(text: str) -> str:
+    return "".join(re.findall(r"[0-9a-z\u4e00-\u9fff]+", str(text or "").lower()))
+
+
+def resource_mismatch(resource_title: str, sub_title: str,
+                      kind: str = "series") -> str:
+    """比对「下载到的资源名」和「订阅的片名」：对不上返回原因，对得上返回空串。
+
+    用户实测：订阅《完美世界》，下到的却是《完美世界剧场版 九劫焚天 第二部》，
+    自动重整还按订阅身份硬把它当成《完美世界》入库。片名差这么多就不该重整，
+    更不能记成已下——宁可停下让用户看，也不把别的片塞进订阅的媒体库。
+    """
+    title = str(resource_title or "").strip()
+    sub = str(sub_title or "").strip()
+    if not title or not sub:
+        return ""  # 没片名可比，不硬判，交给原有的 TMDB 身份校验
+    if kind != "movie":
+        m = _MOVIE_MARKERS.search(title)
+        if m and not _MOVIE_MARKERS.search(sub):
+            return "电影/剧场版资源，不是订阅的剧集"
+        m = _EXTRA_EDITION.search(title)
+        if m and not _EXTRA_EDITION.search(sub):
+            return f"资源是「{m.group(0)}」衍生版，不是订阅的正片"
+    tkey = _name_key(_TITLE_NOISE.sub(" ", title))
+    skey = _name_key(_SUB_TAIL.sub("", sub))
+    if not skey:
+        return ""
+    if skey in tkey:
+        return ""
+    # 中文订阅名遇到站点只写英文原名（如「古乐风华录」→ The Melody of Love）：
+    # 资源标题一个中文都没有时不硬判，和 match_title 的处理一致
+    has_cjk_sub = bool(re.search(r"[\u4e00-\u9fff]", skey))
+    has_cjk_title = bool(re.search(r"[\u4e00-\u9fff]", tkey))
+    if has_cjk_sub and not has_cjk_title:
+        return ""
+    # 英文片名按词比：至少一个 3 个字母以上的词出现就算对得上（大小写/标点已归一）
+    for word in re.findall(r"[a-z]{3,}", skey):
+        if word in tkey:
+            return ""
+    return f"片名对不上（资源《{title[:24] + ('…' if len(title) > 24 else '')}》≠ 订阅《{sub}》）"
+
 
 def episode_coverage(
     title: str, ep_start: int | None = None, ep_end: int | None = None,
@@ -235,6 +316,10 @@ def episode_coverage(
     算进台账（订阅 165-200，就不能因为一个 1-200 的合集把 1-164 全记成已下）。
     """
     text = str(title or "")
+    # 电影 / 剧场版不是剧集：先挡掉，免得「剧场版 第二部」里的「第二部」被 第X部
+    # 当成整季词，把整个订阅区间误算成覆盖。
+    if looks_like_movie(text):
+        return False, []
     has_range = any(p.search(text) for p in _PACK_RANGE_PATTERNS)
     # 只用「S01E03 / EP03 / 第3集」这种明确单集格式判单集：parse_episode 里的
     # 裸数字规则会把 "Season 1" 的 " 1 "、E01-E12 的 "E01" 也认成集号。
