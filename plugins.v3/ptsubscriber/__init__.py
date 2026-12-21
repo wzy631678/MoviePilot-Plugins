@@ -402,7 +402,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.99"
+    plugin_version = "1.10.100"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2591,10 +2591,13 @@ class PtSubscriber(_PluginBase):
     def _import_message(self, sub: dict, ep: int, *, titles: dict, files: dict, loc: dict,
                         lib_label: str, got: int, now: str,
                         hits: list | None = None) -> tuple[str, str]:
-        """拼一条「已入库」通知的标题和正文（真实推送和手动示例共用同一套格式）。"""
+        """拼一条「已入库」通知的标题和正文（真实推送和手动示例共用同一套格式）。
+
+        v1.10.100 起按用户反馈精简：只留订阅/集数/状态/资源/入库时间，
+        不再带媒体库、文件路径、进度这些次要字段——消息短一截，一眼看得完。
+        """
         sid = str(sub.get("id") or "")
         name = str(sub.get("name") or "")
-        sc = episode_scope(sub)
         ep_name = titles.get(ep) or ""
         ep_text = f"第 {ep} 集" + (f" · {ep_name}" if ep_name else "")
         info = files.get(ep) or {}
@@ -2602,21 +2605,11 @@ class PtSubscriber(_PluginBase):
         lines = [
             f"订阅：{name}",
             f"集数：{ep_text}",
-            "状态：媒体库已入库（刮削完成）",
+            "状态：已入库（刮削完成）",
         ]
-        if lib_label:
-            lines.append(f"媒体库：{lib_label}")
-        path = str(info.get("dest") or "").strip()
-        if not path:
-            paths = loc.get("paths") or []
-            path = str(paths[0] or "") if paths else ""
-        if path:
-            lines.append(f"文件：{self._short_path(path)}")
         if hit:
             lines.append(f"资源：{self._hit_line(hit)}")
         lines.append(f"入库时间：{str(info.get('date') or '').strip() or now}")
-        if sc["total"]:
-            lines.append(f"进度：已入库 {got} / {sc['total']} 集")
         return f"✅ 已入库｜{name} 第 {ep} 集", "\n".join(lines)
 
     def _notify_imported_eps(self, sub: dict, eps: list[int]) -> None:
@@ -2629,20 +2622,11 @@ class PtSubscriber(_PluginBase):
             files = meta_transfer_files(int(sub.get("tmdb_id") or 0), sub.get("season")) or {}
         except Exception:  # noqa: BLE001 - 读不到整理记录只少一行
             files = {}
-        try:
-            loc = meta_library_info(int(sub.get("tmdb_id") or 0)) or {}
-        except Exception:  # noqa: BLE001
-            loc = {}
-        lib_label = self._library_label(loc)
-        sc = episode_scope(sub)
-        lib_eps = {int(x) for x in (sub.get("library_eps") or []) if str(x).strip().isdigit()}
-        got = sum(1 for e in lib_eps
-                  if e >= (sc["start"] or 1) and (not sc["end"] or e <= sc["end"]))
         now = self._now_text()
         for raw_ep in sorted(set(int(x) for x in eps)):
             title, text = self._import_message(
-                sub, int(raw_ep), titles=titles, files=files, loc=loc,
-                lib_label=lib_label, got=got, now=now, hits=hits)
+                sub, int(raw_ep), titles=titles, files=files, loc={},
+                lib_label="", got=0, now=now, hits=hits)
             self._notify(title, text)
 
     def _sample_import_message(self, payload: dict | None = None) -> tuple[str, str]:
@@ -2661,12 +2645,9 @@ class PtSubscriber(_PluginBase):
             lines = [
                 "订阅：示例剧集",
                 "集数：第 12 集",
-                "状态：媒体库已入库（刮削完成）",
-                "媒体库：飞牛 · 动漫",
-                "文件：/media/示例剧集/Season 01/S01E12.mkv",
+                "状态：已入库（刮削完成）",
                 "资源：示例剧集 第12集 1080p（1080p · 示例站点 · 0.42 GB）",
                 f"入库时间：{now}",
-                "进度：已入库 12 / 24 集",
             ]
             return "✅ 已入库｜示例剧集 第 12 集（示例）", "\n".join(lines)
         sc = episode_scope(sub)
@@ -2685,18 +2666,14 @@ class PtSubscriber(_PluginBase):
             files = meta_transfer_files(int(sub.get("tmdb_id") or 0), sub.get("season")) or {}
         except Exception:  # noqa: BLE001
             files = {}
-        try:
-            loc = meta_library_info(int(sub.get("tmdb_id") or 0)) or {}
-        except Exception:  # noqa: BLE001
-            loc = {}
         title, text = self._import_message(
-            sub, ep, titles=titles, files=files, loc=loc,
-            lib_label=self._library_label(loc), got=len(lib), now=now)
+            sub, ep, titles=titles, files=files, loc={},
+            lib_label="", got=len(lib), now=now)
         return (title + "（示例）",
                 text + "\n说明：这是手动示例推送，真实入库时会按同样格式每集一条。")
 
     def _notify_movie_import(self, sub: dict) -> None:
-        """电影入库也按同样格式推一条（含媒体库 / 文件 / 来源 / 时间）。"""
+        """电影入库也按同样格式推一条（精简：订阅 / 类型 / 状态 / 资源 / 时间）。"""
         if not sub or not sub.get("notify", True):
             return
         sid = str(sub.get("id") or "")
@@ -2711,20 +2688,7 @@ class PtSubscriber(_PluginBase):
             info = meta_movie_transfer(int(sub.get("tmdb_id") or 0)) or {}
         except Exception:  # noqa: BLE001
             info = {}
-        try:
-            loc = meta_library_info(int(sub.get("tmdb_id") or 0)) or {}
-        except Exception:  # noqa: BLE001
-            loc = {}
-        lines = [f"订阅：{name}", "类型：电影", "状态：媒体库已入库（刮削完成）"]
-        lib_label = self._library_label(loc)
-        if lib_label:
-            lines.append(f"媒体库：{lib_label}")
-        path = str(info.get("dest") or "").strip()
-        if not path:
-            paths = loc.get("paths") or []
-            path = str(paths[0] or "") if paths else ""
-        if path:
-            lines.append(f"文件：{self._short_path(path)}")
+        lines = [f"订阅：{name}", "类型：电影", "状态：已入库（刮削完成）"]
         if hit:
             lines.append(f"资源：{self._hit_line(hit)}")
         lines.append(f"入库时间：{str(info.get('date') or '').strip() or self._now_text()}")
