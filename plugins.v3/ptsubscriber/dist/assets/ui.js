@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.46';
+const UI_VERSION = '1.5.47';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -3966,7 +3966,20 @@ export function mountUI(root, api, opts) {
     });
     btnNotify.title = '按 MP 设置 → 通知 里配的渠道（QQ / 微信 / TG 等）发一条测试消息';
     btnNotify.append(iconEl('bell', 15), el('span', '', '测试通知'));
-    bar.append(btn, btnNotify, el('span', 'pts-muted',
+    const btnSample = button('', async () => {
+      btnSample.disabled = true;
+      try {
+        const r = await call('POST', 'notify/test', { kind: 'import' });
+        alert((r.ok ? '已发送「已入库」示例通知。\n' : '发送失败：') + (r.message || ''));
+      } catch (e) {
+        alert('发送失败：' + String(e && e.message ? e.message : e));
+      } finally {
+        btnSample.disabled = false;
+      }
+    });
+    btnSample.title = '按真实「已入库」通知格式推一条示例（用订阅里的真实片名/集数拼，不改数据、不记台账）';
+    btnSample.append(iconEl('bell', 15), el('span', '', '入库示例'));
+    bar.append(btn, btnNotify, btnSample, el('span', 'pts-muted',
       `运行记录 ${state.logs.length} 条 · 已下载 ${state.hits.length} 条`));
     p.append(bar);
 

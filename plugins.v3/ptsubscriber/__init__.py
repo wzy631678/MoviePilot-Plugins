@@ -402,7 +402,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.98"
+    plugin_version = "1.10.99"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2588,12 +2588,41 @@ class PtSubscriber(_PluginBase):
                 parts.append(str(vals[0]).strip())
         return " · ".join(parts)
 
+    def _import_message(self, sub: dict, ep: int, *, titles: dict, files: dict, loc: dict,
+                        lib_label: str, got: int, now: str,
+                        hits: list | None = None) -> tuple[str, str]:
+        """拼一条「已入库」通知的标题和正文（真实推送和手动示例共用同一套格式）。"""
+        sid = str(sub.get("id") or "")
+        name = str(sub.get("name") or "")
+        sc = episode_scope(sub)
+        ep_name = titles.get(ep) or ""
+        ep_text = f"第 {ep} 集" + (f" · {ep_name}" if ep_name else "")
+        info = files.get(ep) or {}
+        hit = self._hit_for_episode(self.store.hits() if hits is None else hits, sid, ep)
+        lines = [
+            f"订阅：{name}",
+            f"集数：{ep_text}",
+            "状态：媒体库已入库（刮削完成）",
+        ]
+        if lib_label:
+            lines.append(f"媒体库：{lib_label}")
+        path = str(info.get("dest") or "").strip()
+        if not path:
+            paths = loc.get("paths") or []
+            path = str(paths[0] or "") if paths else ""
+        if path:
+            lines.append(f"文件：{self._short_path(path)}")
+        if hit:
+            lines.append(f"资源：{self._hit_line(hit)}")
+        lines.append(f"入库时间：{str(info.get('date') or '').strip() or now}")
+        if sc["total"]:
+            lines.append(f"进度：已入库 {got} / {sc['total']} 集")
+        return f"✅ 已入库｜{name} 第 {ep} 集", "\n".join(lines)
+
     def _notify_imported_eps(self, sub: dict, eps: list[int]) -> None:
         """每条新入库的集单独推一条消息（带这集的入库信息）。"""
         if not sub or not eps or not sub.get("notify", True):
             return
-        sid = str(sub.get("id") or "")
-        name = str(sub.get("name") or "")
         hits = self.store.hits()
         titles = self._episode_titles(sub)
         try:
@@ -2611,30 +2640,60 @@ class PtSubscriber(_PluginBase):
                   if e >= (sc["start"] or 1) and (not sc["end"] or e <= sc["end"]))
         now = self._now_text()
         for raw_ep in sorted(set(int(x) for x in eps)):
-            ep = int(raw_ep)
-            ep_name = titles.get(ep) or ""
-            ep_text = f"第 {ep} 集" + (f" · {ep_name}" if ep_name else "")
-            info = files.get(ep) or {}
-            hit = self._hit_for_episode(hits, sid, ep)
+            title, text = self._import_message(
+                sub, int(raw_ep), titles=titles, files=files, loc=loc,
+                lib_label=lib_label, got=got, now=now, hits=hits)
+            self._notify(title, text)
+
+    def _sample_import_message(self, payload: dict | None = None) -> tuple[str, str]:
+        """手动推一条「已入库」示例：用手头订阅的真实片名/集数，只读不改数据。"""
+        payload = payload or {}
+        now = self._now_text()
+        sub = None
+        sid = str(payload.get("sid") or "")
+        if sid:
+            sub = self.store.get_sub(sid)
+        if not sub:
+            series = [s for s in self.store.subs() if (s.get("kind") or "series") != "movie"]
+            sub = (next((s for s in series if (s.get("library_eps") or [])), None)
+                   or (series[0] if series else None))
+        if not sub:
             lines = [
-                f"订阅：{name}",
-                f"集数：{ep_text}",
+                "订阅：示例剧集",
+                "集数：第 12 集",
                 "状态：媒体库已入库（刮削完成）",
+                "媒体库：飞牛 · 动漫",
+                "文件：/media/示例剧集/Season 01/S01E12.mkv",
+                "资源：示例剧集 第12集 1080p（1080p · 示例站点 · 0.42 GB）",
+                f"入库时间：{now}",
+                "进度：已入库 12 / 24 集",
             ]
-            if lib_label:
-                lines.append(f"媒体库：{lib_label}")
-            path = str(info.get("dest") or "").strip()
-            if not path:
-                paths = loc.get("paths") or []
-                path = str(paths[0] or "") if paths else ""
-            if path:
-                lines.append(f"文件：{self._short_path(path)}")
-            if hit:
-                lines.append(f"资源：{self._hit_line(hit)}")
-            lines.append(f"入库时间：{str(info.get('date') or '').strip() or now}")
-            if sc["total"]:
-                lines.append(f"进度：已入库 {got} / {sc['total']} 集")
-            self._notify(f"✅ 已入库｜{name} 第 {ep} 集", "\n".join(lines))
+            return "✅ 已入库｜示例剧集 第 12 集（示例）", "\n".join(lines)
+        sc = episode_scope(sub)
+        start, end = sc["start"] or 1, sc["end"] or 0
+        lib = sorted({int(x) for x in (sub.get("library_eps") or [])
+                      if str(x).strip().isdigit() and int(x) >= start
+                      and (not end or int(x) <= end)})
+        if lib:
+            ep = lib[-1]
+        else:
+            done = sorted({int(x) for x in (sub.get("delivered_eps") or [])
+                           if str(x).strip().isdigit()})
+            ep = done[-1] if done else int(start)
+        titles = self._episode_titles(sub)
+        try:
+            files = meta_transfer_files(int(sub.get("tmdb_id") or 0), sub.get("season")) or {}
+        except Exception:  # noqa: BLE001
+            files = {}
+        try:
+            loc = meta_library_info(int(sub.get("tmdb_id") or 0)) or {}
+        except Exception:  # noqa: BLE001
+            loc = {}
+        title, text = self._import_message(
+            sub, ep, titles=titles, files=files, loc=loc,
+            lib_label=self._library_label(loc), got=len(lib), now=now)
+        return (title + "（示例）",
+                text + "\n说明：这是手动示例推送，真实入库时会按同样格式每集一条。")
 
     def _notify_movie_import(self, sub: dict) -> None:
         """电影入库也按同样格式推一条（含媒体库 / 文件 / 来源 / 时间）。"""
@@ -3305,7 +3364,12 @@ class PtSubscriber(_PluginBase):
         return {"ok": True, "items": items}
 
     def api_notify_test(self, payload: dict = Body(default={})) -> dict:
-        """发一条测试通知，确认 MP 的通知渠道（QQ / 微信 / TG 等）通不通。"""
+        """发一条测试通知，确认 MP 的通知渠道（QQ / 微信 / TG 等）通不通。
+
+        ``payload.kind = "import"`` 时按「已入库」通知的真实格式推一条示例
+        （用手头订阅的片名、集数、媒体库信息拼出来，只读不改数据）。
+        """
+        payload = payload or {}
         channels: list[str] = []
         try:
             from app.sdk.services import NotificationHelper
@@ -3313,10 +3377,12 @@ class PtSubscriber(_PluginBase):
             channels = [str(x) for x in (NotificationHelper().get_configs() or {}).keys()]
         except Exception as exc:
             logger.warning(f"[{self.plugin_name}] 读取通知渠道失败：{type(exc).__name__}: {exc}")
-        result = self._notify(
-            "【定时订阅下载】通知测试",
-            "收到这条说明 MP 的通知链路是通的，补搜到资源后会按同样方式推送。",
-        )
+        if str(payload.get("kind") or "").strip().lower() in ("import", "imported", "library"):
+            title, text = self._sample_import_message(payload)
+        else:
+            title = "【定时订阅下载】通知测试"
+            text = "收到这条说明 MP 的通知链路是通的，补搜到资源后会按同样方式推送。"
+        result = self._notify(title, text)
         if not result.get("ok"):
             return {"ok": False, "channels": channels,
                     "message": result.get("message") or "发送失败"}
