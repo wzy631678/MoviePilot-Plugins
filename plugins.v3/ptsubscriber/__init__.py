@@ -101,6 +101,10 @@ _MESSAGE_ACTION_EVENT = getattr(EventType, "MessageAction", None) if EventType i
 # 的 create_subscribe → SubscribeChain().async_add()）。插件监听它，就能把用户在探索页
 # 点的订阅自动转投成插件订阅，不用再手动进插件「从 MP 导入」。
 _SUBSCRIBE_ADDED_EVENT = getattr(EventType, "SubscribeAdded", None) if EventType is not None else None
+# MP 整理入库完成会广播 TransferComplete（app/chain/transfer.py 的 __post_transfer），
+# 事件数据 {meta, mediainfo, transferinfo}。插件监听它做「实时入库通知」：
+# 插件订阅的内容带「订阅推送」标记，非订阅内容只在用户开了开关时才推。
+_TRANSFER_COMPLETE_EVENT = getattr(EventType, "TransferComplete", None) if EventType is not None else None
 
 
 class PluginDataBackend:
@@ -402,7 +406,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.100"
+    plugin_version = "1.10.101"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -427,6 +431,11 @@ class PtSubscriber(_PluginBase):
         self._fallback_notified: Dict[str, float] = {}
         # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
         self._switch_notified: Dict[str, str] = {}
+        # 实时入库通知：非订阅内容入库是否推送（默认关，用户手动开）
+        self._notify_library_other = False
+        # 已通过 TransferComplete 事件推过入库的 (tmdb_id, season, "ep1,ep2") 集，
+        # 轮询 _sync_library 不再重推，避免事件 + 巡检各推一遍。值=推送时间戳。
+        self._transfer_notified: Dict[tuple, float] = {}
         self.store: Store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
 
@@ -437,6 +446,7 @@ class PtSubscriber(_PluginBase):
         self._enabled = bool(cfg.get("enabled", True))
         self._max_results = max(10, min(200, int(cfg.get("max_results") or 50)))
         self._qq_image_proxy = bool(cfg.get("qq_image_proxy", True))
+        self._notify_library_other = bool(cfg.get("notify_library_other", False))
         # 接管 MP 探索页的「订阅」：开启后，探索页点订阅自动复制成插件订阅，
         # 并可顺手删掉 MP 那条，这样用户就只走插件订阅，不用再碰 MP 自带的。
         # 默认开启（装了这个插件就是为了走插件订阅）；老用户若显式关过则保持关闭。
@@ -655,10 +665,16 @@ class PtSubscriber(_PluginBase):
                 "default": True,
                 "help": "QQ 的 Markdown 图片由开放平台去下载转存公网 URL，TMDB 图床在它那侧常拉不到，只剩破图。开启后插件把图片上传到 QQ 官方素材库，通知里改用 qqbot-media:// 引用（发送时由平台转存，不依赖外部网络）；同一张图会缓存复用。上传失败时才回退到 media.themoviedb.org 域名。",
             },
+            {
+                "name": "notify_library_other", "label": "非订阅内容入库通知", "type": "switch",
+                "default": False,
+                "help": "默认关闭。开启后，只要 MoviePilot 刮削完成、有内容进了媒体库（不限于本插件的订阅），就按「已入库」格式推一条实时通知；属于本插件订阅的内容会在标题前加「订阅推送｜」，不属于的则不加。关闭时只通知本插件订阅的入库（默认开启）。",
+            },
         ]
         return form, {
             "enabled": self._enabled, "max_results": self._max_results,
             "qq_image_proxy": self._qq_image_proxy,
+            "notify_library_other": self._notify_library_other,
             "capture_mp_subscribe": self._capture_mp,
             "capture_mp_delete": self._capture_mp_delete,
         }
@@ -784,6 +800,166 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 接管失败不能把事件总线搞挂
             logger.warning(f"[{self.plugin_name}] 接管探索页订阅 {sid} 失败："
                            f"{type(exc).__name__}: {exc}")
+
+    # ------------------------------------------------------------ 实时入库通知
+    def _sub_match_by_tmdb(self, tmdb_id: int, season: int | None,
+                           is_movie: bool) -> dict | None:
+        """按 TMDB ID 找插件订阅：电影按 tmdb_id，剧集按 tmdb_id + 季（没写季则任意）。"""
+        if not tmdb_id:
+            return None
+        for s in self.store.subs():
+            if int(s.get("tmdb_id") or 0) != tmdb_id:
+                continue
+            kind = str(s.get("kind") or "series")
+            if is_movie:
+                if kind == "movie":
+                    return s
+            else:
+                if kind != "movie" and (season is None or int(s.get("season") or 0) in (0, season)):
+                    return s
+        return None
+
+    def _transfer_key(self, tmdb_id: int, season: int | None, eps: list[int]) -> tuple:
+        """去重键：同一部/同一季同一批集短时间内只推一次。"""
+        ep_str = ",".join(str(int(x)) for x in sorted(set(eps)))
+        return (int(tmdb_id), int(season or 0), ep_str)
+
+    def _already_transfer_notified(self, key: tuple, ttl: float = 1800.0) -> bool:
+        """这个 (tmdb_id, season, eps) 是否刚通过事件推过（TTL 内）。"""
+        last = self._transfer_notified.get(key)
+        if last is None:
+            return False
+        import time
+        return (time.time() - last) < ttl
+
+    def _mark_transfer_notified(self, key: tuple) -> None:
+        import time
+        self._transfer_notified[key] = time.time()
+        # 防止无限增长：只留最近 200 个
+        if len(self._transfer_notified) > 200:
+            now = time.time()
+            for k in sorted(self._transfer_notified, key=lambda x: self._transfer_notified[x]):
+                if len(self._transfer_notified) <= 200:
+                    break
+                if now - self._transfer_notified[k] > 3600:
+                    self._transfer_notified.pop(k, None)
+
+    def _build_library_event_message(self, *, tmdb_id: int, title: str, year: str,
+                                     kind: str, season: int | None, eps: list[int],
+                                     dest: str, sub: dict | None) -> tuple[str, str]:
+        """拼一条「实时入库」通知（事件驱动）。
+
+        ``sub`` 非空表示属于插件订阅 → 标题前加「订阅推送」标记；为空则不带。
+        精简格式：订阅 / 集数或类型 / 状态 / 入库路径 / 时间。
+        """
+        now = self._now_text()
+        prefix = "订阅推送｜" if sub else ""
+        ep_text = ""
+        if kind == "movie":
+            ep_text = "类型：电影"
+        elif eps:
+            ep_text = "集数：" + "、".join(f"第 {int(e)} 集" for e in sorted(set(eps))[:6])
+            if len(set(eps)) > 6:
+                ep_text += f" 等 {len(set(eps))} 集"
+        lines = [f"订阅：{title}"]
+        if ep_text:
+            lines.append(ep_text)
+        lines.append("状态：已入库（刮削完成）")
+        if dest:
+            lines.append(f"文件：{self._short_path(dest)}")
+        lines.append(f"入库时间：{now}")
+        head = f"✅ 已入库｜{title}"
+        if kind == "movie":
+            head += "（电影）"
+        elif eps:
+            head += f" 第 {sorted(set(eps))[0]} 集"
+        return f"{prefix}{head}", "\n".join(lines)
+
+    @_register(_TRANSFER_COMPLETE_EVENT)
+    def on_transfer_complete(self, event: Any) -> None:
+        """MP 整理入库完成（刮削后进媒体库）的实时通知。
+
+        事件数据来自 app/chain/transfer.py：{meta, mediainfo, transferinfo}。
+        - 属于本插件订阅的内容：总是推，标题前加「订阅推送｜」；
+        - 非订阅内容：仅当用户开了「非订阅内容入库通知」才推，不加标记。
+        同一批集短时间内不重复推（事件 + 轮询各来一遍只推一次）。
+        """
+        data = (event.event_data or {}) if event is not None else {}
+        media = data.get("mediainfo") or {}
+        meta = data.get("meta") or {}
+        tinfo = data.get("transferinfo") or {}
+        try:
+            tmdb_id = int(getattr(media, "tmdb_id", 0) or 0)
+        except (TypeError, ValueError):
+            tmdb_id = 0
+        if not tmdb_id:
+            return
+        title = str(getattr(media, "title", "") or getattr(media, "original_title", "") or "").strip()
+        if not title:
+            if isinstance(meta, dict):
+                title = str(meta.get("title") or meta.get("name") or "").strip()
+            else:
+                title = str(getattr(meta, "title", "") or getattr(meta, "name", "") or "").strip()
+        year = str(getattr(media, "year", "") or "").strip()
+        mtype = getattr(media, "type", None)
+        mtype_s = str(mtype.value if hasattr(mtype, "value") else mtype or "")
+        is_movie = mtype_s in ("电影", "MOVIE", "movie")
+        try:
+            season = int(getattr(media, "season", 0) or 0)
+        except (TypeError, ValueError):
+            season = 0
+        if is_movie:
+            season = None
+        # 集数：优先 meta.episode_list / episode，再试 transferinfo
+        eps: list[int] = []
+        raw_eps = None
+        if isinstance(meta, dict):
+            raw_eps = meta.get("episode_list") or meta.get("episodes")
+        else:
+            raw_eps = getattr(meta, "episode_list", None) or getattr(meta, "episodes", None)
+        for e in (raw_eps or []):
+            try:
+                eps.append(int(e))
+            except (TypeError, ValueError):
+                continue
+        if not eps:
+            if isinstance(meta, dict):
+                ep = meta.get("episode") or 0
+            else:
+                ep = getattr(meta, "episode", 0) or 0
+            try:
+                ep = int(ep)
+                if ep > 0:
+                    eps.append(ep)
+            except (TypeError, ValueError):
+                pass
+        if not eps and not is_movie:
+            eps = []
+        dest = ""
+        if isinstance(tinfo, dict):
+            dest = str(tinfo.get("target_path") or tinfo.get("path") or "")
+        else:
+            dest = str(getattr(tinfo, "target_path", "") or getattr(tinfo, "path", "") or "")
+
+        # 属于插件订阅？
+        sub = self._sub_match_by_tmdb(tmdb_id, season, is_movie)
+        # 非订阅内容：开关关着就不推
+        if not sub and not self._notify_library_other:
+            return
+        key = self._transfer_key(tmdb_id, season, eps)
+        if self._already_transfer_notified(key):
+            return
+        if sub and not sub.get("notify", True):
+            return
+        try:
+            title, text = self._build_library_event_message(
+                tmdb_id=tmdb_id, title=title, year=year, kind="movie" if is_movie else "series",
+                season=season, eps=eps, dest=dest, sub=sub)
+            self._notify(title, text)
+            self._mark_transfer_notified(key)
+        except Exception as exc:  # noqa: BLE001 - 推送失败不能搞挂事件总线
+            logger.warning(f"[{self.plugin_name}] 实时入库通知失败"
+                           f"（{title}）：{type(exc).__name__}: {exc}")
 
     def get_service(self) -> Optional[List[dict]]:
         # 每条订阅独立计划，用插件自有调度器动态增删，不占用宿主公共服务表。
@@ -1446,7 +1622,17 @@ class PtSubscriber(_PluginBase):
             cur = self.store.get_sub(sid) or sub
             eps = [ep for ep in new_lib if self._ep_in_scope(cur, ep)]
             if eps:
-                self._notify_imported_eps(cur, eps)
+                # 事件（TransferComplete）已实时推过的这批集，轮询不再重推
+                try:
+                    tmdb_id = int(cur.get("tmdb_id") or 0)
+                    season = cur.get("season")
+                    key = self._transfer_key(tmdb_id, season, eps)
+                    if self._already_transfer_notified(key):
+                        eps = []
+                except Exception:
+                    pass
+                if eps:
+                    self._notify_imported_eps(cur, eps)
         return changed
 
     def _sync_libraries(self, note: str = "") -> int:
@@ -3151,6 +3337,15 @@ class PtSubscriber(_PluginBase):
                 sub = self.store.get_sub(sid) or sub
                 if new_lib and not suppress_notify:
                     notify_eps = [ep for ep in new_lib if self._ep_in_scope(sub, ep)]
+            if notify_eps:
+                # 事件（TransferComplete）已实时推过的这批集，这里不再重推
+                try:
+                    key = self._transfer_key(int(sub.get("tmdb_id") or 0),
+                                             sub.get("season"), notify_eps)
+                    if self._already_transfer_notified(key):
+                        notify_eps = []
+                except Exception:
+                    pass
             if notify_eps:
                 self._notify_imported_eps(sub, notify_eps)
             # TMDB 播出日：没查过 / 缓存的「下一集」日期已经过去，就重新打一次 TMDB。
