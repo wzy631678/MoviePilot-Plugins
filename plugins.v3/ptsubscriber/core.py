@@ -113,6 +113,11 @@ class Store:
             for key in META_KEYS:
                 if key in old:
                     data[key] = old[key]
+            # 入库同步的运行时标记也不在表单里：丢了 lib_synced 会让下一轮当成
+            # 首次对齐（不推新入库），丢了 lib_notified 可能把电影入库再推一遍。
+            for key in ("lib_synced", "lib_at", "lib_notified"):
+                if key in old and key not in payload:
+                    data[key] = old[key]
             items[items.index(old)] = data
             self.save_subs(items)
             return data

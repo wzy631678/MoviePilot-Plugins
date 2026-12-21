@@ -42,8 +42,11 @@ from .meta import identify as meta_identify
 from .meta import air_dates as meta_air_dates
 from .meta import library_eps as meta_library_eps
 from .meta import library_movie as meta_library_movie
+from .meta import library_info as meta_library_info
 from .meta import transferred_eps as meta_transferred_eps
 from .meta import downloaded_eps as meta_downloaded_eps
+from .meta import transfer_files as meta_transfer_files
+from .meta import movie_transfer_record as meta_movie_transfer
 from .models import (
     AIR_SCOPE_VERSION,
     air_scope_state,
@@ -399,7 +402,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.97"
+    plugin_version = "1.10.98"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -1392,13 +1395,30 @@ class PtSubscriber(_PluginBase):
             if now_in is None:
                 return False
             now_in = bool(now_in)
-            if now_in != bool(sub.get("lib_in")) or not sub.get("lib_synced"):
-                self.store.set_sub_fields(sid, lib_in=now_in, lib_synced=True)
+            was_synced = bool(sub.get("lib_synced"))
+            was_in = bool(sub.get("lib_in"))
+            notify = False
+            if now_in != was_in or not was_synced:
+                fields: dict = {"lib_in": now_in, "lib_synced": True}
+                if now_in and not was_in and was_synced and not sub.get("lib_notified"):
+                    fields["lib_notified"] = True
+                    notify = True
+                elif now_in and not sub.get("lib_notified"):
+                    # 首次对齐/升级时库里已经有的，只记基线不推历史入库
+                    fields["lib_notified"] = True
+                elif not now_in and sub.get("lib_notified"):
+                    fields["lib_notified"] = False
+                self.store.set_sub_fields(sid, **fields)
                 changed = True
+                if notify:
+                    self._notify_movie_import(self.store.get_sub(sid) or sub)
             return changed
         season = sub.get("season")
         lib = sorted({int(x) for x in (meta_library_eps(tmdb_id, season) or [])})
         before = sorted({int(x) for x in (sub.get("library_eps") or [])})
+        was_synced = bool(sub.get("lib_synced"))
+        # 这次新进库的集 = 媒体库当前有、上次快照里没有的（首次对齐/清空进度期间不推）
+        new_lib = sorted(set(lib) - set(before)) if was_synced else []
         if lib != before or not sub.get("lib_synced"):
             self.store.set_sub_fields(sid, library_eps=lib, lib_synced=True)
             changed = True
@@ -1409,6 +1429,7 @@ class PtSubscriber(_PluginBase):
         # v1.10.93：用户点了「清空进度」= 从起始集重新补。此时别把媒体库里旧的
         # 下过集并回台账，否则下一轮目标立刻跳回旧进度（如 289）。直到这轮新下的集
         # 已经越过 reset_until（清空前旧水位的最高集号），才恢复正常媒体库检测。
+        suppress_notify = False
         if sub.get("delivered_reset"):
             reset_until = int(sub.get("reset_until") or 0)
             if not reset_until or (done and max(done) >= reset_until):
@@ -1417,9 +1438,15 @@ class PtSubscriber(_PluginBase):
             else:
                 # 清空进度生效中：旧集不并回，等新下集越过旧水位
                 add = []
+                suppress_notify = True
         if add:
             self.store.mark_delivered(sid, add)
             changed = True
+        if new_lib and not suppress_notify:
+            cur = self.store.get_sub(sid) or sub
+            eps = [ep for ep in new_lib if self._ep_in_scope(cur, ep)]
+            if eps:
+                self._notify_imported_eps(cur, eps)
         return changed
 
     def _sync_libraries(self, note: str = "") -> int:
@@ -1432,14 +1459,18 @@ class PtSubscriber(_PluginBase):
         changed = 0
         air_left = 3   # 每轮最多问 3 条 TMDB：播出日往后翻，不打开页面也能自己走
         for sub in self.store.subs():
+            sid = str(sub.get("id") or "")
             try:
                 if self._sync_library(sub):
                     changed += 1
-                if air_left > 0 and self._air_stale(sub):
+                # 用写盘后的最新状态去做后续事：否则旧快照的 library_eps 会让
+                # _refresh_schedule_cache 把同一批新入库的集再判一遍、重复推送
+                cur = self.store.get_sub(sid) or sub
+                if air_left > 0 and self._air_stale(cur):
                     air_left -= 1
-                    self._refresh_schedule_cache(sub)
+                    self._refresh_schedule_cache(cur)
                 # 入库/播出状态都对齐之后再判一次：刚好下完、刚好播完的自动挪进「已完结」
-                self._maybe_archive(self.store.get_sub(str(sub.get("id") or "")) or sub)
+                self._maybe_archive(self.store.get_sub(sid) or cur)
             except Exception as exc:  # noqa: BLE001 - 单条读不到不影响其它
                 logger.debug(f"[{self.plugin_name}] 入库状态刷新失败"
                              f"（{sub.get('name')}）：{type(exc).__name__}: {exc}")
@@ -2462,6 +2493,185 @@ class PtSubscriber(_PluginBase):
             ok = (bool(res.get("ok")) if isinstance(res, dict) else True) and ok
         return ok
 
+    # ------------------------------------------------- 入库通知：刮削完成按集分条推
+    # 之前只有电影在「下载后回读」那条路径会推一次入库通知，剧集完全没推；
+    # 用户看着媒体库已经刮削好了，却收不到任何消息。现在只要媒体库快照里
+    # 出现新入库的集，就按集一条条推（一条消息只讲一集，带集名、媒体库、文件、
+    # 来源种子规格、入库时间、进度），首次对齐 / 清空进度期间不推历史集。
+    @staticmethod
+    def _ep_in_scope(sub: dict, ep: int) -> bool:
+        if (sub.get("kind") or "series") == "movie":
+            return True
+        try:
+            ep = int(ep)
+        except (TypeError, ValueError):
+            return False
+        sc = episode_scope(sub)
+        start = sc["start"] or 1
+        end = sc["end"] or 0
+        return ep >= start and (not end or ep <= end)
+
+    @staticmethod
+    def _short_path(path: str, limit: int = 110) -> str:
+        text = str(path or "").strip()
+        if len(text) <= limit:
+            return text
+        return "…" + text[-(limit - 1):]
+
+    @staticmethod
+    def _hit_for_episode(hits: list[dict], sid: str, ep: int) -> dict | None:
+        """台账里找这一集对应的最近一次提交（整季包按覆盖集数展开匹配）。"""
+        for hit in hits or []:
+            if str(hit.get("sub_id") or "") != str(sid):
+                continue
+            if hit.get("status") != "submitted":
+                continue
+            eps: set[int] = set()
+            raw = hit.get("episode")
+            if raw not in (None, ""):
+                try:
+                    eps.add(int(raw))
+                except (TypeError, ValueError):
+                    pass
+            for x in hit.get("episodes") or []:
+                try:
+                    eps.add(int(x))
+                except (TypeError, ValueError):
+                    continue
+            if int(ep) in eps:
+                return hit
+        return None
+
+    @staticmethod
+    def _hit_line(hit: dict) -> str:
+        title = str(hit.get("title") or "").strip()
+        bits: list[str] = []
+        if hit.get("resolution"):
+            bits.append(str(hit["resolution"]))
+        if hit.get("site"):
+            bits.append(str(hit["site"]))
+        if hit.get("size_gb"):
+            bits.append(f"{hit['size_gb']} GB")
+        return title + (f"（{' · '.join(bits)}）" if bits else "")
+
+    def _episode_titles(self, sub: dict) -> dict[int, str]:
+        """取 TMDB 这一季每集的标题（查不到就空，不耽误推送）。"""
+        try:
+            tmdb_id = int(sub.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            return {}
+        if not tmdb_id:
+            return {}
+        try:
+            air = meta_air_dates(tmdb_id, sub.get("season")) or {}
+        except Exception as exc:  # noqa: BLE001 - 标题只是锦上添花
+            logger.debug(f"[{self.plugin_name}] 读取集标题失败：{type(exc).__name__}: {exc}")
+            return {}
+        out: dict[int, str] = {}
+        for row in air.get("eps") or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                ep = int(row.get("ep") or 0)
+            except (TypeError, ValueError):
+                continue
+            name = str(row.get("name") or "").strip()
+            if ep and name:
+                out[ep] = name[:60]
+        return out
+
+    def _library_label(self, loc: dict) -> str:
+        parts: list[str] = []
+        for key in ("servers", "libraries"):
+            vals = (loc or {}).get(key) or []
+            if vals and str(vals[0]).strip():
+                parts.append(str(vals[0]).strip())
+        return " · ".join(parts)
+
+    def _notify_imported_eps(self, sub: dict, eps: list[int]) -> None:
+        """每条新入库的集单独推一条消息（带这集的入库信息）。"""
+        if not sub or not eps or not sub.get("notify", True):
+            return
+        sid = str(sub.get("id") or "")
+        name = str(sub.get("name") or "")
+        hits = self.store.hits()
+        titles = self._episode_titles(sub)
+        try:
+            files = meta_transfer_files(int(sub.get("tmdb_id") or 0), sub.get("season")) or {}
+        except Exception:  # noqa: BLE001 - 读不到整理记录只少一行
+            files = {}
+        try:
+            loc = meta_library_info(int(sub.get("tmdb_id") or 0)) or {}
+        except Exception:  # noqa: BLE001
+            loc = {}
+        lib_label = self._library_label(loc)
+        sc = episode_scope(sub)
+        lib_eps = {int(x) for x in (sub.get("library_eps") or []) if str(x).strip().isdigit()}
+        got = sum(1 for e in lib_eps
+                  if e >= (sc["start"] or 1) and (not sc["end"] or e <= sc["end"]))
+        now = self._now_text()
+        for raw_ep in sorted(set(int(x) for x in eps)):
+            ep = int(raw_ep)
+            ep_name = titles.get(ep) or ""
+            ep_text = f"第 {ep} 集" + (f" · {ep_name}" if ep_name else "")
+            info = files.get(ep) or {}
+            hit = self._hit_for_episode(hits, sid, ep)
+            lines = [
+                f"订阅：{name}",
+                f"集数：{ep_text}",
+                "状态：媒体库已入库（刮削完成）",
+            ]
+            if lib_label:
+                lines.append(f"媒体库：{lib_label}")
+            path = str(info.get("dest") or "").strip()
+            if not path:
+                paths = loc.get("paths") or []
+                path = str(paths[0] or "") if paths else ""
+            if path:
+                lines.append(f"文件：{self._short_path(path)}")
+            if hit:
+                lines.append(f"资源：{self._hit_line(hit)}")
+            lines.append(f"入库时间：{str(info.get('date') or '').strip() or now}")
+            if sc["total"]:
+                lines.append(f"进度：已入库 {got} / {sc['total']} 集")
+            self._notify(f"✅ 已入库｜{name} 第 {ep} 集", "\n".join(lines))
+
+    def _notify_movie_import(self, sub: dict) -> None:
+        """电影入库也按同样格式推一条（含媒体库 / 文件 / 来源 / 时间）。"""
+        if not sub or not sub.get("notify", True):
+            return
+        sid = str(sub.get("id") or "")
+        name = str(sub.get("name") or "")
+        hit = None
+        for h in self.store.hits() or []:
+            if (str(h.get("sub_id") or "") == sid and h.get("status") == "submitted"
+                    and (h.get("kind") == "movie" or h.get("episode") in (None, ""))):
+                hit = h
+                break
+        try:
+            info = meta_movie_transfer(int(sub.get("tmdb_id") or 0)) or {}
+        except Exception:  # noqa: BLE001
+            info = {}
+        try:
+            loc = meta_library_info(int(sub.get("tmdb_id") or 0)) or {}
+        except Exception:  # noqa: BLE001
+            loc = {}
+        lines = [f"订阅：{name}", "类型：电影", "状态：媒体库已入库（刮削完成）"]
+        lib_label = self._library_label(loc)
+        if lib_label:
+            lines.append(f"媒体库：{lib_label}")
+        path = str(info.get("dest") or "").strip()
+        if not path:
+            paths = loc.get("paths") or []
+            path = str(paths[0] or "") if paths else ""
+        if path:
+            lines.append(f"文件：{self._short_path(path)}")
+        if hit:
+            lines.append(f"资源：{self._hit_line(hit)}")
+        lines.append(f"入库时间：{str(info.get('date') or '').strip() or self._now_text()}")
+        lines.append("结果：已移入「已完结」，不会重复下载")
+        self._notify(f"✅ 已入库｜{name}（电影）", "\n".join(lines))
+
     def _notify_result(self, sub: dict, entry: dict) -> None:
         """只推有意义的结果：下到了 / 出错了。没更新那种每 10 分钟一次的不推，免得刷屏。"""
         if not sub.get("notify", True):
@@ -2807,10 +3017,9 @@ class PtSubscriber(_PluginBase):
             logger.debug(f"[{self.plugin_name}] 电影入库回读失败：{type(exc).__name__}: {exc}")
         cur = self.store.get_sub(sid) or sub
         if cur.get("lib_in"):
-            if self._maybe_archive(cur):
-                self._notify("✅ 电影已入库｜" + str(cur.get("name") or ""),
-                             f"订阅：{cur.get('name')}\n"
-                             "电影已下载并入库，任务自动移入「已完结」，不会再重复下载。")
+            # 入库通知已由 _refresh_schedule_cache 在 lib_in 首次变 True 时发过；
+            # 这里只负责归档，避免同一次入库被两条通知重复打扰。
+            self._maybe_archive(cur)
             return
         if tries >= 12 or not self._scheduler:
             return       # 一小时还没入库就不再盯，等用户打开页面时再看
@@ -2859,17 +3068,38 @@ class PtSubscriber(_PluginBase):
             return sub
         from datetime import datetime as _dt
         try:
+            # 用最新落库状态做对比：调用方传进来的可能是更新前的旧快照，
+            # 拿旧快照比会把已经同步过的新入库集再算一遍、重复推送。
+            sub = self.store.get_sub(sid) or sub
             lib: list[int] = []
+            notify_eps: list[int] = []
+            notify_movie = False
             if sub.get("tmdb_id") and (sub.get("kind") or "series") == "movie":
                 # 电影只看媒体库有没有这条记录（没有季集可数）
-                self.store.set_sub_fields(
-                    sid, lib_in=bool(meta_library_movie(int(sub["tmdb_id"]))),
-                    lib_synced=True,
-                    lib_at=_dt.now().strftime("%Y-%m-%d %H:%M:%S"))
+                now_in = bool(meta_library_movie(int(sub["tmdb_id"])))
+                was_synced = bool(sub.get("lib_synced"))
+                was_in = bool(sub.get("lib_in"))
+                patch = {"lib_in": now_in, "lib_synced": True,
+                         "lib_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S")}
+                if now_in and not was_in and was_synced and not sub.get("lib_notified"):
+                    patch["lib_notified"] = True
+                    notify_movie = True
+                elif now_in and not sub.get("lib_notified"):
+                    # 首次对齐/升级时库里已经有的：只记基线，不推历史入库
+                    patch["lib_notified"] = True
+                elif not now_in:
+                    patch["lib_notified"] = False
+                self.store.set_sub_fields(sid, **patch)
+                sub = self.store.get_sub(sid) or sub
+                if notify_movie:
+                    self._notify_movie_import(sub)
             elif sub.get("tmdb_id"):
                 tmdb_id = int(sub["tmdb_id"])
                 season = sub.get("season")
                 lib = meta_library_eps(tmdb_id, season) or []
+                before = sorted({int(x) for x in (sub.get("library_eps") or [])})
+                was_synced = bool(sub.get("lib_synced"))
+                new_lib = sorted(set(int(x) for x in lib) - set(before)) if was_synced else []
                 # 已删掉看过的集也要算「下到过」：转移历史 + 下载历史都记得住，
                 # 只查媒体库当前存量会把删掉的集当成缺失又下一遍。
                 hist = meta_transferred_eps(tmdb_id, season) or []
@@ -2879,6 +3109,7 @@ class PtSubscriber(_PluginBase):
                 # 旧的下过集并回台账，否则下一轮目标立刻跳回旧进度（如 289）。
                 # 直到这轮新下的集已经越过 reset_until（清空前旧水位的最高集号），
                 # 才恢复正常媒体库检测，避免旧集回头重下时又误判成「已完成」。
+                suppress_notify = False
                 if sub.get("delivered_reset"):
                     reset_until = int(sub.get("reset_until") or 0)
                     cur = {int(x) for x in (sub.get("delivered_eps") or []) if x}
@@ -2889,10 +3120,16 @@ class PtSubscriber(_PluginBase):
                     else:
                         # 清空进度生效中：旧集不并回，等新下集越过旧水位
                         delivered = []
+                        suppress_notify = True
                 if delivered:
                     self.store.mark_delivered(sid, delivered)
                 self.store.set_sub_fields(sid, library_eps=lib, lib_synced=True,
                                           lib_at=_dt.now().strftime("%Y-%m-%d %H:%M:%S"))
+                sub = self.store.get_sub(sid) or sub
+                if new_lib and not suppress_notify:
+                    notify_eps = [ep for ep in new_lib if self._ep_in_scope(sub, ep)]
+            if notify_eps:
+                self._notify_imported_eps(sub, notify_eps)
             # TMDB 播出日：没查过 / 缓存的「下一集」日期已经过去，就重新打一次 TMDB。
             # 以前只在没 air_state 时查一次，导致日期永远冻在第一次查到的那集上。
             if self._air_stale(sub):

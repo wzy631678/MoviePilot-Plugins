@@ -840,6 +840,118 @@ def library_eps(tmdb_id: int, season: int | None = None) -> list[int]:
     return sorted(eps)
 
 
+def library_info(tmdb_id: int) -> dict:
+    """媒体库里这条的落库位置：媒体服务器名 / 媒体库名 / 路径。
+
+    入库通知要写清「进的是哪个媒体库、文件放哪了」，这些信息只在
+    MediaServerItem 里，查不到就返回空字段，不影响入库同步本身。
+    """
+    out: dict[str, list[str]] = {"servers": [], "libraries": [], "paths": []}
+    try:
+        rows = _lib_rows(int(tmdb_id))
+    except Exception as exc:
+        logger.debug(f"[PtSubscriber] 媒体库位置读取失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return out
+    for row in rows or []:
+        for attr, key in (("server", "servers"), ("library", "libraries"), ("path", "paths")):
+            val = str(getattr(row, attr, "") or "").strip()
+            if val and val not in out[key]:
+                out[key].append(val)
+    return out
+
+
+def _row_eps(row, season: int | None = None) -> list[int]:
+    """从 TransferHistory / DownloadHistory 的一条记录里解析集号（按季过滤）。"""
+    s_raw = str(getattr(row, "seasons", "") or "").lower().replace("s", "").strip()
+    if season:
+        try:
+            if s_raw and int(s_raw) != int(season):
+                return []
+        except (TypeError, ValueError):
+            pass
+    eps: set[int] = set()
+    for m in re.findall(r"E(\d+)", str(getattr(row, "episodes", "") or "")):
+        try:
+            num = int(m)
+        except (TypeError, ValueError):
+            continue
+        if num >= 1:
+            eps.add(num)
+    return sorted(eps)
+
+
+def transfer_files(tmdb_id: int, season: int | None = None) -> dict[int, dict]:
+    """每集最近一次成功整理的入库信息：dest / src / title / date。
+
+    入库通知按集分条推送时，用它带上「文件整理到哪了、几时入库的」。
+    读不到数据库返回空字典，通知里省略对应行即可，不能让巡检挂掉。
+    """
+    out: dict[int, dict] = {}
+    if not tmdb_id:
+        return out
+    try:
+        from app.db import models as M
+
+        with _db() as db:
+            rows = db.query(M.TransferHistory).filter(
+                M.TransferHistory.media_id == str(int(tmdb_id))).all()
+    except Exception as exc:
+        logger.debug(f"[PtSubscriber] 整理记录读取失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return out
+    rows = sorted(rows or [], key=lambda r: (str(getattr(r, "date", "") or ""),
+                                             int(getattr(r, "id", 0) or 0)))
+    for row in rows:
+        if str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
+            continue
+        if getattr(row, "status", True) is False:
+            continue
+        typ = str(getattr(row, "type", "") or "")
+        if typ and typ != "电视剧":
+            continue
+        info = {
+            "dest": str(getattr(row, "dest", "") or "").strip(),
+            "src": str(getattr(row, "src", "") or "").strip(),
+            "title": str(getattr(row, "title", "") or "").strip(),
+            "date": str(getattr(row, "date", "") or "").strip(),
+        }
+        for ep in _row_eps(row, season):
+            out[ep] = info
+    return out
+
+
+def movie_transfer_record(tmdb_id: int) -> dict:
+    """电影最近一次成功整理的入库信息（dest / src / title / date）。"""
+    out: dict = {}
+    if not tmdb_id:
+        return out
+    try:
+        from app.db import models as M
+
+        with _db() as db:
+            rows = db.query(M.TransferHistory).filter(
+                M.TransferHistory.media_id == str(int(tmdb_id))).all()
+    except Exception as exc:
+        logger.debug(f"[PtSubscriber] 电影整理记录读取失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return out
+    rows = sorted(rows or [], key=lambda r: (str(getattr(r, "date", "") or ""),
+                                             int(getattr(r, "id", 0) or 0)))
+    for row in rows:
+        if str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
+            continue
+        if getattr(row, "status", True) is False:
+            continue
+        typ = str(getattr(row, "type", "") or "")
+        if typ and typ != "电影":
+            continue
+        out = {
+            "dest": str(getattr(row, "dest", "") or "").strip(),
+            "src": str(getattr(row, "src", "") or "").strip(),
+            "title": str(getattr(row, "title", "") or "").strip(),
+            "date": str(getattr(row, "date", "") or "").strip(),
+        }
+    return out
+
+
 def _history_eps(model_name: str, tmdb_id: int, season: int | None = None) -> list[int]:
     """从 MP 的历史表里解析「某部剧下到过哪几集」。
 
