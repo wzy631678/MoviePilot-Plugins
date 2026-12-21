@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.48';
+const UI_VERSION = '1.5.49';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -550,7 +550,44 @@ function shapeOf(it) {
   return epOf(it) ? 'ep' : 'other';
 }
 
-// 一组资源覆盖的分集范围：分集写「第 30 ~ 21 集」，整季包写「1~30 集」。
+// 集号升序去重：连续 3 个及以上收成「1~3」，有缺号逐个列出（1,2,3,5 → 「1~3、5」），
+// 漏了哪集一眼看得出，方便回去查是没下到还是刮削没认出来。
+function epNums(eps) {
+  const set = new Set();
+  for (const x of (eps || [])) {
+    const n = Number(x);
+    if (Number.isFinite(n) && n > 0) set.add(Math.trunc(n));
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+function epSeqText(eps, sep) {
+  const nums = epNums(eps);
+  if (!nums.length) return '';
+  const parts = [];
+  let i = 0;
+  while (i < nums.length) {
+    let j = i;
+    while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++;
+    if (j - i >= 2) parts.push(nums[i] + '~' + nums[j]);
+    else for (let k = i; k <= j; k++) parts.push(String(nums[k]));
+    i = j + 1;
+  }
+  return parts.join(sep || '、');
+}
+function epGapText(eps) {
+  const nums = epNums(eps);
+  if (nums.length < 2) return '';
+  const have = new Set(nums);
+  const miss = [];
+  for (let n = nums[0]; n < nums[nums.length - 1]; n++) {
+    if (!have.has(n)) miss.push(n);
+  }
+  if (!miss.length) return '';
+  return '缺第 ' + epSeqText(miss) + ' 集';
+}
+
+// 一组资源覆盖的分集范围：一律从集号小到大排，整季包写「1~30 集」，
+// 分集写「第 21~30 集」；中间有缺号就逐个列出（第 1~3、5 集）。
 function epRange(rows) {
   const nums = [];
   let packOnly = rows.length > 0;
@@ -582,11 +619,9 @@ function epRange(rows) {
       if (n) nums.push(n);
     }
   }
-  if (!nums.length) return '';
-  const lo = Math.min.apply(null, nums), hi = Math.max.apply(null, nums);
-  if (lo === hi) return `第 ${hi} 集`;
-  // 整季包写覆盖范围「1~30 集」；分集按最新集在前的顺序写「第 30 ~ 21 集」
-  return packOnly ? `${lo}~${hi} 集` : `第 ${hi} ~ ${lo} 集`;
+  const seq = epSeqText(nums);
+  if (!seq) return '';
+  return packOnly ? `${seq} 集` : `第 ${seq} 集`;
 }
 
 // 色调 / 动态范围类型：SDR / HDR / HDR 60fps / 杜比视界 / 单 4K（只有分辨率、没标 HDR 类）。
@@ -1871,9 +1906,11 @@ export function mountUI(root, api, opts) {
   function openLibPop(tag, eps, n) {
     ensureLibPop();
     libPopTag = tag;
-    libPop.children[0].textContent = '已入库集数';
-    libPop.children[1].textContent = eps.join('、');
-    libPop.children[2].textContent = '共 ' + n + ' 集';
+    const nums = epNums(eps);
+    const gap = epGapText(nums);
+    libPop.children[0].textContent = '已入库集数（按集号升序）';
+    libPop.children[1].textContent = epSeqText(nums);
+    libPop.children[2].textContent = '共 ' + (nums.length || n) + ' 集' + (gap ? ' · ' + gap : '');
     libPop.classList.add('show');
     placeLibPop();
   }
@@ -3758,8 +3795,9 @@ export function mountUI(root, api, opts) {
     const eps = hitEpsOf(h);
     if (eps.length > 1) {
       const contiguous = eps.every((n, i) => i === 0 || n === eps[i - 1] + 1);
-      if (contiguous) return `第 ${eps[0]} ~ ${eps[eps.length - 1]} 集（${eps.length} 集）`;
-      return `第 ${eps.slice(0, 12).join('、')}${eps.length > 12 ? '…' : ''} 集`;
+      if (contiguous) return `第 ${eps[0]}~${eps[eps.length - 1]} 集（${eps.length} 集）`;
+      // 有缺号就逐个列出（第 1~3、5 集），别只写首尾把漏掉的集藏起来
+      return `第 ${epSeqText(eps)} 集（${eps.length} 集）`;
     }
     if (eps.length === 1) return `第 ${eps[0]} 集`;
     return h && h.pack ? '整季包' : '';
@@ -3825,18 +3863,28 @@ export function mountUI(root, api, opts) {
     for (const g of groups.values()) {
       const open = hitOpen.has(g.key);
       const box = el('div', 'pts-hit' + (open ? ' open' : ''));
+      const eps = Array.from(g.eps).sort((a, b) => a - b);
+      const latestAt = g.hits.reduce((at, h) => (h && h.at && String(h.at) > String(at || '') ? h.at : at), '');
+      // 展开后的明细按集号升序排（1、2、3、4…）：以前按提交时间倒序，找漏了哪集很费劲；
+      // 同集多条再按提交时间排，整季包（没有单集号）排在最后。
+      g.hits.sort((a, b) => {
+        const ea = hitEpsOf(a)[0], eb = hitEpsOf(b)[0];
+        const ka = ea === undefined ? Number.MAX_SAFE_INTEGER : ea;
+        const kb = eb === undefined ? Number.MAX_SAFE_INTEGER : eb;
+        if (ka !== kb) return ka - kb;
+        return String(a && a.at || '').localeCompare(String(b && b.at || ''));
+      });
       const row = el('div', 'pts-hit-row');
       row.setAttribute('role', 'button');
       row.tabIndex = 0;
-      row.title = open ? '点击收起' : '点击展开已下载集数与每条资源的详细记录';
-      const eps = Array.from(g.eps).sort((a, b) => a - b);
+      row.title = open ? '点击收起已下载集数与每条资源的详细记录' : '点击展开已下载集数与每条资源的详细记录';
       row.append(el('span', 'pts-hit-caret', '▶'),
         el('b', 'pts-hit-name', g.name),
         el('span', 'pts-badge ok', eps.length ? `已下载 ${eps.length} 集` : `已下载 ${g.hits.length} 条`),
         el('span', 'pts-hit-meta', `共 ${g.hits.length} 条记录`));
       if (g.sites.size) row.append(el('span', 'pts-hit-meta', '站点：' + Array.from(g.sites).join(' / ')));
       if (g.res.size) row.append(el('span', 'pts-hit-meta', '分辨率：' + Array.from(g.res).join(' / ')));
-      if (g.hits[0] && g.hits[0].at) row.append(el('span', 'pts-hit-meta', '最近 ' + shortTime(g.hits[0].at)));
+      if (latestAt) row.append(el('span', 'pts-hit-meta', '最近 ' + shortTime(latestAt)));
       const flip = () => {
         if (hitOpen.has(g.key)) hitOpen.delete(g.key); else hitOpen.add(g.key);
         renderLogs();
@@ -3849,13 +3897,15 @@ export function mountUI(root, api, opts) {
       if (open) {
         const body = el('div', 'pts-hit-body');
         const epWrap = el('div', 'pts-hit-eps');
-        epWrap.append(el('span', 'pts-muted', eps.length ? '已下载集数：' : '已下载记录：'));
+        epWrap.append(el('span', 'pts-muted', eps.length ? '已下载集数（按集号升序）：' : '已下载记录：'));
         if (eps.length) {
           for (const n of eps) {
             const chip = el('span', 'pts-hit-ep', String(n));
             chip.title = `第 ${n} 集`;
             epWrap.append(chip);
           }
+          const gap = epGapText(eps);
+          if (gap) epWrap.append(el('span', 'pts-muted', gap));
         } else {
           for (const h of g.hits) epWrap.append(el('span', 'pts-hit-ep', h.pack ? '全集' : '正片'));
         }

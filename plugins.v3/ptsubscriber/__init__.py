@@ -209,6 +209,54 @@ def _hit_extra(row: dict) -> dict:
     return {k: v for k, v in out.items() if v not in (None, "", [], {})}
 
 
+def _ep_numbers(eps) -> list[int]:
+    """把任意集号集合整理成升序去重的正整数列表（坏值直接忽略）。"""
+    out: set[int] = set()
+    for x in eps or []:
+        try:
+            n = int(x)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            out.add(n)
+    return sorted(out)
+
+
+def _ep_seq_text(eps) -> str:
+    """集号文本：升序排，连续 3 个及以上才收成「1~3」，有缺号就逐个列出来。
+
+    例：{1,2,3,5} → 「1~3、5」（缺第 4 集一眼可见）；{280..338} → 「280~338」。
+    """
+    nums = _ep_numbers(eps)
+    if not nums:
+        return ""
+    parts: list[str] = []
+    i = 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        if j - i >= 2:
+            parts.append(f"{nums[i]}~{nums[j]}")
+        else:
+            parts.extend(str(n) for n in nums[i:j + 1])
+        i = j + 1
+    return "、".join(parts)
+
+
+def _ep_gap_text(eps) -> str:
+    """最小集号到最大集号之间缺的集，如「缺第 4 集」；没缺返回空串。"""
+    nums = _ep_numbers(eps)
+    if len(nums) < 2:
+        return ""
+    have = set(nums)
+    missing = [n for n in range(nums[0], nums[-1] + 1) if n not in have]
+    if not missing:
+        return ""
+    text = _ep_seq_text(missing)
+    return f"缺第 {text} 集"
+
+
 def last_fire_time(sub: dict, now, last_at=None):
     """这条订阅「最近一次本该执行」的时间点（<= now）。
 
@@ -406,7 +454,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.102"
+    plugin_version = "1.10.103"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -857,9 +905,9 @@ class PtSubscriber(_PluginBase):
         if kind == "movie":
             ep_text = "类型：电影"
         elif eps:
-            ep_text = "集数：" + "、".join(f"第 {int(e)} 集" for e in sorted(set(eps))[:6])
-            if len(set(eps)) > 6:
-                ep_text += f" 等 {len(set(eps))} 集"
+            seq = _ep_seq_text(eps)
+            gap = _ep_gap_text(eps)
+            ep_text = f"集数：第 {seq} 集" + (f"（{gap}）" if gap else "")
         lines = [f"订阅：{title}"]
         if ep_text:
             lines.append(ep_text)
@@ -2078,7 +2126,7 @@ class PtSubscriber(_PluginBase):
             if nxt is not None:
                 targets = [nxt]
         target = targets[0] if targets else None
-        target_text = ("、".join(str(x) for x in targets) if targets else "")
+        target_text = ("、".join(str(x) for x in sorted(targets)) if targets else "")
         entry: dict[str, Any] = {
             "sub_id": sid, "sub": sub.get("name"), "sites": len(domains), "keyword": keyword,
             # 非计划时间触发的补跑，日志里标一下，方便核对「昨晚漏的今天补上了」
@@ -2921,8 +2969,14 @@ class PtSubscriber(_PluginBase):
         # 每条提交的资源都列出来：以前只列前 3 条，用户反馈一次下 9 集时
         # 消息里只看到 3 条，以为只下了 3 条。太长由 _notify_long 分多条补全发送。
         for item in (entry.get("items") or []):
-            eps = item.get("episodes") or []
-            pack_text = (f"整季包 第 {eps[0]}-{eps[-1]} 集" if item.get("pack") and eps else "")
+            eps = _ep_numbers(item.get("episodes") or [])
+            if item.get("pack") and len(eps) > 1:
+                # 整季包：升序写范围；中间有缺号就逐个列出并标明缺哪集
+                gap = _ep_gap_text(eps)
+                pack_text = (f"整季包 第 {_ep_seq_text(eps)} 集"
+                             + (f"（{gap}）" if gap else ""))
+            else:
+                pack_text = (f"第 {item['episode']} 集" if item.get("episode") else "")
             bits = [b for b in [
                 pack_text or (f"第 {item['episode']} 集" if item.get("episode") else ""),
                 item.get("resolution") or "",
