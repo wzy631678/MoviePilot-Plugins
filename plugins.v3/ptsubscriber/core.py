@@ -1371,20 +1371,14 @@ def spec_switch_plan(all_rows: list[dict], main_rows: list[dict],
     best = plans[0]
     label_best = _SPEC_LABEL.get(best["spec"], best["spec"])
     label_main = _SPEC_LABEL.get(main_spec, "主规则规格")
-    if not best["missing"]:
-        tail = "；已自动改用 " + label_best + " 下载整季"
-    elif len(best["missing"]) <= limit:
-        tail = (f"；已自动改用 {label_best} 下载，剩下 "
-                f"{len(best['missing'])} 集再按同一发布组补齐")
+    main_n, all_n = len(main_cov), len(wanted)
+    got_n, miss_n = len(best["covered"]), len(best["missing"])
+    if not miss_n:
+        text = (f"完结变通：{label_main} 只有 {main_n}/{all_n} 集，"
+                f"改用 {label_best}（{got_n}/{all_n} 集）下载整季")
     else:
-        # 主规格几乎没种：站点有多少就先下多少，缺集是站点本身就缺，只能提示继续等
-        tail = (f"；站点种子不全，已先自动改用 {label_best} 下载现有的 "
-                f"{len(best['covered'])} 集，剩下 {len(best['missing'])} 集站点暂无、继续等更新")
-    text = (f"订阅区间全部播完·规格变通：站点里订阅规则 {label_main} 只有 "
-            f"{len(main_cov)}/{len(wanted)} 集，{label_best} "
-            f"{len(best['covered'])}/{len(wanted)}"
-            + (" 齐全" if not best["missing"] else " 更全")
-            + tail + "（订阅的集数已全部播完且主规则种子不全的变通，追更订阅不受影响）")
+        text = (f"完结变通：{label_main} 只有 {main_n}/{all_n} 集，"
+                f"改用 {label_best}（{got_n}/{all_n} 集），剩 {miss_n} 集站点暂无")
     best["main_spec"] = main_spec
     best["main_covered"] = main_cov
     best["text"] = text

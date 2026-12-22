@@ -257,6 +257,13 @@ def _ep_gap_text(eps) -> str:
     return f"缺第 {text} 集"
 
 
+def _notify_item_key(item: dict):
+    """通知/记录里的资源行排序键：按集号升序，整季包按覆盖的最小集算。"""
+    eps = _ep_numbers((item.get("episodes") or []) or
+                      ([item.get("episode")] if item.get("episode") is not None else []))
+    return (eps[0] if eps else 10 ** 9, str(item.get("title") or ""))
+
+
 def last_fire_time(sub: dict, now, last_at=None):
     """这条订阅「最近一次本该执行」的时间点（<= now）。
 
@@ -454,7 +461,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.103"
+    plugin_version = "1.10.104"
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -2126,7 +2133,7 @@ class PtSubscriber(_PluginBase):
             if nxt is not None:
                 targets = [nxt]
         target = targets[0] if targets else None
-        target_text = ("、".join(str(x) for x in sorted(targets)) if targets else "")
+        target_text = _ep_seq_text(targets) if targets else ""
         entry: dict[str, Any] = {
             "sub_id": sid, "sub": sub.get("name"), "sites": len(domains), "keyword": keyword,
             # 非计划时间触发的补跑，日志里标一下，方便核对「昨晚漏的今天补上了」
@@ -2394,9 +2401,7 @@ class PtSubscriber(_PluginBase):
                         # 尽快生效下到，不用用户再点一次；后台守候轮次照常按新规则跑。
                         if force and self._scheduler:
                             self._schedule_retry(sid, sub)
-                        self._notify_codec_auto_swap(
-                            sub, entry, swap, new_rules,
-                            site_name=self._site_names(domains))
+                        # 本轮没下到种子：只记运行记录，不单发通知（下到种子时结果通知会带上）
                 # 搜索本身失败/超时（站点认证挂起、MP 搜索链抛错）必须写进记录：
                 # 以前 errors 被丢掉，日志只剩「还没更新」，分不清是站点没种还是压根没搜成。
                 errs = [str((e or {}).get("message") or "").strip()
@@ -2441,10 +2446,7 @@ class PtSubscriber(_PluginBase):
                 if not is_movie and targets and self._season_finished(sub, reason):
                     self._add_gap_job(sub)
                 self._finish(sub, entry)
-                # 主规则没命中但站点有别的规格：单独推一条「要不要用 4K 替代」的告知，
-                # 限频 6 小时一条，避免每 10 分钟守候轮次刷屏。
-                if advice and not errs:
-                    self._notify_fallback_advice(sub, entry, advice, layer_notes, chain)
+                # 没下到种子只写运行记录，不推「等待原因」刷屏；等真下载时随结果通知告知。
                 return
             # 一轮挑选：免费/官种优先 → 收敛到单站点 → 发布组尽量统一。
             # 只排序不筛，规格已在 filter_candidates 里硬筛过，不会下错版本；
@@ -2566,11 +2568,14 @@ class PtSubscriber(_PluginBase):
                                 "episodes": pick.get("episodes") or [],
                                 "pack": bool(pick.get("pack")),
                                 "size_gb": pick.get("size_gb"), "pubdate": pub})
+            done_eps = sorted(set(done_eps))
+            # 资源行按集号升序排（整季包按覆盖的最小集算），1、2、3… 一眼看清
+            details.sort(key=_notify_item_key)
             entry["submitted"] = len(titles)
             entry["items"] = details
             entry["site"] = "、".join(dict.fromkeys(d["site"] for d in details if d["site"]))
             entry["resolution"] = " / ".join(dict.fromkeys(d["resolution"] for d in details if d["resolution"]))
-            entry["episode"] = ("第 " + "、".join(str(e) for e in sorted(done_eps)) + " 集"
+            entry["episode"] = ("第 " + _ep_seq_text(done_eps) + " 集"
                                 if done_eps else ("电影" if is_movie else ""))
             if done_eps:
                 self.store.mark_delivered(sid, done_eps)
@@ -2609,13 +2614,18 @@ class PtSubscriber(_PluginBase):
                 chained = False
                 if one_by_one and left and not reason and not force:
                     chained = self._schedule_catchup(sid, 120, "追更接续", min(3, len(left)))
+                left_eps = _ep_numbers(left)
+                entry["done_eps"] = done_eps
+                entry["left_eps"] = left_eps
                 head = f"已提交 {len(titles)} 条"
-                if len(done_eps) > 1:
-                    head += f"（第 {'、'.join(str(e) for e in sorted(done_eps))} 集）"
-                if chained:
-                    tail = f"；第 {'、'.join(str(x) for x in left)} 集还没种子，2 分钟后自动再补"
-                elif left:
-                    tail = f"；下一轮再补第 {'、'.join(str(x) for x in left)} 集"
+                if done_eps:
+                    head += f"（共 {len(done_eps)} 集：第 {_ep_seq_text(done_eps)} 集）"
+                if chained and left_eps:
+                    tail = (f"；还差第 {_ep_seq_text(left_eps)} 集"
+                            f"（{len(left_eps)} 集），2 分钟后自动补")
+                elif left_eps:
+                    tail = (f"；还差第 {_ep_seq_text(left_eps)} 集"
+                            f"（{len(left_eps)} 集），下一轮自动补")
                 elif is_movie:
                     # 电影只有这一轮：没有「下一集」，也没有「下次检查」。
                     # 提交完就等下载 + 入库，入库后由 _check_movie_import 自动归档。
@@ -2954,9 +2964,6 @@ class PtSubscriber(_PluginBase):
         if entry.get("rules_used") and entry["rules_used"] != "主规则":
             lines.append(f"规则：主规则未命中，按{entry['rules_used']}"
                          f"（{entry.get('rules_summary') or '不限资源'}）下载")
-        if entry.get("spec_switch"):
-            # 变规则下载必须说清原因，不然用户会以为订阅规则失效
-            lines.append(f"完结变通：{entry['spec_switch']}")
         if entry.get("cross_site_fill"):
             lines.append(f"补齐：{entry['cross_site_fill']}")
         elif entry.get("gap_fill"):
@@ -2968,7 +2975,7 @@ class PtSubscriber(_PluginBase):
             lines.append(f"规格：{entry['spec_readiness']}")
         # 每条提交的资源都列出来：以前只列前 3 条，用户反馈一次下 9 集时
         # 消息里只看到 3 条，以为只下了 3 条。太长由 _notify_long 分多条补全发送。
-        for item in (entry.get("items") or []):
+        for item in sorted(entry.get("items") or [], key=_notify_item_key):
             eps = _ep_numbers(item.get("episodes") or [])
             if item.get("pack") and len(eps) > 1:
                 # 整季包：升序写范围；中间有缺号就逐个列出并标明缺哪集
@@ -3007,11 +3014,10 @@ class PtSubscriber(_PluginBase):
         self._notify_long(f"{head}｜{sub.get('name')}", lines)
 
     def _notify_spec_switch(self, sub: dict, entry: dict) -> None:
-        """完结变通改了下载规格：单独告知一次「为什么要变规则去下载」。
+        """完结变通改了下载规格：简短告知下载了多少集、还差多少集站点没有。
 
-        用户明确要求的反馈：本季已完结、站点里主规则规格的种子不全、
-        另一规格集数更全，所以本轮才换规格下。同一条订阅切到同一规格只推一条，
-        避免每轮补搜刷屏（结果通知里已经每行都带了原因）。
+        不再重复解释变通原理（结果通知里已有一句「完结变通：…」）；同一订阅
+        切到同一规格只推一条，避免每轮补搜刷屏。
         """
         if not sub.get("notify", True):
             return
@@ -3021,20 +3027,17 @@ class PtSubscriber(_PluginBase):
             return
         if sid:
             self._switch_notified[sid] = spec
-        lines = [
-            f"订阅：{sub.get('name')}",
-            f"目标：{entry.get('target') or '—'}",
-            f"为什么变规则：{entry.get('spec_switch') or ''}",
-            f"规格：{entry.get('spec_readiness') or '—'}",
-            "说明：这是订阅的集数区间已全部播完（TMDB 显示已全部播完）、站点里符合"
-            "订阅规则的种子不全时的变通方法，优先把缺的集补齐并尽量保持同一发布组；"
-            "还在更新 / 订阅区间还有没播的集时仍严格按订阅规则，不受影响。",
-        ]
-        if entry.get("cross_site_fill"):
-            lines.append(f"补齐：{entry['cross_site_fill']}")
-        elif entry.get("gap_fill"):
-            lines.append(f"补齐：{entry['gap_fill']}")
-        lines.append("不需要这种变通的话，在订阅里关掉「完结规格变通」开关即可。")
+        done = _ep_numbers(entry.get("done_eps") or [])
+        left = _ep_numbers(entry.get("left_eps") or [])
+        lines = [f"订阅：{sub.get('name')}"]
+        if done:
+            lines.append(f"已下载：第 {_ep_seq_text(done)} 集（{len(done)} 集）")
+        else:
+            lines.append(f"已下载：{int(entry.get('submitted') or 0)} 条")
+        if left:
+            lines.append(f"还差：第 {_ep_seq_text(left)} 集（{len(left)} 集，站点暂无）")
+        else:
+            lines.append("还差：0 集")
         self._notify(f"🔀 完结变通｜{sub.get('name')}", "\n".join(lines))
 
     def _notify_fallback_advice(self, sub: dict, entry: dict, advice: str,
