@@ -461,7 +461,10 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.104"
+    plugin_version = "1.10.105"
+    # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
+    # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
+    IMPORT_BATCH_WAIT = 15.0
     plugin_author = "wzy"
     plugin_config_prefix = "ptsubscriber_"
     plugin_order = 90
@@ -492,6 +495,10 @@ class PtSubscriber(_PluginBase):
         # 已通过 TransferComplete 事件推过入库的 (tmdb_id, season, "ep1,ep2") 集，
         # 轮询 _sync_library 不再重推，避免事件 + 巡检各推一遍。值=推送时间戳。
         self._transfer_notified: Dict[tuple, float] = {}
+        # 实时入库通知的聚合缓冲：{batch_key: {eps, title, ...}} + 各自定时器
+        self._import_pending: Dict[tuple, Dict[str, Any]] = {}
+        self._import_timers: Dict[tuple, threading.Timer] = {}
+        self._import_lock = threading.RLock()
         self.store: Store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
 
@@ -660,6 +667,11 @@ class PtSubscriber(_PluginBase):
         self._retry_state.clear()
         self._pending.clear()
         self._pending_dl.clear()
+        # 停服前把还攒着的入库通知发掉，别因为聚合窗口丢消息
+        try:
+            self._flush_import_batches()
+        except Exception:  # noqa: BLE001 - 停服阶段不因推送失败中断
+            pass
 
     def get_state(self) -> bool:
         return self._enabled
@@ -912,9 +924,9 @@ class PtSubscriber(_PluginBase):
         if kind == "movie":
             ep_text = "类型：电影"
         elif eps:
-            seq = _ep_seq_text(eps)
-            gap = _ep_gap_text(eps)
-            ep_text = f"集数：第 {seq} 集" + (f"（{gap}）" if gap else "")
+            # 聚合窗口里的集只是这一小批到达的；之前窗口已推过的集不在其中，
+            # 所以这里不标「缺第 x 集」（那会把已入库的集误报成缺）。
+            ep_text = f"集数：第 {_ep_seq_text(eps)} 集"
         lines = [f"订阅：{title}"]
         if ep_text:
             lines.append(ep_text)
@@ -926,8 +938,58 @@ class PtSubscriber(_PluginBase):
         if kind == "movie":
             head += "（电影）"
         elif eps:
-            head += f" 第 {sorted(set(eps))[0]} 集"
+            # 多集合并推时标题也按集号升序（第 17、19、22、25、26 集）
+            head += f" 第 {_ep_seq_text(sorted(set(eps)))} 集"
         return f"{prefix}{head}", "\n".join(lines)
+
+    def _queue_import_event(self, batch_key: tuple, payload: dict) -> None:
+        """把一条入库事件放进聚合缓冲，窗口到期后合并推送。"""
+        with self._import_lock:
+            item = self._import_pending.get(batch_key)
+            if item is None:
+                item = {"eps": set()}
+                self._import_pending[batch_key] = item
+                timer = threading.Timer(self.IMPORT_BATCH_WAIT,
+                                        self._flush_import_batch, args=(batch_key,))
+                timer.daemon = True
+                self._import_timers[batch_key] = timer
+                timer.start()
+            item.update({k: v for k, v in payload.items() if k != "eps"})
+            item["eps"].update(payload.get("eps") or [])
+
+    def _flush_import_batch(self, batch_key: tuple) -> None:
+        """聚合窗口到期：把攒下的集按集号升序合成一条推送。"""
+        with self._import_lock:
+            item = self._import_pending.pop(batch_key, None)
+            self._import_timers.pop(batch_key, None)
+        if not item:
+            return
+        eps = sorted({int(x) for x in (item.get("eps") or [])})
+        try:
+            title, text = self._build_library_event_message(
+                tmdb_id=int(item.get("tmdb_id") or 0),
+                title=str(item.get("title") or ""),
+                year=str(item.get("year") or ""),
+                kind=str(item.get("kind") or "series"),
+                season=item.get("season"), eps=eps,
+                dest=str(item.get("dest") or ""), sub=item.get("sub"))
+            self._notify(title, text)
+        except Exception as exc:  # noqa: BLE001 - 推送失败不能搞挂事件总线/定时器
+            logger.warning(f"[{self.plugin_name}] 实时入库通知失败"
+                           f"（{item.get('title')}）：{type(exc).__name__}: {exc}")
+
+    def _flush_import_batches(self) -> None:
+        """立刻把攒着的入库通知全部发出（停服 / 测试用）。"""
+        with self._import_lock:
+            keys = list(self._import_pending)
+            for timer in list(self._import_timers.values()):
+                try:
+                    timer.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._import_timers.clear()
+        for key in keys:
+            self._flush_import_batch(key)
 
     @_register(_TRANSFER_COMPLETE_EVENT)
     def on_transfer_complete(self, event: Any) -> None:
@@ -1007,15 +1069,18 @@ class PtSubscriber(_PluginBase):
             return
         if sub and not sub.get("notify", True):
             return
-        try:
-            title, text = self._build_library_event_message(
-                tmdb_id=tmdb_id, title=title, year=year, kind="movie" if is_movie else "series",
-                season=season, eps=eps, dest=dest, sub=sub)
-            self._notify(title, text)
-            self._mark_transfer_notified(key)
-        except Exception as exc:  # noqa: BLE001 - 推送失败不能搞挂事件总线
-            logger.warning(f"[{self.plugin_name}] 实时入库通知失败"
-                           f"（{title}）：{type(exc).__name__}: {exc}")
+        # 入队聚合：同一部/同一季短窗口内到达的集合并成一条按集号升序推送。
+        # 去重同时按批和按单集各记一份：巡检 _sync_library 可能是多集一批，
+        # 逐集比对时才认得出这些集事件已经推过了，不会再来一遍。
+        self._mark_transfer_notified(key)
+        for ep in eps:
+            self._mark_transfer_notified(self._transfer_key(tmdb_id, season, [ep]))
+        batch_key = (int(tmdb_id), int(season or 0), "movie" if is_movie else "series")
+        self._queue_import_event(batch_key, {
+            "tmdb_id": tmdb_id, "title": title, "year": year,
+            "kind": "movie" if is_movie else "series", "season": season,
+            "eps": eps, "dest": dest, "sub": sub,
+        })
 
     def get_service(self) -> Optional[List[dict]]:
         # 每条订阅独立计划，用插件自有调度器动态增删，不占用宿主公共服务表。
@@ -1679,13 +1744,15 @@ class PtSubscriber(_PluginBase):
             cur = self.store.get_sub(sid) or sub
             eps = [ep for ep in new_lib if self._ep_in_scope(cur, ep)]
             if eps:
-                # 事件（TransferComplete）已实时推过的这批集，轮询不再重推
+                # 事件（TransferComplete）已实时推过的集，轮询不再重推：
+                # 逐集比对（事件按批 + 按单集都记过，巡检这里可能是一整批多集，
+                # 拿整批 key 直接查会永远对不上导致重推）
                 try:
                     tmdb_id = int(cur.get("tmdb_id") or 0)
                     season = cur.get("season")
-                    key = self._transfer_key(tmdb_id, season, eps)
-                    if self._already_transfer_notified(key):
-                        eps = []
+                    eps = [ep for ep in eps
+                           if not self._already_transfer_notified(
+                               self._transfer_key(tmdb_id, season, [ep]))]
                 except Exception:
                     pass
                 if eps:
@@ -3039,73 +3106,6 @@ class PtSubscriber(_PluginBase):
         else:
             lines.append("还差：0 集")
         self._notify(f"🔀 完结变通｜{sub.get('name')}", "\n".join(lines))
-
-    def _notify_fallback_advice(self, sub: dict, entry: dict, advice: str,
-                                layer_notes: list[str], chain: list) -> None:
-        """站点只有别的规格时，单独告知一次「要不要用 4K 替代」，并说清为什么在等。
-
-        守候轮次每 10 分钟一次，不能每轮都推；同一订阅 6 小时最多一条。
-        """
-        if not sub.get("notify", True) or not advice:
-            return
-        # 手动「立即执行」的结果通知里已经写了原因和替代建议，别再推第二条
-        if entry.get("force"):
-            return
-        sid = str(sub.get("id") or "")
-        now = time.time()
-        if now - float(self._fallback_notified.get(sid) or 0) < self.FALLBACK_NOTIFY_HOURS * 3600:
-            return
-        self._fallback_notified[sid] = now
-        main = chain[0][1].summary() if chain else "不限资源"
-        lines = [
-            f"订阅：{sub.get('name')}",
-            f"目标：{entry.get('target') or '—'}",
-            f"主规则：{main}",
-        ]
-        if layer_notes:
-            lines.append("规则链：" + "、".join(layer_notes))
-        # v1.10.89：advice 本身已以「站点实际有 …」开头，不再叠「站点实际：」前缀
-        if advice:
-            lines.append(advice)
-        if not entry.get("season_switch", True):
-            lines.append("完结变通已关闭，严格按主规则等待；需要时在订阅里打开该开关。")
-        elif not entry.get("season_done"):
-            lines.append("订阅的集数还没全部播完，严格按主规则等待（全部播完才做规格变通）。")
-        elif len(chain) > 1:
-            lines.append("已配置替代规则但仍未命中，继续等待（不会擅自放宽规格）")
-        else:
-            lines.append("完结变通已开启但仍未命中，继续按主规则等待。")
-            lines.append("订阅的集数全部播完且主规则种子不全时，插件会自动切到集数更全的 1080p / 4K；"
-                         "只差 ≤3 集再按同一发布组补齐，发布组认不出来则不混规格。")
-        # v1.10.89：结果行只留「站点搜到 N 条都不符合当前规则」这个关键结论，
-        # 不把 message 整段重复（里面又带规则链/站点实际/等待原因，又长又绕）
-        msg = str(entry.get("message") or "")
-        mm = re.search(r"站点搜到\s*\d+\s*条，都不符合当前规则", msg)
-        if mm:
-            lines.append(f"结果：{mm.group(0)}")
-        self._notify(f"⚠️ 等待原因｜{sub.get('name')}", "\n".join(lines))
-
-    def _notify_codec_auto_swap(self, sub: dict, entry: dict, swap: dict,
-                                new_rules: dict, site_name: str = "") -> None:
-        """分辨率×编码错位导致永远无命中时，告知已自动调换编码。
-
-        用户反馈：下次再出现「1080p 全 H.264、H.265 全 4K」这种错位、规则命中不了时，
-        发消息通知 + 自动调换（默认 1080p 为主）。这里把「为什么换、换成什么」说清楚，
-        让用户知道插件动了规则、不是白等。
-        """
-        if not sub.get("notify", True):
-            return
-        res_txt = "/".join(str(x) for x in (new_rules.get("resolutions") or []))
-        lines = [
-            f"订阅：{sub.get('name')}",
-            f"目标：{entry.get('target') or '—'}",
-            f"站点：{site_name or entry.get('site') or '—'}",
-            f"主规则原来：{res_txt} + {swap['from'].upper()}",
-            f"已自动调换：{res_txt} + {swap['label']}（保留 {res_txt} 优先）",
-            f"原因：{swap.get('reason') or '站点没有同时满足分辨率和编码的组合'}",
-            "下一轮会自动按新规则去站点补搜，无需再手动操作。",
-        ]
-        self._notify(f"🔁 已自动调换规则｜{sub.get('name')}", "\n".join(lines))
 
     def _next_check_text(self, sid: str) -> str:
         """把调度器里的下次执行时间写成「2026-12-06 19:00（周日）」。
