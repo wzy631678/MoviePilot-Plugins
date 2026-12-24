@@ -49,8 +49,46 @@ _CACHE_FILE = "/config/plugins/ptsubscriber_qq_media.json"
 _CACHE_LIMIT = 80
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
 _lock = threading.Lock()
-# 最近一次上传失败，供 api_probe 自检展示：破图时能一眼看出是补丁没装还是上传失败
+# 最近一次上传失败，供 api_probe 自检展示：破图时能一眼看出是补丁没装还是上传失败。
+# 以前只放内存，进程一重启就丢，破图后再看永远空着；现在跟缓存放一起落盘，重启也能查。
+_ERR_FILE = "/config/plugins/ptsubscriber_qq_media_err.json"
 _last_error: dict[str, Any] = {}
+
+
+def _load_error() -> dict:
+    """读持久化的最近失败记录（文件不存在/损坏就当没有）。"""
+    try:
+        from pathlib import Path
+
+        path = Path(_ERR_FILE)
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[PtSubscriber] QQ 素材失败记录读取失败：{type(exc).__name__}: {exc}")
+        return {}
+
+
+def _save_error(err: dict) -> None:
+    """持久化最近失败记录；写失败不影响主流程。"""
+    try:
+        from pathlib import Path
+
+        path = Path(_ERR_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(err, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[PtSubscriber] QQ 素材失败记录写入失败：{type(exc).__name__}: {exc}")
+
+
+def _note_error(url: str, message: str) -> None:
+    """记录一次上传失败：更新内存 + 落盘（带时间戳，破图后也能定位）。"""
+    err = {"at": time.time(), "url": str(url or ""), "message": str(message or "")}
+    _last_error.update(err)
+    _save_error(err)
 
 
 def last_error() -> str:
@@ -68,6 +106,9 @@ def status() -> dict:
     except Exception as exc:  # noqa: BLE001
         has_method, patched = False, False
         _last_error.setdefault("message", f"QQBot 模块不可用：{type(exc).__name__}")
+        _save_error(_last_error)
+    if not _last_error:
+        _last_error.update(_load_error())
     return {"patched": patched, "has_method": has_method,
             "cache": len(_load_cache()), "last_error": last_error()}
 
@@ -186,6 +227,7 @@ def _upload_media(url: str, token: str) -> dict:
 
     图床域名互为备选：补丁把 image 换成 media.themoviedb.org 后再传进来，
     个别海报在换过的域名上拉不动，就回原域名 / wsrv.nl 代理再试，别让通知变破图。
+    失败信息按阶段标注（下载 / prepare / 预签名上传 / complete），定位是哪一步断的。
     """
     from app.adapters.network.http import RequestUtils
 
@@ -208,12 +250,12 @@ def _upload_media(url: str, token: str) -> dict:
         try:
             resp = req.get_res(cand, headers={"User-Agent": "PtSubscriber/1.0"})
         except Exception as exc:  # noqa: BLE001
-            err = f"{type(exc).__name__}: {exc}"
+            err = f"下载阶段 {type(exc).__name__}: {exc}"
             continue
         if resp is not None and getattr(resp, "content", None):
             data = resp.content
             break
-        err = "无响应或空内容"
+        err = "下载阶段 无响应或空内容"
     if not data:
         raise RuntimeError(f"原图下载失败（{err}；试过：{'、'.join(tried) or '无'}）")
     if len(data) > 10 * 1024 * 1024:
@@ -229,22 +271,31 @@ def _upload_media(url: str, token: str) -> dict:
         ctype = types[suffix]
     file_name = f"ptsub_{md5[:12]}{suffix}"
 
-    prep = _api_post("/v2/media-images/prepare", {
-        "file_name": file_name, "file_size": len(data),
-        "content_type": ctype, "md5": md5, "sha1": sha1,
-    }, token)
+    try:
+        prep = _api_post("/v2/media-images/prepare", {
+            "file_name": file_name, "file_size": len(data),
+            "content_type": ctype, "md5": md5, "sha1": sha1,
+        }, token)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"prepare 阶段失败：{type(exc).__name__}: {exc}") from exc
     upload_id, presigned = prep.get("upload_id"), prep.get("presigned_url")
     if not upload_id or not presigned:
-        raise RuntimeError(f"prepare 返回不完整：{str(prep)[:160]}")
-    put = req.put_res(presigned, data=data, headers={"Content-Type": ctype})
+        raise RuntimeError(f"prepare 阶段返回不完整：{str(prep)[:160]}")
+    try:
+        put = req.put_res(presigned, data=data, headers={"Content-Type": ctype})
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"预签名上传阶段失败：{type(exc).__name__}: {exc}") from exc
     if put is None or getattr(put, "status_code", 0) >= 400:
-        raise RuntimeError(f"预签名上传失败：{getattr(put, 'status_code', '无响应')}")
+        raise RuntimeError(f"预签名上传阶段失败：{getattr(put, 'status_code', '无响应')}")
     etag = str((getattr(put, "headers", None) or {}).get("ETag") or md5).strip('"')
-    done = _api_post("/v2/media-images/complete",
-                     {"upload_id": upload_id, "md5": etag}, token)
+    try:
+        done = _api_post("/v2/media-images/complete",
+                         {"upload_id": upload_id, "md5": etag}, token)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"complete 阶段失败：{type(exc).__name__}: {exc}") from exc
     ref = str(done.get("url") or "")
     if not ref.startswith("qqbot-media://"):
-        raise RuntimeError(f"complete 未返回素材引用：{str(done)[:160]}")
+        raise RuntimeError(f"complete 阶段未返回素材引用：{str(done)[:160]}")
     return {"ref": ref, "image_id": str(done.get("image_id") or ""), "used": time.time()}
 
 
@@ -276,32 +327,42 @@ def qq_media_ref(url: str) -> str:
         if isinstance(item, dict) and item.get("ref"):
             item["used"] = time.time()
             _save_cache(cache)
+            # 同一张图这次能直接命中缓存引用 → 说明它现在是好的，清掉它的旧失败记录
+            if _cache_key(str(_last_error.get("url") or "")) == key:
+                _last_error.clear()
+                _save_error({})
             return str(item["ref"])
         try:
             token = _token()
             if not token:
-                _last_error.update(at=time.time(), url=text,
-                                   message="拿不到 QQ 机器人 token（检查通知配置里的 AppID/Secret）")
+                _note_error(text, "拿不到 QQ 机器人 token（检查通知配置里的 AppID/Secret）")
                 return ""
         except Exception as exc:  # noqa: BLE001
-            _last_error.update(at=time.time(), url=text,
-                               message=f"取 token 失败：{type(exc).__name__}: {exc}")
+            _note_error(text, f"取 token 失败：{type(exc).__name__}: {exc}")
             return ""
         entry = None
         err = ""
-        # v1.10.90：重试从 2 次提到 3 次，间歇递增，扛住 QQ 素材库偶发抖动
-        for attempt in range(3):
+        # v1.10.90：重试 3 次；v1.10.106：提到 4 次、末次强制换 token，
+        # 扛住 QQ 素材库偶发抖动（token 也会在长队列里过期）。
+        for attempt in range(4):
             try:
                 entry = _upload_media(text, token)
                 break
             except Exception as exc:  # noqa: BLE001 - 上传失败不能影响通知
                 err = f"{type(exc).__name__}: {exc}"
+                if attempt == 2:
+                    # 前 3 次都失败：可能是 token 过期，换一个再试最后一次
+                    try:
+                        token = _token()
+                    except Exception:  # noqa: BLE001
+                        pass
                 time.sleep(0.5 + 0.7 * attempt)
         if not entry:
-            _last_error.update(at=time.time(), url=text, message=err)
+            _note_error(text, err)
             logger.warning(f"[PtSubscriber] QQ 素材上传失败，本次沿用原图 URL：{err}")
             return ""
         _last_error.clear()
+        _save_error({})
         cache[key] = entry
         if len(cache) > _CACHE_LIMIT:
             oldest = sorted(cache.items(), key=lambda kv: float(kv[1].get("used") or 0))
