@@ -1033,11 +1033,13 @@ def _qq_overview(text: str, *, width: int | None = None,
 
 
 def _qq_card_lines(c: dict, *, width: int | None = None,
-                   indent: str = "") -> list[str]:
-    """一部作品的信息块：类型行 / 评分·地区·集数 / 主演 / 两行简介。
+                   indent: str = "", overview_lines: int = 2) -> list[str]:
+    """一部作品的信息块：类型行 / 评分·地区·集数 / 主演 / 多行简介。
 
     单片卡和「多部逐条发」共用同一套字段，两处看到的东西才一致。``width``
     是整行上限（含 ``indent``）；单条消息不用缩进，就多出 4 个半角宽度。
+    ``overview_lines`` 控制简介最多折几行：多部认片屏去掉海报后把这块放大到
+    5-6 行，纯文字也能看全剧情梗概；单片卡保留紧凑的两行。
     """
     width = _QQ_LINE_W if width is None else int(width)
     pad = _dw(indent)
@@ -1052,30 +1054,35 @@ def _qq_card_lines(c: dict, *, width: int | None = None,
     cast = _qq_cast_text(c, budget=max(6, avail - 7))
     if cast:
         out.append(f"{indent}主演 {cast}")
-    for ln in _qq_overview(c.get("overview"), width=avail, max_lines=2):
+    for ln in _qq_overview(c.get("overview"), width=avail,
+                           max_lines=max(1, int(overview_lines))):
         out.append(f"{indent}{ln}")
     return out
 
 
 def _title_pick_cards_qq(query: str, items: list[dict]) -> str:
-    """多部同名：先发一句总述，再一条一部连发（每条自带海报）。
+    """多部同名：先发一句总述，再一条一部连发（纯文字，不挂海报）。
 
-    一条消息只能挂一张图，五部挤在一起就只能挂一张、或者一张不挂，用户还是
-    得从片名猜。拆成「一条一部」之后，每部都能带自己的海报、评分、地区、
-    集数、主演和两行简介；序号写成 ``2/5``，回数字就是选那部。
+    以前每条自带一张海报（QQ 一条消息只能挂一张图），但 QQ 素材库在发送瞬间
+    偶发上传失败、回退到公网图床 URL 后 QQ 平台侧又拉不动 TMDB CDN，导致
+    1/5、2/5 这种灰框破图、同一条消息里 3/5 却正常——用户反馈「还是一样」。
+    干脆把海报从认片屏拿掉：多部同名本来就要靠片名 / 年份 / 类型 / 题材 / 主演
+    / 简介来认，把简介从两行放大到 5-6 行，信息量只多不少，还彻底绕开 QQ 图片
+    链路的不稳定。序号写成 ``2/5``，回数字就是选那部。
 
     返回总述那一条，其余卡片挂在上下文的待发队列上，由发送层依次发出。
     """
     total = len(items)
     lines = [f"「{query}」{total} 个同名作品"]
-    lines.append(f"每条一张海报，回序号（1-{total}）就行。")
+    lines.append("每条一部，回序号（1-%d）就行。" % total)
     lines.append("只搜某站就带站名：收 片名 站名")
     cards: list[dict] = []
     for i, c in enumerate(items, 1):
         title = str(c.get("title") or c.get("meta_title") or "")
         head = f"{i}/{total} {_fit_width(title, head_w=_QQ_LINE_W - 6, tail_w=0)}"
-        cards.append({"text": "\n".join([head] + _qq_card_lines(c)),
-                      "image": str(c.get("poster_url") or "").strip()})
+        # 认片屏去图后简介放大到 6 行：一张海报的版面让给文字，更清楚也更稳
+        cards.append({"text": "\n".join(
+            [head] + _qq_card_lines(c, overview_lines=6))})
     set_outbox(cards)
     return "\n".join(lines)
 
@@ -1084,10 +1091,11 @@ def _render_title_pick_qq(query: str, cands: Iterable[dict], *,
                           limit: int = MAX_CANDIDATES) -> str:
     """QQ 版认片屏：一部是「单片卡」，多部是「总述 + 一条一部」。
 
-    单片卡：片名 / 年份·类型·题材 / 评分·地区·集数 / 主演 / 两行简介，
-    海报直接挂在这一条消息上（``set_image``）。
-    多部同名：QQ 一条消息只能带一张图，所以先发一句「N 个同名作品」，
-    其余每部各占一条、各带自己的海报（``set_outbox``）。
+    两档都不挂海报（QQ 素材库发送瞬间偶发上传失败、回退公网图床 URL 又
+    拉不动 TMDB CDN，会破图；认片要的字段纯文字就够），简介放大到 6 行，
+    让「收 片名」的同名认片屏彻底绕开 QQ 图片链路、只靠文字认片。
+    单片卡：片名 / 年份·类型·题材 / 评分·地区·集数 / 主演 / 6 行简介。
+    多部同名：先发一句「N 个同名作品」，其余每部各占一条（``set_outbox``）。
     """
     items = list(cands)[:limit]
     if not items:
@@ -1099,12 +1107,11 @@ def _render_title_pick_qq(query: str, cands: Iterable[dict], *,
     # 首行是消息标题，宿主按标题字号渲染，比正文窄：写短一点才不会自己折行
     lines = [f"「{query}」1 个结果，是这部吗"]
     lines.append(f"1. {_fit_width(title, head_w=_QQ_LINE_W - 4, tail_w=0)}")
-    lines.extend(_qq_card_lines(c, indent=_QQ_INDENT))
+    # 单片卡同样去掉海报、简介放到 6 行：QQ 素材库上传偶发失败会破图，
+    # 认片要的年份/类型/题材/主演/剧情梗概纯文字就够，还更稳。
+    lines.extend(_qq_card_lines(c, indent=_QQ_INDENT, overview_lines=6))
     lines.append("回 1 或「是」，我去全站搜种子。")
     lines.append("只搜某站就带站名：收 片名 站名")
-    poster = str(c.get("poster_url") or "").strip()
-    if poster:
-        set_image(poster)
     return "\n".join(lines)
 
 
