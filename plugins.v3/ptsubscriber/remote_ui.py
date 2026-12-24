@@ -516,6 +516,71 @@ def split_pick(text: str) -> tuple[int | None, str]:
     return int(m.group(1)), m.group(2).strip()
 
 
+def extract_bare_sites(text: str, site_names: Iterable[str] | None = None) -> list[str]:
+    """回复后缀里的裸站名：「观众」「馒头,岛」「站点馒头」→ ``['观众']`` 这类。
+
+    和 ``parse_intent`` 的区别：这里整条都当参数看，只出现一个「观众」也算站点，
+    不会再被当成片名。``site_names`` 是站点口语名 + 域名清单（``_site_labels()``）。
+    """
+    if not text or not site_names:
+        return []
+    known: set[str] = set()
+    for name in site_names:
+        norm = _norm(name)
+        if norm:
+            known.add(norm)
+    if not known:
+        return []
+    cleaned = _clean(text)
+    out: list[str] = []
+    # 带「站点 / 用 / 在」前缀的交给 parse_intent 按原规则拆
+    for word in (parse_intent(cleaned, site_names=site_names).get("sites") or []):
+        norm = _norm(word)
+        if norm and norm not in out:
+            out.append(norm)
+    if out:
+        return out
+    for tok in cleaned.split(" "):
+        tok = re.sub(r"^(?:站点|站|用|在)\s*[:：]?\s*", "", tok.strip())
+        for part in re.split(r"[,、/+和]", tok):
+            norm = _norm(part)
+            if norm and norm in known and norm not in out:
+                out.append(norm)
+    return out
+
+
+def parse_dl_reply(text: str, total: int, *, multi: bool = True,
+                   site_names: Iterable[str] | None = None,
+                   ) -> tuple[list[int] | None, dict[str, Any]]:
+    """「回序号 + 可选参数」：``1`` / ``1 观众`` / ``1 1080P`` / ``1-3 站点馒头``。
+
+    序号对应上一次摆出来的列表（认片候选或资源行）：回 ``1 观众`` 时，1 指的是
+    候选里第 1 部作品（待选状态里记着），「观众」是这次要用的站点；后面没写站点
+    就按固定设置里的默认站点搜，没写清晰度就按固定设置里的规则筛。
+
+    返回 ``(picks, opts)``；序号认不出返回 ``(None, {})``。
+    """
+    s = _clean(text)
+    if not s or total <= 0:
+        return None, {}
+    m = re.match(r"^(\S+)(?:\s+(.*))?$", s)
+    if not m:
+        return None, {}
+    picks = pick_rows(m.group(1), total, multi=multi)
+    if not picks:
+        return None, {}
+    rest = (m.group(2) or "").strip()
+    opts: dict[str, Any] = {"sites": [], "resolution": None, "year": None}
+    if rest:
+        intent = parse_intent(rest, site_names=site_names)
+        opts["resolution"] = intent.get("resolution")
+        opts["sites"] = extract_bare_sites(rest, site_names)
+        ym = re.search(r"(?:19|20)\d{2}", rest)
+        if ym:
+            opts["year"] = ym.group(0)
+    return picks, opts
+
+
 def parse_episodes(addr: str) -> tuple[int | None, int | None]:
     """「1」「3-5」→ (起始, 结束)；不是这种形态返回 (None, None)。"""
     hit = _RANGE_RE.match(_clean(addr))
@@ -571,6 +636,17 @@ def is_confirm(text: str) -> bool:
         return True
     # 「就这样吧」「那就确定」「默认就行」这类也不刁难用户
     return any(w in s for w in ("就这样", "就按这个", "默认", "都行", "照这个", "开始吧"))
+
+
+# 「是 / 对 / 好」这类肯定词：认片屏只有一部候选时，等于「就第 1 部」
+_AFFIRM_WORDS = ("是", "对", "好", "嗯", "是的", "对的", "好的", "没错", "就是",
+                 "这个", "嗯嗯", "嗯哪", "行")
+
+
+def is_affirm(text: str) -> bool:
+    """单个肯定词（不是「1 是」这种带序号的，那种交给 ``parse_dl_reply``）。"""
+    s = _clean(text).strip("。.!！ ")
+    return s in _AFFIRM_WORDS
 
 
 def schedule_text(opts: dict[str, Any] | None) -> str:
@@ -820,8 +896,10 @@ def _fit_width(text: str, *, head_w: int = 38, tail_w: int = 8) -> str:
           .replace("(", "（").replace(")", "）"))
     if _dw(s) <= head_w + tail_w:
         return _balance_brackets(s)
-    left = _balance_brackets(_cut_width(s, head_w))
-    right = _balance_brackets(_cut_width(s[::-1], tail_w)[::-1])
+    # 省略号本身占 1 宽：从头部预算里先扣掉，整行才真的不超过 head_w + tail_w
+    left = _balance_brackets(_cut_width(s, max(1, head_w - 1)))
+    right = (_balance_brackets(_cut_width(s[::-1], tail_w)[::-1])
+             if tail_w else "")
     if not left:
         return s[:1] + "…"
     return f"{left}…{right}" if right else f"{left}…"
@@ -1739,7 +1817,8 @@ def _qq_spec_text(r: dict) -> str:
     return " ".join(p for p in parts if p)
 
 
-def _qq_detail_text(r: dict, *, width: int = _QQ_META_W) -> str:
+def _qq_detail_text(r: dict, *, width: int = _QQ_META_W,
+                    sep: str = " · ") -> str:
     """第三行：``郭晋安 叶璇 · x265 BluRay``——演员在前，压制规格在后。
 
     演员是认片用的（同名作品 2005 / 2021 光看年份还是分不清），规格是加分项。
@@ -1754,7 +1833,7 @@ def _qq_detail_text(r: dict, *, width: int = _QQ_META_W) -> str:
         for pool in (cast, [_qq_short_name(n) for n in cast]):
             head = " ".join(pool[:take])
             for tail in (spec, ""):
-                line = " · ".join(x for x in (head, tail) if x)
+                line = sep.join(x for x in (head, tail) if x)
                 if line and _dw(line) <= width:
                     return line
     return ""
@@ -1762,34 +1841,33 @@ def _qq_detail_text(r: dict, *, width: int = _QQ_META_W) -> str:
 
 def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W,
                    tag: str = "") -> str:
-    """一条资源的标题行：``序号. 片名``，整行卡在 ``width`` 以内。
+    """一条资源的标题行：``序号｜片名``，整行卡在 ``width`` 以内。
 
     三行制之后标题不用再和主演挤一行，能吃掉整行 35 宽（约 17 个汉字），
     以前只能放 32 宽、长片名一路省略到认不出。
 
-    ``tag`` 只在「一屏里混着动漫/剧集/电影」时才给：``1.【动漫】凡人修仙传…``。
+    ``tag`` 只在「一屏里混着动漫/剧集/电影」时才给：``1｜【动漫】凡人修仙传…``。
     同类只有一种时标签提到列表头，不占每条的标题宽度。
     """
     raw = str(r.get("display_title") or r.get("title") or "").strip()
-    num = f"{idx}. "
+    num = f"{idx}｜"
     prefix = f"【{tag}】" if tag else ""
     return f"{num}{prefix}{_fit_width(raw, head_w=width - _dw(num) - _dw(prefix), tail_w=0)}"
 
 
-def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W) -> str:
+def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W,
+             sep: str = " · ") -> str:
     """按优先级往一行里塞，放不下就先丢低优先级的。
 
     以前是从尾往前砍：``2019 · 第95集 · 1080p · 0.1G · 种59`` 一超宽就把
     做种砍掉——偏偏做种是最该看的（能不能下得动）。现在做种、清晰度、年份
-    的优先级高于体积，砍也先砍体积和站点。
+    的优先级高于体积，砍也先砍体积和站点。``sep`` 默认 `` · ``，QQ 资源列表
+    按分栏展示时传 ``｜``。
     """
     keep = list(items)
 
     def render(rows: list[tuple[int, str]]) -> str:
-        out = ""
-        for _prio, text in rows:
-            out = f"{out} · {text}" if out else text
-        return out
+        return sep.join(text for _prio, text in rows)
 
     for prio in sorted({p for p, _ in keep}):
         if _dw(render(keep)) <= width:
@@ -1798,12 +1876,105 @@ def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W) -> str:
     out = render(keep)
     if _dw(out) > width:                     # 单项就超宽：退化成按顺序塞
         out, used = "", 0
+        sep_w = _dw(sep)
         for _prio, text in keep:
-            add = _dw(text) + (3 if out else 0)
+            add = _dw(text) + (sep_w if out else 0)
             if out and used + add > width:
                 break
-            out = f"{out} · {text}" if out else text
+            out = f"{out}{sep}{text}" if out else text
             used += add
+    return out
+
+
+# ------------------------------------------------------------------ 规格分栏
+# 和网页找资源页的「分栏」同一套判定：先编码 → 分辨率 → 色调类型。
+# 分辨率优先看 attrs，其次徽章，最后标题文本兜底；色调先认最专的杜比视界，
+# 再认 HDR / 60fps / SDR，最后才是裸分辨率（「单 4K」= 只标了分辨率）。
+_SPEC_DV_RE = re.compile(r"dolby\s*vision|杜比视界|\bdovi\b|\bdv\b", re.I)
+_SPEC_HDR_RE = re.compile(r"hdr10\+?|\bhdr\b|\bhlg\b", re.I)
+_SPEC_SDR_RE = re.compile(r"\bsdr\b", re.I)
+_SPEC_60_RE = re.compile(r"60\s*fps|\b60p\b|高帧率", re.I)
+
+
+def _row_spec(r: dict) -> tuple[str, str, str]:
+    """一条资源的 ``(分辨率, 编码, 色调)`` 归类（网页分栏用的是同一套口径）。"""
+    attrs = r.get("attrs") or {}
+    badges = [str(b).lower() for b in (r.get("badges") or [])]
+    hay = " ".join(str(x) for x in (
+        r.get("title"), r.get("display_title"), r.get("original_title"),
+        r.get("display_subtitle"), r.get("description"), " ".join(badges)) if x).lower()
+    res_list = [str(x).lower() for x in (attrs.get("resolutions") or [])]
+    if "4k" in res_list or re.search(r"2160p|\b4k\b|uhd", hay) or "4k" in badges:
+        res = "4K"
+    elif "1080p" in res_list or "1080p" in hay or "1080p" in badges:
+        res = "1080p"
+    elif "720p" in res_list or "720p" in hay or "720p" in badges:
+        res = "720p"
+    else:
+        res = "其它规格"
+    codec_list = [str(x).lower() for x in (attrs.get("codecs") or [])]
+    if ("h265" in codec_list or re.search(r"x[\s.]?265|h[\s.]?265|hevc", hay)
+            or "h.265" in badges):
+        codec = "H.265"
+    elif ("h264" in codec_list or re.search(r"x[\s.]?264|h[\s.]?264|\bavc\b", hay)
+            or "h.264" in badges):
+        codec = "H.264"
+    else:
+        codec = "其它编码"
+    dv = bool(_SPEC_DV_RE.search(hay))
+    fps = bool(_SPEC_60_RE.search(hay)) or "60fps" in (attrs.get("effects") or [])
+    hdr = bool(_SPEC_HDR_RE.search(hay)) or bool(attrs.get("hdr"))
+    if dv:
+        tone = "杜比视界"
+    elif hdr:
+        tone = "HDR 60fps" if fps else "HDR"
+    elif fps:
+        tone = "HDR 60fps"
+    elif _SPEC_SDR_RE.search(hay):
+        tone = "SDR"
+    elif res == "4K":
+        tone = "单 4K"
+    elif res == "1080p":
+        tone = "单 1080p"
+    elif res == "720p":
+        tone = "单 720p"
+    else:
+        tone = "未标注类型"
+    return res, codec, tone
+
+
+def lane_key(r: dict) -> tuple[str, str, str]:
+    """分栏键：``(编码, 分辨率, 色调)``——同键的就是同一栏。"""
+    res, codec, tone = _row_spec(r)
+    return codec, res, tone
+
+
+def lane_label(r: dict) -> str:
+    """栏标题：``1080p · H.265 · SDR``（「单 X / 未标注」是裸规格，不重复写）。"""
+    res, codec, tone = _row_spec(r)
+    parts = [res, codec]
+    if not tone.startswith("单 ") and tone != "未标注类型":
+        parts.append(tone)
+    return " · ".join(parts)
+
+
+def lane_order(rows: Iterable[dict]) -> list[dict]:
+    """按规格栏稳定分组：栏的先后 = 各栏第一条在榜单里的先后，栏内顺序不动。
+
+    排序逻辑一行没改（免费 → 站内偏好 → 做种仍是 ``_rank_rows`` 的活），这里只把
+    同规格的归到一栏里连续摆，方便一栏一栏挑；栏头本身由渲染层画。
+    """
+    buckets: dict[tuple[str, str, str], list] = {}
+    order: list[tuple[str, str, str]] = []
+    for r in rows:
+        key = lane_key(r)
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(r)
+    out: list = []
+    for key in order:
+        out.extend(buckets[key])
     return out
 
 
@@ -1841,12 +2012,14 @@ def _row_cat(r: dict, hint: dict | None = None) -> str:
     return ""
 
 
-def _res_bits_qq(r: dict, *, show_site: bool = False) -> str:
+def _res_bits_qq(r: dict, *, show_site: bool = False,
+                 sep: str = " · ", width: int = _QQ_META_W) -> str:
     """QQ 参数行：年份 · 集数 · 清晰度 · 体积 · 种N · 免，超宽先丢体积。
 
     以前直接把 Markdown 版那串「年份 · 集数 · 1080p·x265·BluRay · 体积 ·
     做种 · 字幕 · 音轨 · 官种免费」搬过来，一条就 30 多个汉字，加上标题必然
     被宿主折成两三行。这里只留挑片时真正会看的几项，并按优先级裁剪。
+    ``sep`` 默认 `` · ``，QQ 资源列表按分栏展示时传 ``｜``。
     """
     items: list[tuple[int, str]] = []
     year = row_year(r)
@@ -1877,7 +2050,7 @@ def _res_bits_qq(r: dict, *, show_site: bool = False) -> str:
         site = str(r.get("site") or r.get("domain") or "").strip()
         if site:
             items.append((40, site))
-    return _pack_qq(items)
+    return _pack_qq(items, width=width, sep=sep)
 
 
 def _render_resources_md(
@@ -1919,11 +2092,24 @@ def _render_resources_md(
     lines = [head]
     if note:
         lines.append(note)
+    # 规格分栏：整份结果里不止一种规格才插栏头；栏序 / 栏内顺序上游已排好
+    keys = [lane_key(r) for r in all_rows]
+    counts: dict[tuple, int] = {}
+    for k in keys:
+        counts[k] = counts.get(k, 0) + 1
+    multi_lane = len(counts) > 1
+    prev_lane = None
     for idx in range(first, last + 1):
         if other_from and idx == other_from and other_from > first:
             lines.append("---")
             lines.append("**以下标题对不上片名，可能是同名其他作品**")
+            prev_lane = None
         r = all_rows[idx - 1]
+        if multi_lane:
+            k = keys[idx - 1]
+            if k != prev_lane:
+                lines.append(f"**{lane_label(r)}**（{counts.get(k, 0)} 条）")
+                prev_lane = k
         title = _fit_title(str(r.get("display_title") or r.get("title") or "").strip(),
                            head=30, tail=12)
         bits = _res_bits_md(r, show_site=multi_site)
@@ -2089,22 +2275,37 @@ def _render_resources_qq(
     uniform = bool(uniq) and len(uniq) == 1 and all(cats)
     mixed = bool(uniq) and not uniform
     cat_note = f" · {uniq[0]}" if uniform else ""
+    # 规格分栏：整份结果里不止一种规格才插栏头（只有一种就是普通列表，不白占
+    # 一行）；栏序 / 栏内顺序上游 lane_order 已排好，这里按连续段落画头即可。
+    keys = [lane_key(r) for r in all_rows]
+    counts: dict[tuple, int] = {}
+    for k in keys:
+        counts[k] = counts.get(k, 0) + 1
+    multi_lane = len(counts) > 1
     head = f"「{query}」{total} 条{cat_note} · 做种降序"
     if total > size:
         head = f"「{query}」{total} 条{cat_note} · 第 {first}-{last} 条 · 做种降序"
     lines = [head]
     if note:
         lines.append(note)
+    prev_lane = None
     for idx in range(first, last + 1):
         if other_from and idx == other_from and other_from > first:
             lines.append("—— 以下可能是同名其他作品 ——")
+            prev_lane = None
         r = all_rows[idx - 1]
-        bits = _res_bits_qq(r, show_site=multi_site)
+        if multi_lane:
+            k = keys[idx - 1]
+            if k != prev_lane:
+                lines.append(f"【{lane_label(r)}】{counts.get(k, 0)} 条")
+                prev_lane = k
+        # 每条内部也是「分栏」样式：序号｜片名，参数 ｜ 分列，主演｜规格 ｜ 分列
+        bits = _res_bits_qq(r, show_site=multi_site, sep="｜")
         tag = cats[idx - first] if mixed else ""
         lines.append(_qq_title_line(idx, r, tag=tag))
         if bits:
             lines.append(f"{_QQ_INDENT}{bits}")
-        detail = _qq_detail_text(r)
+        detail = _qq_detail_text(r, sep="｜")
         if detail:
             lines.append(f"{_QQ_INDENT}{detail}")
     if total > size:

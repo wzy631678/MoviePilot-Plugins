@@ -461,7 +461,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.107"
+    plugin_version = "1.10.108"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -4818,8 +4818,15 @@ class PtSubscriber(_PluginBase):
         # 直接建订阅，省掉第二屏
         idx, rest = remote_ui.split_pick(raw)
         if idx is not None and 1 <= idx <= len(cands):
-            return self.remote_pick(idx, key=key,
-                                    opts=remote_ui.parse_intent(rest, site_names=self._site_labels()) if rest else None)
+            opts = (remote_ui.parse_intent(rest, site_names=self._site_labels())
+                    if rest else None)
+            if opts is not None and not opts.get("sites"):
+                # 「1 观众」这种整条只有一个裸站名：parse_intent 会把它当片名，
+                # 这里按站点再认一次
+                bare = remote_ui.extract_bare_sites(rest, self._site_labels())
+                if bare:
+                    opts["sites"] = bare
+            return self.remote_pick(idx, key=key, opts=opts)
         intent = remote_ui.parse_intent(raw, site_names=self._site_labels())
         if any(intent.get(f) for f in ("ep_start", "ep_end", "sites", "schedule_mode")):
             return (f"先回序号告诉我要哪一部（1 ~ {len(cands)}），再说集数和站点。\n"
@@ -4848,8 +4855,19 @@ class PtSubscriber(_PluginBase):
         m = re.fullmatch(r"第?\s*([2-9]\d?)\s*[页屏]", raw)
         if m:
             return self.remote_dl_page(key=key, page=int(m.group(1)))
+        # 认片屏回序号：待选的是 TMDB 候选不是资源行（以前拿资源行数去数 = 0 条，
+        # 「1」「1 观众」全接不住掉回 MP 原生）；「1 观众」= 第 1 部 + 只搜观众站
+        if pending.get("stage") == "tmdb":
+            cands = pending.get("candidates") or []
+            picks, _opts = remote_ui.parse_dl_reply(
+                raw, len(cands), multi=False, site_names=self._site_labels())
+            if picks or (len(cands) == 1 and remote_ui.is_affirm(raw)):
+                return self.remote_dl_pick(raw, key=key)
+            return None
         rows = self._dl_rows(pending)
-        if remote_ui.pick_rows(raw, len(rows), multi=True):
+        picks, _opts = remote_ui.parse_dl_reply(
+            raw, len(rows), multi=True, site_names=self._site_labels())
+        if picks:
             return self.remote_dl_pick(raw, key=key)
         return None
 
@@ -5218,18 +5236,23 @@ class PtSubscriber(_PluginBase):
             cand["poster_url"] = meta_thumb(meta_poster_url(extra["poster_path"]))
 
     def _dl_pick_chosen(self, addr: str, key: str) -> str:
-        """认片后回序号：拿这一部的标题去全站搜种子。
+        """认片后回序号：拿这一部的标题去搜种子。
+
+        回复可以带参数：「1 观众」= 认第 1 部 + 这次只搜观众站；「1 1080P」=
+        只要 1080p；没写站点就用固定设置里的默认站点、没写清晰度就用固定设置
+        里的默认规则（都由 ``_dl_search`` 兜底）。
 
         先中文名、再原名兜底——站点上不少种子只写 ``Saving Bikini Bottom``，
         中文名一条也搜不到，换原名就有了。
         """
         pending = self._pending_dl.get(key) or {}
         cands = pending.get("candidates") or []
-        picks = remote_ui.pick_rows(addr, len(cands), multi=False)
-        if not picks and len(cands) == 1 and str(addr or "").strip() in (
-                "是", "对", "好", "嗯", "是的", "没错", "就是", "这个"):
+        site_names = self._site_labels()
+        picks, extra = remote_ui.parse_dl_reply(
+            addr, len(cands), multi=False, site_names=site_names)
+        if not picks and len(cands) == 1 and remote_ui.is_affirm(addr):
             # 只有一部时，「是 / 对 / 好」就是「第 1 部」，别逼用户改口说数字
-            picks = [1]
+            picks, extra = [1], {}
         if not picks:
             return f"序号无效（1 ~ {len(cands)}），回数字就行。"
         c = cands[picks[0] - 1]
@@ -5241,6 +5264,19 @@ class PtSubscriber(_PluginBase):
                 keywords.append(kw)
         intent = dict(pending.get("intent") or {})
         intent["kind"] = "movie" if str(c.get("kind") or "") == "movie" else "series"
+        if extra.get("resolution"):
+            intent["resolution"] = extra["resolution"]
+        if extra.get("year"):
+            intent["year"] = extra["year"]
+        if extra.get("sites"):
+            resolved, msg = self._resolve_sites_or_msg(extra["sites"])
+            if msg:
+                return msg
+            intent["site_ids"] = list(resolved.get("site_ids") or [])
+            intent["sites"] = list(extra["sites"])
+        # 记下 1 代表的是哪部作品：后面「订阅」「重搜」都按这一部来
+        intent["chosen"] = {"tmdb_id": c.get("tmdb_id"), "title": name,
+                            "year": str(c.get("year") or ""), "kind": intent["kind"]}
         self._pending_dl.pop(key, None)
         # 认准的这部是动画还是真人，直接带给资源列表当分类标签
         tag_hint = {"kind": intent["kind"], "is_anim": bool(c.get("is_anim")),
@@ -5255,10 +5291,16 @@ class PtSubscriber(_PluginBase):
                    tag_hint: Optional[Dict[str, Any]] = None) -> str:
         """真正搜站点并渲染资源页。``keywords`` 给了就按顺序试，谁先出结果用谁。"""
         intent = dict(intent or {})
-        extra, msg = self._resolve_sites_or_msg(intent.get("sites") or [])
-        if msg:
-            return msg
-        domains = extra.get("site_ids") or self._default_sites()
+        if intent.get("sites"):
+            extra, msg = self._resolve_sites_or_msg(intent.get("sites") or [])
+            if msg:
+                return msg
+            domains = list(extra.get("site_ids") or [])
+        else:
+            # 回复里没写站点（或上游已经解析好了 site_ids）→ 用固定设置里的默认站点
+            domains = list(intent.get("site_ids") or [])
+        if not domains:
+            domains = self._default_sites()
         if not domains:
             return ("MP 里还没有启用任何站点：去 MoviePilot 站点页添加并启用站点，"
                     "然后重试。")
@@ -5272,16 +5314,21 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001
             return f"搜索失败：{type(exc).__name__}: {str(exc)[:140]}"
 
-        # 只按集数过滤，不套订阅规则：用户说的是「直接找资源下」，别把结果筛没了。
-        # 但用户带了「1080P」这类分辨率时要按它筛。
+        # 只按集数过滤，不套订阅规则；但默认规格按「固定设置」里的规则筛：
+        # 回复里带了清晰度（如「1 1080P」）就按它，没带就按固定设置里的默认规则。
         pseudo = {
             "include_words": "", "exclude_words": "",
             "ep_start": intent.get("ep_start"), "ep_end": intent.get("ep_end"),
             "season": intent.get("season"),
             "kind": "movie" if intent.get("kind") == "movie" else "series",
         }
-        rules_override = ({"resolutions": [str(intent["resolution"])]}
-                          if intent.get("resolution") else {})
+        try:
+            defaults = self.store.defaults() or {}
+        except Exception:  # noqa: BLE001 - 读不到默认设置就不过滤
+            defaults = {}
+        rules_override = dict(defaults.get("rules") or {})
+        if intent.get("resolution"):
+            rules_override["resolutions"] = [str(intent["resolution"])]
         passed, _ = filter_candidates(pseudo, result.get("items") or [], set(),
                                       rules_override=rules_override)
         passed = self._rank_rows(name, passed, self.store.prefs())
@@ -5318,15 +5365,28 @@ class PtSubscriber(_PluginBase):
             except Exception as exc:  # noqa: BLE001 - 认不出就退回站点分类
                 logger.info(f"[{self.plugin_name}] 分类识别跳过：{type(exc).__name__}: {exc}")
                 hint = {}
-        rows = passed
+        rows = self._lane_rows(name, passed)
         self._pending_dl[key] = {"name": name, "token": result.get("token") or "",
                                  "rows": rows, "all_rows": rows, "offset": 0,
                                  "ep_start": intent.get("ep_start"),
                                  "kind": intent.get("kind") or "series",
                                  "year": year, "note": note, "hint": hint,
+                                 "chosen": dict(intent.get("chosen") or {}),
                                  "errors": len(result.get("errors") or []),
                                  "at": self._now_ts()}
         return self._dl_text(self._pending_dl[key], key)
+
+    def _lane_rows(self, name: str, rows: list) -> list:
+        """把榜单按规格分栏重排（只归类，不改 ``_rank_rows`` 的排序逻辑）。
+
+        本片与「标题对不上片名的同名其他作品」分开归栏：分隔线两边各自成栏，
+        免得异名作品混进本片栏里。栏的先后按各栏第一条在榜单里的位置。
+        """
+        cut = self._other_from(name, rows)
+        if not cut:
+            return remote_ui.lane_order(rows)
+        return (remote_ui.lane_order(rows[:cut - 1])
+                + remote_ui.lane_order(rows[cut - 1:]))
 
     @staticmethod
     def _rank_rows(name: str, rows: list, prefs: dict | None = None) -> list:
@@ -5418,9 +5478,11 @@ class PtSubscriber(_PluginBase):
                      "等计划时间自动搜。")
             extra = [[remote_ui.push_button(self.__class__.__name__, "只订阅不下", "不用")]]
         else:
-            text += ("\n回数字直接下这一条；多条回「1-3」。\n想改成定时追更，回「订阅」。"
+            text += ("\n回数字直接下这一条；多条回「1-3」。\n"
+                     "换站/清晰度就带上：1 观众 / 1 1080P\n想改成定时追更，回「订阅」。"
                      if qq else
-                     "\n回「1」直接下第 1 条；多条回「1-3」或「1,3」；想改成定时追更回「订阅」。")
+                     "\n回「1」直接下第 1 条；多条回「1-3」或「1,3」；想换站或清晰度"
+                     "回「1 观众」「1 1080P」；想改成定时追更回「订阅」。")
             extra = [[remote_ui.push_button(self.__class__.__name__, "改成订阅追更", "订阅"),
                       remote_ui.push_button(self.__class__.__name__, "取消", "取消")]]
         rows_now = remote_ui.take_buttons() or []
@@ -5497,9 +5559,28 @@ class PtSubscriber(_PluginBase):
         if pending.get("stage") == "tmdb":
             return self._dl_pick_chosen(addr, key)
         rows = self._dl_rows(pending)
-        picks = remote_ui.pick_rows(addr, len(rows), multi=True)
+        picks, extra = remote_ui.parse_dl_reply(
+            addr, len(rows), multi=True, site_names=self._site_labels())
         if not picks:
             return f"序号无效（1 ~ {len(rows)}）。可以回「1」或「1-3」。"
+        # 回复里带了站点 / 清晰度 / 年份（如「1 观众」）：不是挑这一条，而是拿这个
+        # 条件把这部作品重搜一轮（写了站点就优先用这个站，没写用固定设置默认站点）
+        if pending.get("mode") != "preview" and (
+                extra.get("sites") or extra.get("resolution") or extra.get("year")):
+            intent: Dict[str, Any] = {"kind": pending.get("kind") or "series",
+                                      "ep_start": pending.get("ep_start")}
+            if extra.get("sites"):
+                intent["sites"] = list(extra["sites"])
+            if extra.get("resolution"):
+                intent["resolution"] = extra["resolution"]
+            if extra.get("year"):
+                intent["year"] = extra["year"]
+            if pending.get("chosen"):
+                intent["chosen"] = dict(pending["chosen"])
+            return self._dl_search(
+                str(pending.get("name") or ""), intent, key,
+                year_hint=str(extra.get("year") or pending.get("year") or ""),
+                tag_hint=pending.get("hint") or None)
         chosen = [rows[i - 1] for i in picks]
         try:
             result = self.bridge.submit(
@@ -5601,9 +5682,17 @@ class PtSubscriber(_PluginBase):
             value = opts.get(field)
             if value:
                 payload[field] = value
-        # 远程带的分辨率写进订阅规则，补搜时按规则过滤（只挑这个清晰度）
+        # 远程带的分辨率写进订阅规则，补搜时按规则过滤（只挑这个清晰度）；
+        # 没带就套用固定设置里的默认规则，和网页新建订阅的口径一致
         if opts.get("resolution"):
             payload["rules"] = {"resolutions": [str(opts["resolution"])]}
+        else:
+            try:
+                default_rules = (self.store.defaults() or {}).get("rules") or {}
+            except Exception:  # noqa: BLE001
+                default_rules = {}
+            if default_rules:
+                payload["rules"] = dict(default_rules)
         sub = self.store.upsert_sub(payload)
         if tmdb_id:
             sub = self._fill_meta(sub, int(tmdb_id)) or sub
@@ -5678,11 +5767,10 @@ class PtSubscriber(_PluginBase):
             "kind": "movie" if str(sub.get("kind")) == "movie" else "series",
         }
         rules = sub.get("rules") or {}
-        rules_override = ({"resolutions": rules.get("resolutions")}
-                          if rules.get("resolutions") else {})
+        rules_override = dict(rules) if rules else {}
         passed, _ = filter_candidates(pseudo, result.get("items") or [], set(),
                                       rules_override=rules_override)
-        passed = self._rank_rows(name, passed, self.store.prefs())
+        passed = self._lane_rows(name, self._rank_rows(name, passed, self.store.prefs()))
         if not passed:
             tail = self._search_fail_reason(result)
             return ("顺手先搜了一轮：现在还没搜到能下的资源，到计划时间会自动再搜。" + tail,
@@ -5830,12 +5918,36 @@ class PtSubscriber(_PluginBase):
         return f"可用站点 {len(active)} 个：{'、'.join(names)}{more}。\n用法：站点 馒头"
 
     def _default_sites(self) -> List[str]:
-        """远程建订阅的默认站点：所有已启用的站点（存域名，搜索时再换成站点 id）。"""
+        """远程建订阅 / 找资源的默认站点：先取固定设置里勾的「默认自带」站点，
+        没设（或勾的那些现在都不可用）才退回全部已启用站点。
+
+        以前一律返回全部启用站点：用户明明在固定设置里只选了「观众」「馒头」，
+        聊天里发「收 片名」还是把几十个站全搜一遍，慢且混进一堆别的站的版本。
+        """
         try:
             sites = self.bridge.list_sites()
         except Exception:
-            return []
-        return [str(s["domain"]) for s in sites if s.get("is_active", True)]
+            sites = []
+        active = [s for s in sites if s.get("is_active", True)]
+        try:
+            defaults = self.store.defaults() or {}
+        except Exception:  # noqa: BLE001 - 读不到默认设置就退回全部站点
+            defaults = {}
+        chosen = [str(x).strip() for x in (defaults.get("site_ids") or [])
+                  if str(x or "").strip()]
+        if chosen:
+            by_domain = {str(s.get("domain") or ""): s for s in sites}
+            kept: List[str] = []
+            for domain in chosen:
+                site = by_domain.get(domain)
+                # 站点清单读不到时保留原样（交给搜索去报错），读得到就只留启用中的
+                if site is None and not sites:
+                    kept.append(domain)
+                elif site is not None and site.get("is_active", True):
+                    kept.append(domain)
+            if kept:
+                return kept
+        return [str(s["domain"]) for s in active]
 
     def _site_labels(self) -> List[str]:
         """站点口语名 + 域名清单，供 parse_intent 识别「观众」「馒头」这类裸站名。"""
