@@ -581,6 +581,46 @@ def parse_dl_reply(text: str, total: int, *, multi: bool = True,
     return picks, opts
 
 
+# ------------------------------------------------------------ QQ 收资源：栏指令
+# 栏菜单上回「1」= 打开第 1 栏看种子；「下载1」「1 全部」= 把第 1 栏的种子整栏下；
+# 栏里回「全」= 整栏下，回「返回」= 回栏菜单重选。
+LANE_ALL_WORDS = ("全部下载", "整栏全下", "下载全部", "全部下", "整栏", "都下",
+                  "全下", "全部", "全")
+LANE_BACK_WORDS = ("返回", "返回栏", "所有栏", "全部栏", "栏目", "重选", "回", "0")
+
+
+def is_lane_all(text: str) -> bool:
+    """栏里回「全 / 全部 / 整栏」：这一栏的种子全部下。"""
+    return _clean(text).strip("。.!！ ") in LANE_ALL_WORDS
+
+
+def is_lane_back(text: str) -> bool:
+    """栏里回「返回 / 0」：回到栏菜单重选一栏。"""
+    return _clean(text).strip("。.!！ ") in LANE_BACK_WORDS
+
+
+def parse_lane_cmd(text: str, total: int) -> tuple[str, int] | None:
+    """栏菜单上的整栏下载指令：``下载1`` / ``下1`` / ``1全`` / ``1 全部`` → ``("all", 1)``。
+
+    光回「1」是打开第 1 栏看种子，不算整栏下载；认不出返回 None。
+    """
+    s = _clean(text)
+    if not s or total <= 0:
+        return None
+    m = re.fullmatch(r"(?:全部|整栏|全下)?(?:下载|下)\s*第?\s*(\d{1,2})\s*栏?", s)
+    if not m:
+        m = re.fullmatch(
+            r"第?\s*(\d{1,2})\s*栏?\s*(?:全部下载|整栏全下|全部下|下载全部|整栏|全下|都下|全部|全)", s)
+    if not m:
+        m = re.fullmatch(r"(?:全部|整栏|全下|全)\s*第?\s*(\d{1,2})\s*栏?", s)
+    if not m:
+        return None
+    idx = int(m.group(1))
+    if 1 <= idx <= total:
+        return "all", idx
+    return None
+
+
 def parse_episodes(addr: str) -> tuple[int | None, int | None]:
     """「1」「3-5」→ (起始, 结束)；不是这种形态返回 (None, None)。"""
     hit = _RANGE_RE.match(_clean(addr))
@@ -1978,6 +2018,132 @@ def lane_order(rows: Iterable[dict]) -> list[dict]:
     return out
 
 
+# ------------------------------------------------- QQ 收资源：按「分辨率 × 编码」分栏
+# 「收 片名」在 QQ 里只列 4 类栏（4K·H.265 / 4K·H.264 / 1080p·H.265 / 1080p·H.264 …），
+# 每栏是这部作品从最新一集倒着排到第 1 集的一整套种子：同一集有多个版本只留
+# 榜单里排最前的那条（榜单顺序是 _rank_rows 的排序，逻辑不变），缺的集在栏头
+# 标出来（「缺第3集」），不缺就不写。
+_LANE_RES_ORDER = {"4K": 0, "1080p": 1, "720p": 2, "其它规格": 3}
+_LANE_CODEC_ORDER = {"H.265": 0, "H.264": 1, "其它编码": 2}
+_EP_TITLE_PATTERNS = (
+    re.compile(r"[sS]\d{1,2}[eE](\d{1,3})"),
+    re.compile(r"第\s*(\d{1,4})\s*[集话話]"),
+    re.compile(r"(?<![A-Za-z])[eE][pP]?(\d{1,3})(?!\d)"),
+)
+
+
+def row_ep_num(r: dict) -> int | None:
+    """这一条是第几集：结构化 ``episode`` 优先，其次标题里的 S01E05 / 第5集 / EP05。
+
+    站点搜索回来的卡片常常没带 ``episode`` 字段（标题里明明写着「第22集」），
+    不按集数排就全成了「没集号」，所以这里从标题里补出来。
+    """
+    ep = r.get("episode")
+    if ep not in (None, ""):
+        try:
+            n = int(ep)
+            if n > 0:
+                return n
+        except (TypeError, ValueError):
+            pass
+    eps = list(r.get("episodes") or [])
+    if len(eps) == 1:
+        try:
+            n = int(eps[0])
+            if n > 0:
+                return n
+        except (TypeError, ValueError):
+            pass
+    title = str(r.get("title") or r.get("display_title") or "")
+    for pat in _EP_TITLE_PATTERNS:
+        m = pat.search(title)
+        if not m:
+            continue
+        try:
+            n = int(m.group(1))
+        except ValueError:
+            continue
+        if 1 <= n <= 999:
+            return n
+    return None
+
+
+def _ep_range_text(eps: Iterable[int]) -> str:
+    """栏头的集数范围：最新一集到第一集，如 ``22-1集``（只有一集就是 ``第22集``）。"""
+    nums = sorted({int(e) for e in (eps or [])})
+    if not nums:
+        return ""
+    hi, lo = nums[-1], nums[0]
+    return f"第{hi}集" if hi == lo else f"{hi}-{lo}集"
+
+
+def _ep_missing_text(eps: Iterable[int], *, budget: int = 14) -> str:
+    """这一栏缺了哪几集：``缺第3集`` / ``缺第3-5、7集``；不缺返回空串。
+
+    栏菜单一行只有 38 宽，缺得多了整串会把栏号 / 规格挤成省略号；
+    放不下就写前两段 + 共缺几集（``缺第2、4等12集``），至少知道缺了多少集。
+    """
+    nums = sorted({int(e) for e in (eps or [])})
+    if len(nums) < 2:
+        return ""
+    have = set(nums)
+    miss = [n for n in range(nums[0], nums[-1] + 1) if n not in have]
+    if not miss:
+        return ""
+    parts: list[str] = []
+    i = 0
+    while i < len(miss):
+        j = i
+        while j + 1 < len(miss) and miss[j + 1] == miss[j] + 1:
+            j += 1
+        parts.append(str(miss[i]) if i == j else f"{miss[i]}-{miss[j]}")
+        i = j + 1
+    full = f"缺第{'、'.join(parts)}集"
+    if _dw(full) <= budget:
+        return full
+    for keep in range(len(parts) - 1, 0, -1):
+        line = f"缺第{'、'.join(parts[:keep])}等{len(miss)}集"
+        if _dw(line) <= budget:
+            return line
+    return f"缺{len(miss)}集"
+
+
+def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
+    """QQ 收资源的栏：按「分辨率 × 编码」归栏（4K 在前、H.265 在前）。
+
+    栏内按集数从新到旧（第22集 → 第1集）；同一集多个版本只留榜单里最靠前的那条；
+    没集号的（整季包、电影）排在带集号的后面，保持榜单原顺序。
+    每项：``key / label / rows / eps / range / missing / other``。
+    """
+    buckets: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        res, codec, _tone = _row_spec(r)
+        buckets.setdefault((res, codec), []).append(r)
+    keys = sorted(buckets, key=lambda k: (_LANE_RES_ORDER.get(k[0], 9),
+                                          _LANE_CODEC_ORDER.get(k[1], 9)))
+    lanes: list[dict] = []
+    for key in keys:
+        numbered: dict[int, dict] = {}
+        rest: list[dict] = []
+        for r in buckets[key]:
+            ep = row_ep_num(r)
+            if ep is None:
+                rest.append(r)
+            elif ep not in numbered:
+                numbered[ep] = r
+        eps = sorted(numbered)
+        lanes.append({
+            "key": key,
+            "label": f"{key[0]}·{key[1]}",
+            "rows": [numbered[e] for e in reversed(eps)] + rest,
+            "eps": eps,
+            "range": _ep_range_text(eps),
+            "missing": _ep_missing_text(eps),
+            "other": bool(other),
+        })
+    return lanes
+
+
 def _row_cat(r: dict, hint: dict | None = None) -> str:
     """这一条资源是哪一类：``动漫`` / ``剧集`` / ``电影``（认不出就空着）。
 
@@ -2300,6 +2466,92 @@ def _render_resources_qq(
                 lines.append(f"【{lane_label(r)}】{counts.get(k, 0)} 条")
                 prev_lane = k
         # 每条内部也是「分栏」样式：序号｜片名，参数 ｜ 分列，主演｜规格 ｜ 分列
+        bits = _res_bits_qq(r, show_site=multi_site, sep="｜")
+        tag = cats[idx - first] if mixed else ""
+        lines.append(_qq_title_line(idx, r, tag=tag))
+        if bits:
+            lines.append(f"{_QQ_INDENT}{bits}")
+        detail = _qq_detail_text(r, sep="｜")
+        if detail:
+            lines.append(f"{_QQ_INDENT}{detail}")
+    if total > size:
+        if last < total:
+            lines.append(f"还有 {total - last} 条 · 回「下一页」继续")
+        else:
+            lines.append("已是最后一页 · 回「上一页」往回翻")
+    return "\n".join(lines)
+
+
+def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
+                     note: str = "") -> str:
+    """QQ「收 片名」第一屏：只列栏（规格 + 集数范围 + 缺集备注），回栏号再看种子。
+
+    例::
+
+        「剧集王」3 栏 · 到第22集
+        1｜4K·H.265｜22-18集｜缺第3集
+        2｜1080p·H.265｜22-1集
+        3｜1080p·H.264｜22-10集
+    """
+    items = list(lanes)
+    max_ep = max((max(l.get("eps") or [0]) for l in items), default=0)
+    head = f"「{query}」{len(items)} 栏{cat_note}"
+    if max_ep:
+        head += f" · 到第{max_ep}集"
+    lines = [_fit_width(head, head_w=38, tail_w=0)]
+    if note:
+        lines.append(note)
+    said_other = False
+    for i, lane in enumerate(items, 1):
+        if lane.get("other") and not said_other:
+            lines.append("—— 以下可能是同名其他作品 ——")
+            said_other = True
+        right = lane.get("range") or f"{len(lane.get('rows') or [])} 条"
+        miss = str(lane.get("missing") or "")
+        line = f"{i}｜{lane.get('label') or ''}｜{right}"
+        if miss:
+            line += f"｜{miss}"
+        lines.append(_fit_width(line, head_w=38, tail_w=0))
+    return "\n".join(lines)
+
+
+def render_lane_view(query: str, lane: dict, *, offset: int = 0,
+                     page_size: int | None = None,
+                     hint: dict | None = None) -> str:
+    """QQ「收 片名」第二屏：某一栏的全部种子，按集数从新到旧，一条三行。"""
+    all_rows = list(lane.get("rows") or [])
+    total = len(all_rows)
+    size = int(page_size or page_limit())
+    offset = max(0, int(offset))
+    if offset >= total and total:
+        offset = max(0, (total - 1) // size * size)
+    items = all_rows[offset:offset + size]
+    if not items:
+        return f"「{query}」这一栏没有种子了，回「返回」看其他栏。"
+    first = offset + 1
+    last = offset + len(items)
+    right = lane.get("range") or f"{total} 条"
+    label = str(lane.get("label") or "")
+    # 第一行当消息标题（宿主加粗）：片名 + 规格；集数范围 / 缺集放正文第一行，
+    # 免得长片名把「缺第几集」挤成省略号。
+    head = f"「{query}」{label}" if label else f"「{query}」"
+    lines = [_fit_width(head, head_w=38, tail_w=0)]
+    info = [right, str(lane.get("missing") or "")]
+    if lane.get("other"):
+        info.append("同名其他")
+    info = [x for x in info if x]
+    if info:
+        lines.append(_fit_width("｜".join(info), head_w=38, tail_w=0))
+    # 一屏里混着动漫/剧集/电影才在标题前挂【分类】；同类只在栏头说一次
+    cats = [_row_cat(r, hint) for r in items]
+    uniq = [c for c in dict.fromkeys(cats) if c]
+    uniform = bool(uniq) and len(uniq) == 1 and all(cats)
+    mixed = bool(uniq) and not uniform
+    sites = {str(r.get("site") or r.get("domain") or "").strip() for r in items}
+    sites.discard("")
+    multi_site = len(sites) > 1
+    for idx in range(first, last + 1):
+        r = all_rows[idx - 1]
         bits = _res_bits_qq(r, show_site=multi_site, sep="｜")
         tag = cats[idx - first] if mixed else ""
         lines.append(_qq_title_line(idx, r, tag=tag))

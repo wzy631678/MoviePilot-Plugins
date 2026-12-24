@@ -461,7 +461,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.108"
+    plugin_version = "1.10.109"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -4864,6 +4864,32 @@ class PtSubscriber(_PluginBase):
             if picks or (len(cands) == 1 and remote_ui.is_affirm(raw)):
                 return self.remote_dl_pick(raw, key=key)
             return None
+        # QQ 分栏页：栏菜单回栏号 / 「下载1」整栏下；栏内回序号 / 「全」/「返回」
+        if pending.get("lanes") is not None and pending.get("mode") != "preview":
+            lanes = pending.get("lanes") or []
+            lane_idx = pending.get("lane")
+            if lane_idx is None:
+                bare = str(raw or "").strip().strip("。.!！ ")
+                if (remote_ui.parse_lane_cmd(raw, len(lanes))
+                        or re.fullmatch(r"(?:打开|看)?\s*第?\s*(\d{1,2})\s*栏?", bare)
+                        or remote_ui.is_lane_all(raw)):
+                    return self.remote_dl_pick(raw, key=key)
+                return None
+            try:
+                lane_idx = int(lane_idx)
+            except (TypeError, ValueError):
+                lane_idx = -1
+            lane = lanes[lane_idx] if 0 <= lane_idx < len(lanes) else {}
+            lane_rows = list((lane or {}).get("rows") or [])
+            if (remote_ui.is_lane_back(raw) or remote_ui.is_lane_all(raw)
+                    or remote_ui.parse_lane_cmd(raw, len(lanes))):
+                return self.remote_dl_pick(raw, key=key)
+            picks, _opts = remote_ui.parse_dl_reply(
+                raw, len(lane_rows), multi=True, site_names=self._site_labels())
+            if picks or re.fullmatch(
+                    r"[0-9\s,，、/+\-]+", str(raw or "").strip()):
+                return self.remote_dl_pick(raw, key=key)
+            return None
         rows = self._dl_rows(pending)
         picks, _opts = remote_ui.parse_dl_reply(
             raw, len(rows), multi=True, site_names=self._site_labels())
@@ -5365,16 +5391,37 @@ class PtSubscriber(_PluginBase):
             except Exception as exc:  # noqa: BLE001 - 认不出就退回站点分类
                 logger.info(f"[{self.plugin_name}] 分类识别跳过：{type(exc).__name__}: {exc}")
                 hint = {}
-        rows = self._lane_rows(name, passed)
-        self._pending_dl[key] = {"name": name, "token": result.get("token") or "",
-                                 "rows": rows, "all_rows": rows, "offset": 0,
-                                 "ep_start": intent.get("ep_start"),
-                                 "kind": intent.get("kind") or "series",
-                                 "year": year, "note": note, "hint": hint,
-                                 "chosen": dict(intent.get("chosen") or {}),
-                                 "errors": len(result.get("errors") or []),
-                                 "at": self._now_ts()}
-        return self._dl_text(self._pending_dl[key], key)
+        # QQ「收 片名」按「分辨率 × 编码」分栏：先摆栏菜单（集数范围 + 缺集），
+        # 回栏号再看这一栏从新到旧的全部种子；别的渠道保持平的资源列表。
+        lanes = self._build_lanes(name, passed) if remote_ui.is_qq() else None
+        if lanes is not None:
+            rows = [r for lane in lanes for r in lane["rows"]]
+        else:
+            rows = self._lane_rows(name, passed)
+        pending = {"name": name, "token": result.get("token") or "",
+                   "rows": rows, "all_rows": rows, "offset": 0,
+                   "ep_start": intent.get("ep_start"),
+                   "kind": intent.get("kind") or "series",
+                   "year": year, "note": note, "hint": hint,
+                   "chosen": dict(intent.get("chosen") or {}),
+                   "errors": len(result.get("errors") or []),
+                   "at": self._now_ts()}
+        if lanes is not None:
+            pending.update({"lanes": lanes, "lane": None, "lane_offset": 0})
+        self._pending_dl[key] = pending
+        return self._dl_text(pending, key)
+
+    def _build_lanes(self, name: str, rows: list) -> list:
+        """QQ 收资源分栏：本片和「标题对不上片名的同名其他作品」分开归栏。
+
+        两边各自按「分辨率 × 编码」归栏、各自按集数去重，免得异名作品同集号的
+        种子把本片的挤掉；其他作品的栏接在后面（菜单里画分隔线）。
+        """
+        cut = self._other_from(name, rows)
+        if not cut:
+            return remote_ui.build_lanes(rows)
+        return (remote_ui.build_lanes(rows[:cut - 1])
+                + remote_ui.build_lanes(rows[cut - 1:], other=True))
 
     def _lane_rows(self, name: str, rows: list) -> list:
         """把榜单按规格分栏重排（只归类，不改 ``_rank_rows`` 的排序逻辑）。
@@ -5448,8 +5495,84 @@ class PtSubscriber(_PluginBase):
         """待选资源的完整清单（分页只是显示层，序号始终对应这份全表）。"""
         return list(pending.get("all_rows") or pending.get("rows") or [])
 
+    def _dl_lane_text(self, pending: Dict[str, Any], key: str = "") -> str:
+        """QQ「收 片名」分栏页：栏菜单（选栏 / 整栏下）与单栏种子列表两态。
+
+        第一屏只列栏：``1｜1080p·H.265｜22-1集｜缺第3集``；回栏号打开这一栏，
+        按集数从新到旧逐条列种子（序号栏内连续），回序号下单条、回「全」整栏下、
+        回「返回」换栏。菜单上回「下载1」直接整栏全部提交。
+        """
+        lanes = list(pending.get("lanes") or [])
+        if not lanes:
+            return "这次没搜到可分栏的资源。发「收 片名」重新搜一次。"
+        name = str(pending.get("name") or "")
+        plugin_id = self.__class__.__name__
+        qq = remote_ui.is_qq()
+        lane_idx = pending.get("lane")
+        try:
+            lane_idx = None if lane_idx is None else int(lane_idx)
+        except (TypeError, ValueError):
+            lane_idx = None
+        if lane_idx is None or not (0 <= lane_idx < len(lanes)):
+            pending["lane"] = None
+            pending["lane_offset"] = 0
+            text = remote_ui.render_lane_menu(
+                name, lanes, note=str(pending.get("note") or ""))
+            if qq:
+                text += ("\n回栏号看种子（如「1」）\n"
+                         "整栏全下回「下载1」\n"
+                         "想改成追更回「订阅」")
+            else:
+                text += ("\n回栏号看这一栏种子；整栏下回「下载1」；"
+                         "回「订阅」改成追更。")
+            buttons = remote_ui.buttons_for_candidates(len(lanes), plugin_id)
+            buttons.append([remote_ui.push_button(plugin_id, "改成订阅追更", "订阅"),
+                            remote_ui.push_button(plugin_id, "取消", "取消")])
+            remote_ui.set_buttons(buttons[:8])
+            if pending.get("errors"):
+                text += f"\n（{pending['errors']} 个站点报错，已跳过）"
+            return text
+        pending["lane"] = lane_idx
+        lane = lanes[lane_idx] or {}
+        rows = list(lane.get("rows") or [])
+        size = max(1, int(remote_ui.page_limit()))
+        offset = max(0, int(pending.get("lane_offset") or 0))
+        if rows and offset >= len(rows):
+            offset = max(0, (len(rows) - 1) // size * size)
+        pending["lane_offset"] = offset
+        first = offset + 1
+        last = min(len(rows), offset + size)
+        if qq and rows:
+            # 主演只补这一页的；同一栏同一页只查一次（翻回来不重复打 TMDB）
+            done = pending.setdefault("cast_pages", [])
+            tag = [lane_idx, offset, size]
+            if tag not in done:
+                self._fill_cast(rows[offset:offset + size], name)
+                done.append(tag)
+        text = remote_ui.render_lane_view(
+            name, lane, offset=offset, page_size=size,
+            hint=pending.get("hint") or {})
+        if qq:
+            text += ("\n回序号下这一条；多条回「1-3」\n"
+                     "回「全」整栏全部下\n"
+                     "回「返回」换一栏")
+        else:
+            text += ("\n回序号下这一条（多条回「1-3」）；"
+                     "回「全」整栏下；回「返回」换栏。")
+        buttons = remote_ui.buttons_for_resources(
+            first, last, len(rows), page_size=size, plugin_id=plugin_id)
+        buttons = buttons[:6] + [[
+            remote_ui.push_button(plugin_id, "整栏全下", "全"),
+            remote_ui.push_button(plugin_id, "返回换栏", "返回")]]
+        remote_ui.set_buttons(buttons[:8])
+        if pending.get("errors"):
+            text += f"\n（{pending['errors']} 个站点报错，已跳过）"
+        return text
+
     def _dl_text(self, pending: Dict[str, Any], key: str = "") -> str:
         """按当前页渲染资源清单，并接上这个场景该给的下一步指令。"""
+        if pending.get("lanes") is not None and pending.get("mode") != "preview":
+            return self._dl_lane_text(pending, key)
         rows = self._dl_rows(pending)
         offset = int(pending.get("offset") or 0)
         name = str(pending.get("name") or "")
@@ -5532,6 +5655,8 @@ class PtSubscriber(_PluginBase):
         if pending.get("stage") == "tmdb":
             return "还没定是哪一部呢——先回序号（1 ~ %d）。" % len(
                 pending.get("candidates") or [])
+        if pending.get("lanes") is not None and pending.get("mode") != "preview":
+            return self._dl_lane_page(pending, key, delta=delta, page=page)
         rows = self._dl_rows(pending)
         total = len(rows)
         size = max(1, int(remote_ui.page_limit()))
@@ -5550,6 +5675,35 @@ class PtSubscriber(_PluginBase):
         pending["offset"] = new_off
         return self._dl_text(pending, key)
 
+    def _dl_lane_page(self, pending: Dict[str, Any], key: str = "", *,
+                      delta: int = 1, page: Optional[int] = None) -> str:
+        """分栏页翻页：栏菜单下先提示回栏号；栏内按 ``lane_offset`` 翻。"""
+        lanes = list(pending.get("lanes") or [])
+        lane_idx = pending.get("lane")
+        try:
+            lane_idx = None if lane_idx is None else int(lane_idx)
+        except (TypeError, ValueError):
+            lane_idx = None
+        if lane_idx is None or not (0 <= lane_idx < len(lanes)):
+            return "先回栏号开一栏（如「1」），再翻页看后面的种子。"
+        lane_rows = list((lanes[lane_idx] or {}).get("rows") or [])
+        total = len(lane_rows)
+        size = max(1, int(remote_ui.page_limit()))
+        if total <= size:
+            return self._dl_lane_text(pending, key) + "\n（这一栏就这些了，没有下一页）"
+        offset = max(0, int(pending.get("lane_offset") or 0))
+        if page is not None:
+            new_off = max(0, (int(page) - 1) * size)
+        else:
+            new_off = offset + int(delta) * size
+        if new_off < 0:
+            return "已经在第一页了。"
+        if new_off >= total:
+            return (f"没有更多了，这一栏一共 {total} 条，已经在最后一页。\n"
+                    "回「上一页」往回翻，或直接回序号下。")
+        pending["lane_offset"] = new_off
+        return self._dl_lane_text(pending, key)
+
     def remote_dl_pick(self, addr: str, key: str = "") -> str:
         """用户回了序号：把对应资源提交到 MP 默认下载器。"""
         self._pending_prune()
@@ -5558,6 +5712,8 @@ class PtSubscriber(_PluginBase):
             return "没有待选资源。先发「收 片名」搜一下。"
         if pending.get("stage") == "tmdb":
             return self._dl_pick_chosen(addr, key)
+        if pending.get("lanes") is not None and pending.get("mode") != "preview":
+            return self._dl_lane_pick(addr, key, pending)
         rows = self._dl_rows(pending)
         picks, extra = remote_ui.parse_dl_reply(
             addr, len(rows), multi=True, site_names=self._site_labels())
@@ -5567,21 +5723,89 @@ class PtSubscriber(_PluginBase):
         # 条件把这部作品重搜一轮（写了站点就优先用这个站，没写用固定设置默认站点）
         if pending.get("mode") != "preview" and (
                 extra.get("sites") or extra.get("resolution") or extra.get("year")):
-            intent: Dict[str, Any] = {"kind": pending.get("kind") or "series",
-                                      "ep_start": pending.get("ep_start")}
-            if extra.get("sites"):
-                intent["sites"] = list(extra["sites"])
-            if extra.get("resolution"):
-                intent["resolution"] = extra["resolution"]
-            if extra.get("year"):
-                intent["year"] = extra["year"]
-            if pending.get("chosen"):
-                intent["chosen"] = dict(pending["chosen"])
-            return self._dl_search(
-                str(pending.get("name") or ""), intent, key,
-                year_hint=str(extra.get("year") or pending.get("year") or ""),
-                tag_hint=pending.get("hint") or None)
-        chosen = [rows[i - 1] for i in picks]
+            return self._dl_research(pending, extra, key)
+        return self._dl_submit(pending, key, [rows[i - 1] for i in picks])
+
+    def _dl_research(self, pending: Dict[str, Any], extra: Dict[str, Any],
+                     key: str) -> str:
+        """回复带了站点 / 清晰度 / 年份：拿这个条件把这部作品重搜一轮。"""
+        intent: Dict[str, Any] = {"kind": pending.get("kind") or "series",
+                                  "ep_start": pending.get("ep_start")}
+        if extra.get("sites"):
+            intent["sites"] = list(extra["sites"])
+        if extra.get("resolution"):
+            intent["resolution"] = extra["resolution"]
+        if extra.get("year"):
+            intent["year"] = extra["year"]
+        if pending.get("chosen"):
+            intent["chosen"] = dict(pending["chosen"])
+        return self._dl_search(
+            str(pending.get("name") or ""), intent, key,
+            year_hint=str(extra.get("year") or pending.get("year") or ""),
+            tag_hint=pending.get("hint") or None)
+
+    def _dl_lane_pick(self, addr: str, key: str, pending: Dict[str, Any]) -> str:
+        """QQ 分栏页回执：菜单上回栏号开栏 / 「下载1」整栏下；栏内回序号下单条。
+
+        栏内序号从 1 起连续（翻页只改显示层），所以翻到哪页都能直接回数字。
+        """
+        lanes = list(pending.get("lanes") or [])
+        if not lanes:
+            return "这次没有可分栏的资源。发「收 片名」重新搜一次。"
+        text = str(addr or "").strip()
+        bare = text.strip("。.!！ ")
+        lane_idx = pending.get("lane")
+        if lane_idx is None:
+            cmd = remote_ui.parse_lane_cmd(text, len(lanes))
+            if cmd:
+                _op, idx = cmd
+                return self._dl_submit(
+                    pending, key, list(lanes[idx - 1].get("rows") or []))
+            m = re.fullmatch(r"(?:打开|看)?\s*第?\s*(\d{1,2})\s*栏?", bare)
+            if m:
+                idx = int(m.group(1))
+                if 1 <= idx <= len(lanes):
+                    pending["lane"] = idx - 1
+                    pending["lane_offset"] = 0
+                    return self._dl_lane_text(pending, key)
+                return (f"只有 {len(lanes)} 栏，回 1~{len(lanes)} 选一栏；"
+                        "整栏下回「下载1」。")
+            if remote_ui.is_lane_all(text):
+                return "要整栏下就带上栏号：回「下载1」（1 是栏号）；只看一栏回「1」。"
+            return f"回栏号选一栏（1 ~ {len(lanes)}）；整栏下回「下载1」。"
+        try:
+            lane_idx = int(lane_idx)
+        except (TypeError, ValueError):
+            lane_idx = 0
+        if lane_idx < 0 or lane_idx >= len(lanes):
+            pending["lane"] = None
+            return self._dl_lane_text(pending, key)
+        lane_rows = list((lanes[lane_idx] or {}).get("rows") or [])
+        if remote_ui.is_lane_back(text):
+            pending["lane"] = None
+            pending["lane_offset"] = 0
+            return self._dl_lane_text(pending, key)
+        if remote_ui.is_lane_all(text):
+            return self._dl_submit(pending, key, lane_rows)
+        cmd = remote_ui.parse_lane_cmd(text, len(lanes))
+        if cmd:
+            _op, idx = cmd
+            return self._dl_submit(
+                pending, key, list(lanes[idx - 1].get("rows") or []))
+        picks, extra = remote_ui.parse_dl_reply(
+            text, len(lane_rows), multi=True, site_names=self._site_labels())
+        if not picks:
+            return (f"序号无效（1 ~ {len(lane_rows)}）。可以回「1」或「1-3」；"
+                    "回「全」整栏下，回「返回」换栏。")
+        if extra.get("sites") or extra.get("resolution") or extra.get("year"):
+            return self._dl_research(pending, extra, key)
+        return self._dl_submit(pending, key, [lane_rows[i - 1] for i in picks])
+
+    def _dl_submit(self, pending: Dict[str, Any], key: str,
+                   chosen: list) -> str:
+        """把挑中的种子提交到 MP 默认下载器，记运行记录 / 偏好并回执。"""
+        if not chosen:
+            return "没有可提交的种子。发「收 片名」重新搜一次。"
         try:
             result = self.bridge.submit(
                 pending.get("token") or "", [c.get("key") or "" for c in chosen],
