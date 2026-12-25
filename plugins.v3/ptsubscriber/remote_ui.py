@@ -2760,8 +2760,10 @@ def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
     例::
 
         「剧集王」3 栏 · 到第22集
-        1｜4K·H.265｜3条｜22-18集｜缺第3集
-        2｜1080p·H.265｜6条｜22-1集｜已下3集
+        —— 规则栏 ——
+        1｜1080p·H.265｜6条｜22-1集｜已下3集
+        —— 其它规则 ——
+        2｜4K·H.265｜3条｜22-18集｜缺第3集
         3｜1080p·H.264｜1条｜22-10集
     """
     items = list(lanes)
@@ -2772,24 +2774,23 @@ def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
     lines = [_fit_width(head, head_w=38, tail_w=0)]
     if note:
         lines.append(note)
-    # 有「其它规则」栏时才插分组标题：规则栏排前（默认下它，下载1 就是它），
-    # 其它规则栏列出不满足固定设置的规格（4K / 其它编码），想下也能开栏下。
-    labels = [str(l.get("rule_label") or "") for l in items]
-    show_heads = any(x == "其它规则" for x in labels)
-    said_other = False
+    # 分组只留两档：规则栏（本片命中固定设置，默认下载）排前；其余（不满足规则
+    # 的规格、同名其他作品）统一归「其它规则」列在后面。只有两档都有时才画标题；
+    # 没设固定规则时不画规则标题，同名其他作品单独标注一下。
+    rules_on = any(str(l.get("rule_label") or "") for l in items)
+    flags = [bool(l.get("rule", True)) and not l.get("other") for l in items]
+    show_heads = any(flags) and not all(flags)
+    other_head = "—— 其它规则 ——" if rules_on else "—— 以下可能是同名其他作品 ——"
     said_rule_head = False
     said_other_head = False
     for i, lane in enumerate(items, 1):
-        if lane.get("other") and not said_other:
-            lines.append("—— 以下可能是同名其他作品 ——")
-            said_other = True
-        if show_heads and not lane.get("other"):
-            is_rule = lane.get("rule", True)
+        if show_heads:
+            is_rule = bool(lane.get("rule", True)) and not lane.get("other")
             if is_rule and not said_rule_head:
-                lines.append("—— 规则栏（默认下载）——")
+                lines.append("—— 规则栏 ——")
                 said_rule_head = True
             elif not is_rule and not said_other_head:
-                lines.append("—— 其它规则（不满足固定设置）——")
+                lines.append(other_head)
                 said_other_head = True
         count = len(lane.get("rows") or [])
         right = lane.get("range") or f"{count} 条"
@@ -2819,7 +2820,7 @@ def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
 
 def render_lane_view(query: str, lane: dict, *, offset: int = 0,
                      page_size: int | None = None,
-                     hint: dict | None = None, siblings: str = "") -> str:
+                     hint: dict | None = None) -> str:
     """QQ「收 片名」第二屏：某一栏的全部种子，按集数从新到旧，一条三行。"""
     all_rows = list(lane.get("rows") or [])
     total = len(all_rows)
@@ -2854,8 +2855,6 @@ def render_lane_view(query: str, lane: dict, *, offset: int = 0,
     if done:
         info.append(done)
     lines.append(_fit_width("｜".join(info), head_w=38, tail_w=0))
-    if siblings:
-        lines.append(_fit_width(siblings, head_w=38, tail_w=0))
     # 一屏里混着动漫/剧集/电影才在标题前挂【分类】；同类只在栏头说一次
     cats = [_row_cat(r, hint) for r in items]
     uniq = [c for c in dict.fromkeys(cats) if c]

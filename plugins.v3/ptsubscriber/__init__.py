@@ -474,7 +474,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.114"
+    plugin_version = "1.10.115"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -5451,7 +5451,10 @@ class PtSubscriber(_PluginBase):
             # 规则栏（默认下载）排前，其它规则栏接后；栏上标出规则栏 / 其它规则
             for lane in lanes:
                 lane["rule"] = bool(lane.get("rule", True))
-                lane["rule_label"] = "规则栏" if lane["rule"] else "其它规则"
+                # 只有本片命中固定设置（或本次指定清晰度）的栏才算规则栏；
+                # 不满足规则的规格栏、同名其他作品的栏都归「其它规则」
+                ok = lane["rule"] and not lane.get("other")
+                lane["rule_label"] = "规则栏" if ok else "其它规则"
             lanes = self._order_lanes(lanes)
         rows = [r for lane in lanes for r in lane["rows"]]
         pending = {"name": name, "token": result.get("token") or "",
@@ -5507,15 +5510,15 @@ class PtSubscriber(_PluginBase):
 
     def _mark_lane_done(self, name: str, lanes: list, *, tmdb_id: int = 0,
                         kind: str = "series", season: Optional[int] = None) -> None:
-        """把「同一部片、已真正入库」的集数写到栏上：已下 N 集 / 已下1-10集。
+        """把「同一部片、下载完成并入库过」的集数写到栏上：已下 N 集 / 已下1-10集。
 
-        口径以**媒体库现存数据**为准（MediaServerItem.seasoninfo）：
-        - 下载器只是提交过、还没入库 / 入库后又被删掉的集 —— 不算；
-        - 台账 hits 只用来判断「这集是哪一栏（分辨率×编码）下过的」，
-          集号是否还算已下载，一律和媒体库取交集；
-        - 查不到 TMDB / 媒体库 / 库里一集都没有 —— 不提示（宁缺勿错）；
-        - 规则栏才显示（固定设置未变时它就是默认栏）；其它规则栏只有在
-          台账里确实用同一规格下过、且集还在库里时才提示。
+        口径统一为「真正入库过」（``landed_eps``）：
+        - 台账里已经确认入库的集（``landed_eps``）永久算数——后来看完删了、
+          换了硬盘也不缩水，因为「已下载过」这件事发生过，不该再下一遍；
+        - 还没确认入库的提交（刚下完还在整理 / 下载器里删了没下完）不算，
+          只把「台账 ∩ 当前媒体库」里确实在库的集当作入库确认；
+        - 跨规格各算各的（4K / 1080p × H.265 / H.264 分开归栏），别的片不混入；
+        - 没有台账、只有唯一规则栏时，直接按媒体库现存集数兜底。
         """
         for lane in lanes:
             lane.pop("done_short", None)
@@ -5524,42 +5527,48 @@ class PtSubscriber(_PluginBase):
         if not core or not lanes or str(kind) == "movie":
             return
         try:
-            tid = int(tmdb_id or 0)
-        except (TypeError, ValueError):
-            tid = 0
-        if not tid:
-            try:
-                info = meta_identify(name, kind) or {}
-                tid = int(info.get("tmdb_id") or 0)
-            except Exception as exc:  # noqa: BLE001 - 认不出片就不提示
-                logger.info(f"[{self.plugin_name}] 已下集数识别跳过：{type(exc).__name__}: {exc}")
-                tid = 0
-        if not tid:
-            return
-        try:
-            lib = meta_library_eps_checked(tid, season)
-        except Exception as exc:  # noqa: BLE001 - 媒体库查不了就按没下过处理
-            logger.info(f"[{self.plugin_name}] 已下集数读取媒体库跳过：{type(exc).__name__}: {exc}")
-            return
-        if not lib:
-            return
-        lib_set = {int(x) for x in lib if int(x) > 0}
-        if not lib_set:
-            return
-        try:
             hits = self.store.hits()
         except Exception as exc:  # noqa: BLE001 - 台账读不到就只看规则栏兜底
             logger.info(f"[{self.plugin_name}] 已下集数读台账跳过：{type(exc).__name__}: {exc}")
             hits = []
-        got: dict[tuple[str, str], set[int]] = {}
-        show_hits = 0
+        mine: list[dict] = []
         for hit in hits:
             if str(hit.get("status") or "submitted") != "submitted":
                 continue
             who = _norm_name(str(hit.get("show") or hit.get("sub") or ""))
-            if not who or who != core:
-                continue
-            show_hits += 1
+            if who and who == core:
+                mine.append(hit)
+        # 只有「还没确认入库的提交」或「没有台账要兜底」时才需要查库
+        need_lib = (not mine) or any(not hit.get("landed_eps") for hit in mine)
+        # 入库证据 = 媒体库现存集 ∪ 转移历史（转移成功就进过库，删了记录仍在）
+        lib_set: set[int] = set()
+        if need_lib:
+            try:
+                tid = int(tmdb_id or 0)
+            except (TypeError, ValueError):
+                tid = 0
+            if not tid:
+                try:
+                    info = meta_identify(name, kind) or {}
+                    tid = int(info.get("tmdb_id") or 0)
+                except Exception as exc:  # noqa: BLE001 - 认不出片就不查库
+                    logger.info(f"[{self.plugin_name}] 已下集数识别跳过：{type(exc).__name__}: {exc}")
+                    tid = 0
+            if tid:
+                try:
+                    lib = meta_library_eps_checked(tid, season)
+                except Exception as exc:  # noqa: BLE001 - 媒体库查不了就按没入库算
+                    logger.info(f"[{self.plugin_name}] 已下集数读取媒体库跳过：{type(exc).__name__}: {exc}")
+                    lib = None
+                if lib:
+                    lib_set = {int(x) for x in lib if int(x) > 0}
+                try:
+                    hist = meta_transferred_eps(tid, season) or []
+                except Exception:  # noqa: BLE001 - 转移历史读不到就只用媒体库
+                    hist = []
+                lib_set |= {int(x) for x in hist if int(x) > 0}
+        got: dict[tuple[str, str], set[int]] = {}
+        for hit in mine:
             attrs = dict(hit.get("attrs") or {})
             if not attrs.get("resolutions") and hit.get("resolution"):
                 attrs["resolutions"] = [hit.get("resolution")]
@@ -5570,12 +5579,14 @@ class PtSubscriber(_PluginBase):
                 "description": hit.get("description") or "",
                 "badges": hit.get("badges") or [],
             })
-            eps = set(self._hit_eps(hit)) & lib_set
+            eps = {int(x) for x in _ep_numbers(hit.get("landed_eps") or [])}
+            if not eps and lib_set:
+                # 老台账没 landed_eps：以当前库里还在的集作入库确认
+                eps = set(self._hit_eps(hit)) & lib_set
             if eps:
                 got.setdefault((res, codec), set()).update(eps)
         rule_lanes = [l for l in lanes if l.get("rule", True) and not l.get("other")]
-        if not got and not show_hits and len(rule_lanes) == 1:
-            # 台账里一条同片记录都没有（刚用插件 / 记录已清）：唯一规则栏直接以入库为准
+        if not got and not mine and lib_set and len(rule_lanes) == 1:
             only = rule_lanes[0]
             got[(str(only.get("res") or ""), str(only.get("codec") or ""))] = set(lib_set)
         for lane in lanes:
@@ -5590,19 +5601,21 @@ class PtSubscriber(_PluginBase):
             if full:
                 lane["done_text"] = full
 
-    # 已提交多久还没进媒体库就视作失效提交（下载器删了 / 没下完 / 入库后又删了）：
+    # 已提交多久还没进媒体库就视作失效提交（下载器里删了 / 没下完）：
     # 给正在下载的大包留足时间，过了宽限期自动从「已下载资源」台账清掉。
     HIT_LAND_GRACE_HOURS = 24
 
     def _reconcile_hits(self, *, force: bool = False) -> int:
-        """自动清理「已下载资源」台账：已下载只认媒体库里真正存着的集。
+        """自动核对「已下载资源」台账：入库过的永久记住，没下完被删的自动清掉。
 
-        - 集还在媒体库 → 保留（只删掉一部分的，记录收缩成还在库的集数）；
-        - 已过宽限期、媒体库查得到但不在库里（下载器里删了 / 没下完 / 入库后删了）
-          → 清掉；老台账没记集号、认不出入库情况的也一并清掉；
-        - 宽限期内的提交视为还在下载，先保留；媒体库查不了（数据库不可用）
-          或认不出是哪部片的记录保持原样，宁可不删。
-        返回本次清理 / 收缩的条数。
+        判定规则只有一条 —— **下载完成并入库过才算已下载**：
+        - 集在媒体库里 → 记进 ``landed_eps``（此后这条记录永久保留：
+          用户看完删了也还算已下载，订阅去重继续拦着，不会重复下载）；
+        - 已确认入库过（``landed_eps`` / 电影 ``landed``）的记录一律原样保留；
+        - 还没入库、且提交已过宽限期（下载器里删了 / 没下完）→ 从台账清掉；
+        - 宽限期内的提交视为还在下载，先留着；媒体库查不了（数据库不可用）、
+          认不出是哪部片、整理自检重试中的记录保持原样，宁可不删。
+        返回本次清理 / 确认入库（写入 landed 标记）的条数。
         """
         now_ts = time.time()
         last = float(getattr(self, "_hits_reconciled_at", 0.0) or 0.0)
@@ -5625,6 +5638,7 @@ class PtSubscriber(_PluginBase):
             now_dt = None
         tid_cache: dict[tuple[str, str], int] = {}
         lib_cache: dict[tuple[int, int], Optional[set[int]]] = {}
+        hist_cache: dict[tuple[int, int], set[int]] = {}
         # 老记录没存 tmdb_id 才要现查 TMDB：每次最多认 12 部，别让打开「已下载资源」
         # 等 TMDB 等到转圈；剩下的等下轮（5 分钟巡检 / 下次打开）接着认。
         ident_left = [12]
@@ -5666,6 +5680,25 @@ class PtSubscriber(_PluginBase):
             except (TypeError, ValueError):
                 return 1e9
 
+        def _mark_landed(hit: dict, eps: list[int], all_eps: list[int]) -> dict:
+            """把「已入库的集」写进台账。
+
+            ``landed_eps`` 只增不减（入库确认过的集）；``all_eps`` 留一份这条记录
+            原本覆盖的全部集号，入库还在陆续完成时可以继续往 landed_eps 里补；
+            ``episode`` / ``episodes`` 与 landed_eps 保持一致，界面只显示真入库的集。
+            """
+            new_hit = dict(hit)
+            new_hit["landed_eps"] = eps
+            new_hit["all_eps"] = all_eps
+            if len(eps) == 1:
+                new_hit["episode"] = eps[0]
+                new_hit["episodes"] = []
+            else:
+                new_hit["episode"] = None
+                new_hit["episodes"] = eps
+            new_hit["pack"] = len(eps) > 1
+            return new_hit
+
         grace = float(getattr(self, "HIT_LAND_GRACE_HOURS", 24) or 24)
         kept: list[dict] = []
         changed = 0
@@ -5687,16 +5720,33 @@ class PtSubscriber(_PluginBase):
             settled = _age_hours(hit) >= grace
             kind = str(hit.get("kind") or sub.get("kind") or "series")
             if kind == "movie":
+                # 已确认入库过的电影：永久保留（删了也不重下）
+                if hit.get("landed"):
+                    kept.append(hit)
+                    continue
                 title = str(hit.get("show") or sub.get("meta_title") or sub.get("name") or "")
                 try:
                     in_lib = meta_library_movie(tid, title, "")
                 except Exception:  # noqa: BLE001
                     in_lib = None
+                if not in_lib:
+                    # 媒体库同步有延迟 / 看完删了：转移历史里有过也算入库过
+                    try:
+                        in_lib = True if (meta_movie_transfer(tid) or {}) else in_lib
+                    except Exception:  # noqa: BLE001
+                        pass
+                if in_lib is True:
+                    new_hit = dict(hit)
+                    new_hit["landed"] = True
+                    kept.append(new_hit)
+                    changed += 1
+                    continue
                 if in_lib is False and settled:
                     changed += 1
                     continue
                 kept.append(hit)
                 continue
+            stayed = _ep_numbers(hit.get("landed_eps") or [])
             season_raw = hit.get("season")
             if season_raw in (None, ""):
                 season_raw = sub.get("season")
@@ -5715,32 +5765,38 @@ class PtSubscriber(_PluginBase):
             if lib is None:
                 kept.append(hit)
                 continue
-            eps = self._hit_eps(hit)
-            if eps:
-                still = sorted(set(eps) & lib)
-                if not still:
-                    if settled:
+            if ck not in hist_cache:
+                try:
+                    hist_cache[ck] = {int(x) for x in (meta_transferred_eps(tid, season) or [])
+                                      if int(x) > 0}
+                except Exception:  # noqa: BLE001 - 读不到转移历史就只认媒体库
+                    hist_cache[ck] = set()
+            # 入库证据 = 媒体库现存集 ∪ 转移历史（转移成功就进过库，看完删了历史仍在）
+            seen = lib | hist_cache[ck]
+            # 这条记录原本覆盖的全部集号（已缩过的记录从 all_eps 拿原范围）
+            eps_all = _ep_numbers(hit.get("all_eps") or []) or self._hit_eps(hit)
+            if eps_all:
+                in_lib = sorted(set(eps_all) & seen)
+                if in_lib:
+                    landed = sorted(set(stayed) | set(in_lib))
+                    if not stayed or landed != stayed:
+                        # 有新的集确认入库 → 记进 landed_eps（只增不减），记录永久保留
+                        kept.append(_mark_landed(hit, landed, eps_all))
                         changed += 1
-                        continue
+                    else:
+                        kept.append(hit)
+                    continue
+                if stayed:
+                    # 之前入库过、现在库里没有了（看完删了）：照样算已下载，永久保留
                     kept.append(hit)
                     continue
-                if len(still) < len(eps):
-                    # 部分集已删：记录按媒体库现存集数收缩，不再显示已删掉的集
-                    new_hit = dict(hit)
-                    if len(still) == 1:
-                        new_hit["episode"] = still[0]
-                        new_hit["episodes"] = []
-                    else:
-                        new_hit["episode"] = None
-                        new_hit["episodes"] = still
-                    new_hit["pack"] = len(still) > 1
-                    new_hit["lib_trimmed"] = True
-                    kept.append(new_hit)
+                if settled:
+                    # 过了宽限期、库里一集都没有，也从没确认入库 → 没下完 / 被删，清掉
                     changed += 1
                     continue
                 kept.append(hit)
                 continue
-            # 老台账没记集号：宽限期后清掉（无法确认入库的旧记录最容易误判）
+            # 老台账没记集号：无法判定是否入库，宽限期后清掉
             if settled:
                 changed += 1
                 continue
@@ -5751,7 +5807,7 @@ class PtSubscriber(_PluginBase):
             except Exception as exc:  # noqa: BLE001 - 写不回就下轮再清
                 logger.info(f"[{self.plugin_name}] 已下载记录清理写回失败：{type(exc).__name__}: {exc}")
                 return 0
-            logger.info(f"[{self.plugin_name}] 已下载记录自动清理 {changed} 条（以媒体库入库数据为准）")
+            logger.info(f"[{self.plugin_name}] 已下载记录核对 {changed} 条（以媒体库入库数据为准）")
         return changed
 
     def _lane_rows(self, name: str, rows: list) -> list:
@@ -5883,22 +5939,11 @@ class PtSubscriber(_PluginBase):
             if tag not in done:
                 self._fill_cast(rows, name)
                 done.append(tag)
-        # 其他栏也带一句：同片 6 条可能分成两栏（1080p·H.265 5 条 + H.264 1 条），
-        # 开着一栏时提醒「另一栏还有几条」，用户不会以为站点那 6 条被读丢了。
-        sib_parts = []
-        for i, other in enumerate(lanes, 1):
-            if i - 1 == lane_idx:
-                continue
-            cnt = len(other.get("rows") or [])
-            piece = f"{other.get('label') or ''}×{cnt}"
-            done_short = str(other.get("done_short") or "")
-            if done_short:
-                piece += f"（{done_short}）"
-            sib_parts.append(piece)
-        siblings = ("其他栏 " + "｜".join(sib_parts)) if sib_parts else ""
+        # 栏内只列这一栏的种子，不再挂「其他栏 ××条」：回「返回」换栏就行，
+        # 栏头越干净越好看
         text = remote_ui.render_lane_view(
             name, lane, offset=0, page_size=max(1, len(rows)),
-            hint=pending.get("hint") or {}, siblings=siblings)
+            hint=pending.get("hint") or {})
         if qq:
             text += ("\n回序号下这一条；多条回「1-3」\n"
                      "回「全」整栏全部下\n"
