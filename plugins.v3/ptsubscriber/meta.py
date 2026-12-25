@@ -987,6 +987,10 @@ def _history_eps(model_name: str, tmdb_id: int, season: int | None = None) -> li
     for row in rows or []:
         if str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
             continue
+        # 整理失败的行不算入库（TransferHistory.status=False）：文件没进媒体库，
+        # 不能因为「曾经试过整理」就把这集当成下过——跟 transfer_files 同一口径
+        if getattr(row, "status", True) is False:
+            continue
         # seasons 形如 "S01"/"S1"；去掉 S 再按整数比，避免 "01" != "1" 把整季过滤掉
         s_raw = str(getattr(row, "seasons", "") or "").lower().replace("s", "").strip()
         if season:

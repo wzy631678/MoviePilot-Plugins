@@ -45,6 +45,8 @@ from .meta import library_eps_checked as meta_library_eps_checked
 from .meta import library_movie as meta_library_movie
 from .meta import library_info as meta_library_info
 from .meta import transferred_eps as meta_transferred_eps
+# 下载历史（DownloadHistory）在提交下载时就写入，不能当「已入库」凭据；
+# 只保留导入给仍在 patch 它的旧测试/排障脚本用，业务口径一律只认媒体库 + 转移历史。
 from .meta import downloaded_eps as meta_downloaded_eps
 from .meta import transfer_files as meta_transfer_files
 from .meta import movie_transfer_record as meta_movie_transfer
@@ -474,7 +476,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.115"
+    plugin_version = "1.10.116"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1734,9 +1736,10 @@ class PtSubscriber(_PluginBase):
             self.store.set_sub_fields(sid, library_eps=lib, lib_synced=True)
             changed = True
         hist = meta_transferred_eps(tmdb_id, season) or []
-        dl = meta_downloaded_eps(tmdb_id, season) or []
+        # 只认入库证据（媒体库现存 ∪ 成功转移历史）。DownloadHistory 在提交下载时
+        # 就由 MP / 插件写入，下载中删了任务记录也还在，不能当「下过」的凭据。
         done = {int(x) for x in (sub.get("delivered_eps") or [])}
-        add = sorted({*lib, *hist, *dl} - done)
+        add = sorted({*lib, *hist} - done)
         # v1.10.93：用户点了「清空进度」= 从起始集重新补。此时别把媒体库里旧的
         # 下过集并回台账，否则下一轮目标立刻跳回旧进度（如 289）。直到这轮新下的集
         # 已经越过 reset_until（清空前旧水位的最高集号），才恢复正常媒体库检测。
@@ -3386,11 +3389,11 @@ class PtSubscriber(_PluginBase):
                 before = sorted({int(x) for x in (sub.get("library_eps") or [])})
                 was_synced = bool(sub.get("lib_synced"))
                 new_lib = sorted(set(int(x) for x in lib) - set(before)) if was_synced else []
-                # 已删掉看过的集也要算「下到过」：转移历史 + 下载历史都记得住，
-                # 只查媒体库当前存量会把删掉的集当成缺失又下一遍。
+                # 已删掉看过的集也要算「下到过」：转移历史（真入库过）记得住，
+                # 只查媒体库当前存量会把删掉的集当成缺失又下一遍。下载历史在提交
+                # 时就写入了，下载中删掉的种子也在里面，不能当入库凭据。
                 hist = meta_transferred_eps(tmdb_id, season) or []
-                dl = meta_downloaded_eps(tmdb_id, season) or []
-                delivered = sorted({*lib, *hist, *dl})
+                delivered = sorted({*lib, *hist})
                 # v1.10.93：用户点了「清空进度」= 从起始集重新补。此时别把媒体库里
                 # 旧的下过集并回台账，否则下一轮目标立刻跳回旧进度（如 289）。
                 # 直到这轮新下的集已经越过 reset_until（清空前旧水位的最高集号），
@@ -3725,17 +3728,12 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:
             logger.warning(f"[{self.plugin_name}] 转移历史读取失败：{type(exc).__name__}: {exc}")
             hist = []
-        try:
-            dl = meta_downloaded_eps(int(tmdb_id), season)
-        except Exception as exc:
-            logger.warning(f"[{self.plugin_name}] 下载历史读取失败：{type(exc).__name__}: {exc}")
-            dl = []
         return {"ok": True,
                 "next_ep": air.get("next_ep"), "next_air_date": air.get("next_air_date") or "",
                 "last_ep": air.get("last_ep"), "last_air_date": air.get("last_air_date") or "",
                 "eps": air.get("eps") or [], "library_eps": lib,
-                # 下到过（含已删）的集数合计：新建订阅时按这个提示从第几集补
-                "delivered_eps": sorted({*lib, *hist, *dl})}
+                # 真入库过（含已删）的集数合计：新建订阅时按这个提示从第几集补
+                "delivered_eps": sorted({*lib, *hist})}
 
     def api_meta_refresh(self, payload: dict = Body(default={})) -> dict:
         """给所有订阅补/刷新 TMDB 海报与总集数；force=True 时连已有的也重查。
@@ -4025,12 +4023,11 @@ class PtSubscriber(_PluginBase):
             sub = self.store.upsert_sub(body)
         except Exception as exc:
             return False, f"{item['name']} 落库失败：{str(exc)[:60]}"
-        # 媒体库已入库 + 转移历史 + 下载历史里下到过（含已删）的集并进台账
+        # 媒体库已入库 + 转移历史（真入库过，含已删）的集并进台账
         if with_library and item["tmdb_id"]:
             try:
                 done = set(meta_library_eps(int(item["tmdb_id"]), item["season"]) or [])
                 done.update(meta_transferred_eps(int(item["tmdb_id"]), item["season"]) or [])
-                done.update(meta_downloaded_eps(int(item["tmdb_id"]), item["season"]) or [])
                 if done:
                     self.store.mark_delivered(str(sub.get("id") or ""), sorted(done))
             except Exception as exc:  # noqa: BLE001 - 媒体库读不到不影响导入
