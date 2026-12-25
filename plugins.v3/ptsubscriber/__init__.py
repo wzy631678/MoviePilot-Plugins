@@ -476,7 +476,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.116"
+    plugin_version = "1.10.117"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -5603,15 +5603,19 @@ class PtSubscriber(_PluginBase):
     HIT_LAND_GRACE_HOURS = 24
 
     def _reconcile_hits(self, *, force: bool = False) -> int:
-        """自动核对「已下载资源」台账：入库过的永久记住，没下完被删的自动清掉。
+        """自动核对「已下载资源」台账：入库过的永久记住，下载器里删了没下完的立刻清掉。
 
         判定规则只有一条 —— **下载完成并入库过才算已下载**：
-        - 集在媒体库里 → 记进 ``landed_eps``（此后这条记录永久保留：
+        - 集在媒体库里 / 转移历史成功过 → 记进 ``landed_eps``（此后这条记录永久保留：
           用户看完删了也还算已下载，订阅去重继续拦着，不会重复下载）；
-        - 已确认入库过（``landed_eps`` / 电影 ``landed``）的记录一律原样保留；
-        - 还没入库、且提交已过宽限期（下载器里删了 / 没下完）→ 从台账清掉；
-        - 宽限期内的提交视为还在下载，先留着；媒体库查不了（数据库不可用）、
-          认不出是哪部片、整理自检重试中的记录保持原样，宁可不删。
+        - 已确认入库过（``landed_eps`` / 电影 ``landed``）的记录一律原样保留，不看下载器；
+        - 还没入库的提交去问下载器任务状态（按台账里记的种子 hash 查）：
+          · 任务**已经不在下载器里**（下载中删了 / 清理了）→ 立刻清掉，不等宽限期，
+            清掉后不算已下、去重不再拦、下次补搜能重新下；
+          · 任务**还在下载器里**（大包下了很久也正常）→ 留着，不按 24 小时宽限误杀；
+          · **查不了**（没记 hash / 下载器连不上 / 超时）→ 照旧按 24 小时宽限期兜底：
+            宽限期内先留，过宽限期且没入库才清；
+        - 媒体库查不了（数据库不可用）、认不出是哪部片、整理自检重试中的记录保持原样，宁可不删。
         返回本次清理 / 确认入库（写入 landed 标记）的条数。
         """
         now_ts = time.time()
@@ -5696,9 +5700,61 @@ class PtSubscriber(_PluginBase):
             new_hit["pack"] = len(eps) > 1
             return new_hit
 
+        # 下载器任务状态探测：没入库的提交去问下载器「这条种子还在不在」。
+        # 全流程只查一次（全部已配置下载器一次拿回），按需触发：没有待核对的记录就不连下载器。
+        probe: dict[str, Any] = {"done": False, "sets": {}}
+
+        def _probe_all() -> None:
+            if probe["done"]:
+                return
+            probe["done"] = True
+            fn = getattr(self.bridge, "task_hashes", None)
+            if not callable(fn):
+                return
+            try:
+                res = fn()
+            except Exception as exc:  # noqa: BLE001 - 下载器查不了就当未知，照旧走宽限期
+                logger.info(f"[{self.plugin_name}] 已下载台账查询下载器任务跳过："
+                            f"{type(exc).__name__}: {exc}")
+                return
+            if isinstance(res, dict):
+                # hash 统一小写比对（下载器可能原样回大写）；None 保持 None＝查不了
+                norm: dict[str, Any] = {}
+                for key, val in res.items():
+                    if val is None:
+                        norm[str(key)] = None
+                    else:
+                        try:
+                            norm[str(key)] = {str(x).strip().lower() for x in val
+                                              if str(x).strip()}
+                        except TypeError:
+                            norm[str(key)] = None
+                probe["sets"] = norm
+
+        def _task_present(hit: dict) -> Optional[bool]:
+            """提交的种子还在下载器里吗？True=在 / False=已被删 / None=查不了。"""
+            h = str(hit.get("hash") or "").strip().lower()
+            if not h:
+                return None
+            _probe_all()
+            sets = probe["sets"] or {}
+            name = str(hit.get("downloader") or "").strip()
+            if name:
+                got = sets.get(name)
+                if got is None:
+                    return None
+                return h in got
+            # 老记录没记下载器名：任一已配置下载器里有就算在；全查不了才算查不了
+            known = [v for v in sets.values() if v is not None]
+            if not known:
+                return None
+            return any(h in v for v in known)
+
         grace = float(getattr(self, "HIT_LAND_GRACE_HOURS", 24) or 24)
         kept: list[dict] = []
         changed = 0
+        gone_pruned = 0
+        old_pruned = 0
         for hit in hits:
             if not isinstance(hit, dict):
                 continue
@@ -5738,9 +5794,17 @@ class PtSubscriber(_PluginBase):
                     kept.append(new_hit)
                     changed += 1
                     continue
-                if in_lib is False and settled:
-                    changed += 1
-                    continue
+                if in_lib is False:
+                    # 库里没有、转移历史也没有 → 问下载器：任务已删就立刻清，不占宽限期
+                    present = _task_present(hit)
+                    if present is False:
+                        changed += 1
+                        gone_pruned += 1
+                        continue
+                    if present is not True and settled:
+                        changed += 1
+                        old_pruned += 1
+                        continue
                 kept.append(hit)
                 continue
             stayed = _ep_numbers(hit.get("landed_eps") or [])
@@ -5787,15 +5851,23 @@ class PtSubscriber(_PluginBase):
                     # 之前入库过、现在库里没有了（看完删了）：照样算已下载，永久保留
                     kept.append(hit)
                     continue
-                if settled:
-                    # 过了宽限期、库里一集都没有，也从没确认入库 → 没下完 / 被删，清掉
+                # 从没确认入库 → 问下载器任务还在不在：
+                # 删了立即清、还在就留着（大包可能下很久）、查不了才按宽限期兜底
+                present = _task_present(hit)
+                if present is False:
                     changed += 1
+                    gone_pruned += 1
+                    continue
+                if present is not True and settled:
+                    changed += 1
+                    old_pruned += 1
                     continue
                 kept.append(hit)
                 continue
             # 老台账没记集号：无法判定是否入库，宽限期后清掉
             if settled:
                 changed += 1
+                old_pruned += 1
                 continue
             kept.append(hit)
         if changed:
@@ -5804,7 +5876,8 @@ class PtSubscriber(_PluginBase):
             except Exception as exc:  # noqa: BLE001 - 写不回就下轮再清
                 logger.info(f"[{self.plugin_name}] 已下载记录清理写回失败：{type(exc).__name__}: {exc}")
                 return 0
-            logger.info(f"[{self.plugin_name}] 已下载记录核对 {changed} 条（以媒体库入库数据为准）")
+            logger.info(f"[{self.plugin_name}] 已下载记录核对 {changed} 条"
+                        f"（入库确认 / 下载器已删任务 {gone_pruned} 条 / 过宽限未入库 {old_pruned} 条）")
         return changed
 
     def _lane_rows(self, name: str, rows: list) -> list:

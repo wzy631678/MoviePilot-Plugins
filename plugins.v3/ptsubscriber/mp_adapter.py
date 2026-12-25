@@ -270,6 +270,76 @@ class MPBridge:
         return {"ok": not inactive, "message": "连接正常" if not inactive else "下载器未连接",
                 "version": version}
 
+    def task_hashes(self, names=None) -> dict[str, set[str] | None]:
+        """查各下载器当前任务里的种子 hash（小写），供台账判断提交的种子还在不在。
+
+        返回 ``{下载器名: {hash, ...} | None}``；``None`` 表示这个下载器查不了
+        （没配置 / 连不上 / 接口报错 / 超时）——调用方不能把「查不到」当成「任务被删了」。
+        不传 ``names`` 就查全部已配置下载器。
+        """
+        from app.sdk.services import DownloaderHelper
+
+        helper = DownloaderHelper()
+        configs = helper.get_configs() or {}
+        wanted = [str(n) for n in (names or []) if str(n)]
+        if not wanted:
+            wanted = list(configs.keys())
+        out: dict[str, set[str] | None] = {}
+        for name in wanted:
+            if name not in configs:
+                out[name] = None
+                continue
+            inst = None
+            try:
+                service = helper.get_service(name=name)
+                inst = getattr(service, "instance", None) if service else None
+            except Exception as exc:  # noqa: BLE001 - 实例取不到按查不了算
+                self._log("debug", f"读取下载器「{name}」失败：{type(exc).__name__}: {exc}")
+            out[name] = self._task_hashes_of(inst) if inst is not None else None
+        return out
+
+    def _task_hashes_of(self, inst) -> set[str] | None:
+        """一个下载器实例当前全部任务（下载中 / 做种 / 等待整理）的种子 hash 集合。
+
+        读不到返回 ``None``（≠ 空集合：空集合是连上了但一个任务都没有，说明任务确实被删了）。
+        兼容 v3 返回 ``(torrents, error)`` 的形态与直接返回列表的老接口；qB 任务字段叫
+        ``hash``，Transmission 是 ``hashString``。
+        """
+        if inst is None or not hasattr(inst, "get_torrents"):
+            return None
+        try:
+            raw = self._run_with_timeout(inst.get_torrents, 8.0, "查询下载器任务")
+        except Exception:  # noqa: BLE001 - 网络失败 / 超时都按查不了算
+            return None
+        error = None
+        if isinstance(raw, tuple) and len(raw) == 2:
+            raw, error = raw
+        if error or raw is None:
+            return None
+        try:
+            rows = list(raw)
+        except TypeError:
+            return None
+        out: set[str] = set()
+        for row in rows:
+            h = ""
+            if isinstance(row, dict):
+                for field in ("hash", "hashString", "info_hash", "infohash"):
+                    val = row.get(field)
+                    if isinstance(val, str) and val.strip():
+                        h = val
+                        break
+            else:
+                for field in ("hash", "hashString", "info_hash", "infohash"):
+                    val = getattr(row, field, "")
+                    if isinstance(val, str) and val.strip():
+                        h = val
+                        break
+            h = str(h).strip().lower()
+            if h:
+                out.add(h)
+        return out
+
     # ---------------------------------------------------------------- 异步桥
     def _run_with_timeout(self, func, timeout: float, label: str):
         """跑一个可能永不返回的同步调用，超时抛 TimeoutError。
