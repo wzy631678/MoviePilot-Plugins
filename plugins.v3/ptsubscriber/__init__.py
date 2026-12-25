@@ -461,7 +461,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.110"
+    plugin_version = "1.10.111"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -5545,22 +5545,16 @@ class PtSubscriber(_PluginBase):
         pending["lane"] = lane_idx
         lane = lanes[lane_idx] or {}
         rows = list(lane.get("rows") or [])
-        size = max(1, int(remote_ui.page_limit()))
-        offset = max(0, int(pending.get("lane_offset") or 0))
-        if rows and offset >= len(rows):
-            offset = max(0, (len(rows) - 1) // size * size)
-        pending["lane_offset"] = offset
-        first = offset + 1
-        last = min(len(rows), offset + size)
+        pending["lane_offset"] = 0
         if qq and rows:
-            # 主演只补这一页的；同一栏同一页只查一次（翻回来不重复打 TMDB）
+            # 一栏一次列全（不再分页）：主演整栏一次补齐，同栏只查一次 TMDB
             done = pending.setdefault("cast_pages", [])
-            tag = [lane_idx, offset, size]
+            tag = [lane_idx, "all", len(rows)]
             if tag not in done:
-                self._fill_cast(rows[offset:offset + size], name)
+                self._fill_cast(rows, name)
                 done.append(tag)
         text = remote_ui.render_lane_view(
-            name, lane, offset=offset, page_size=size,
+            name, lane, offset=0, page_size=max(1, len(rows)),
             hint=pending.get("hint") or {})
         if qq:
             text += ("\n回序号下这一条；多条回「1-3」\n"
@@ -5570,7 +5564,8 @@ class PtSubscriber(_PluginBase):
             text += ("\n回序号下这一条（多条回「1-3」）；"
                      "回「全」整栏下；回「返回」换栏。")
         buttons = remote_ui.buttons_for_resources(
-            first, last, len(rows), page_size=size, plugin_id=plugin_id)
+            1, len(rows), len(rows), page_size=max(1, len(rows)),
+            plugin_id=plugin_id)
         buttons = buttons[:6] + [[
             remote_ui.push_button(plugin_id, "整栏全下", "全"),
             remote_ui.push_button(plugin_id, "返回换栏", "返回")]]
@@ -5687,7 +5682,7 @@ class PtSubscriber(_PluginBase):
 
     def _dl_lane_page(self, pending: Dict[str, Any], key: str = "", *,
                       delta: int = 1, page: Optional[int] = None) -> str:
-        """分栏页翻页：栏菜单下先提示回栏号；栏内按 ``lane_offset`` 翻。"""
+        """分栏页翻页兜底：栏内已一次列全，不再分页；菜单态仍提示先回栏号。"""
         lanes = list(pending.get("lanes") or [])
         lane_idx = pending.get("lane")
         try:
@@ -5695,24 +5690,12 @@ class PtSubscriber(_PluginBase):
         except (TypeError, ValueError):
             lane_idx = None
         if lane_idx is None or not (0 <= lane_idx < len(lanes)):
-            return "先回栏号开一栏（如「1」），再翻页看后面的种子。"
+            return "先回栏号开一栏（如「1」）。"
         lane_rows = list((lanes[lane_idx] or {}).get("rows") or [])
-        total = len(lane_rows)
-        size = max(1, int(remote_ui.page_limit()))
-        if total <= size:
-            return self._dl_lane_text(pending, key) + "\n（这一栏就这些了，没有下一页）"
-        offset = max(0, int(pending.get("lane_offset") or 0))
-        if page is not None:
-            new_off = max(0, (int(page) - 1) * size)
-        else:
-            new_off = offset + int(delta) * size
-        if new_off < 0:
-            return "已经在第一页了。"
-        if new_off >= total:
-            return (f"没有更多了，这一栏一共 {total} 条，已经在最后一页。\n"
-                    "回「上一页」往回翻，或直接回序号下。")
-        pending["lane_offset"] = new_off
-        return self._dl_lane_text(pending, key)
+        if not lane_rows:
+            return "这一栏没有种子。回「返回」换一栏。"
+        return (f"这一栏 {len(lane_rows)} 条已经全部列出来了，不用翻页；"
+                "直接回序号下，或回「返回」换栏。")
 
     def remote_dl_pick(self, addr: str, key: str = "") -> str:
         """用户回了序号：把对应资源提交到 MP 默认下载器。"""

@@ -2022,25 +2022,75 @@ def lane_order(rows: Iterable[dict]) -> list[dict]:
 # 标出来（「缺第3集」），不缺就不写。
 _LANE_RES_ORDER = {"4K": 0, "1080p": 1, "720p": 2, "其它规格": 3}
 _LANE_CODEC_ORDER = {"H.265": 0, "H.264": 1, "其它编码": 2}
+# 集数后缀：集 / 话 / 話（日漫）/ 期（综艺）
+_EP_SUF = r"[集话話期]"
+_EP_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+                 "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_EP_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+_EP_CN = "零〇一二两三四五六七八九十百千"
+# 集号既可能是阿拉伯数字（22 / 022），也可能是中文数字（二十二 / 一百零三）
+_EP_NUM = r"(?:\d{1,4}|[" + _EP_CN + r"]{1,6})"
 _EP_TITLE_PATTERNS = (
-    re.compile(r"[sS]\d{1,2}[eE](\d{1,3})"),
-    re.compile(r"第\s*(\d{1,4})\s*[集话話]"),
-    re.compile(r"(?<![A-Za-z])[eE][pP]?(\d{1,3})(?!\d)"),
+    re.compile(r"(?<![A-Za-z])[sS]\d{1,2}[eE](\d{1,4})(?!\d)"),
+    re.compile(r"第\s*(" + _EP_NUM + r")\s*" + _EP_SUF),
+    re.compile(r"(?<![A-Za-z])[eE][pP]?[._-]?(\d{1,3})(?:v\d+)?(?![\dA-Za-z])"),
+    # 裸「22集 / 22话 / 22期」（没有「第」也不是范围）：放最后，别抢「全24集」这类包
+    re.compile(r"(?<![\dA-Za-z])(\d{1,3})\s*" + _EP_SUF),
 )
-# 标题里的「覆盖一段集数」写法：全24集 / 第1-24集 / 01-24集 / 更新至24集 / E01-E24。
+# 标题里的「覆盖一段集数」写法：全24集 / 第1-24集 / 01-24集 / E01-E24 / S01 2023 1-50。
+# 端点必须停在词边界（后面不能跟字母/数字）：E05-480p、E05-720p 里的 480/720 是
+# 清晰度不是集号，以前会被当成「5-480 集」，栏头范围、缺集和排序全跟着错。
 _EP_RANGE_PATTERNS = (
-    re.compile(r"[sS]\d{1,2}[eE](\d{1,3})\s*[-~～—–至到]\s*(?:[sS]\d{1,2})?[eE]?(\d{1,3})(?!\d)"),
-    re.compile(r"[eE][pP]?(\d{1,3})\s*[-~～—–至到]\s*[eE]?[pP]?(\d{1,3})(?!\d)"),
-    re.compile(r"第\s*(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*[集话話]"),
-    re.compile(r"(?<![\dA-Za-z])(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*[集话話]"),
+    re.compile(r"(?<![A-Za-z])[sS]\d{1,2}[eE](\d{1,3})(?:v\d+)?\s*[-~～—–至到]\s*"
+               r"(?:[sS]\d{1,2})?[eE]?(\d{1,3})(?:v\d+)?(?![\dA-Za-z])"),
+    re.compile(r"(?<![A-Za-z])[eE][pP]?[._-]?(\d{1,3})(?:v\d+)?\s*[-~～—–至到]\s*"
+               r"(?:[eE][pP]?[._-]?)?(\d{1,3})(?:v\d+)?(?![\dA-Za-z])"),
+    # 第22集-第24集 / 第01話-第24話
+    re.compile(r"第\s*(\d{1,3})\s*" + _EP_SUF + r"\s*[-~～—–至到]\s*第?\s*(\d{1,3})\s*" + _EP_SUF),
+    # 第1-24集 / 1-24集 / 1-24全集 / 1-24话
+    re.compile(r"第?\s*(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*(?:" + _EP_SUF + r"|全(?:集|季)?)"),
     re.compile(r"[\[【（(]\s*(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*[\]】）)]"),
+    # 裸数字区间（站点分季打包常写 S01 2023 1-50 / 51-100）：前后必须停在词边界，
+    # 且避开 5.1-7.1 这种点分小数（前一位是「数字.」就不算）。
+    re.compile(r"(?<![\dA-Za-z])(?<!\d\.)(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})(?![\dA-Za-z])"),
 )
-_EP_PROGRESS_RE = re.compile(r"(?:更新|更)\s*(?:至|到|出)?\s*第?\s*(\d{1,4})\s*[集话話]")
-_EP_FULL_RE = re.compile(r"[全共]\s*(\d{1,4})\s*[集话話]")
+_EP_PROGRESS_RE = re.compile(r"(?:更新|更)\s*(?:至|到|出)?\s*第?\s*(" + _EP_NUM + r")\s*" + _EP_SUF)
+_EP_PROGRESS_BARE_RE = re.compile(r"(?:更新|更)\s*(?:至|到)\s*第?\s*(\d{1,4})(?![\dA-Za-z])")
+_EP_FULL_RE = re.compile(r"[全共]\s*(?:有\s*|计\s*)?(" + _EP_NUM + r")\s*" + _EP_SUF)
+# 24集全 / 24话全集（数字在前、全在后）
+_EP_FULL_SUFFIX_RE = re.compile(r"(?<![\dA-Za-z])(\d{1,4})\s*" + _EP_SUF + r"\s*全(?:集)?")
+# 裸季号后跟的集号：末尾不能接字母数字，S01 2020 720p / 10bit / 4K 里的 720/10/4
+# 是清晰度和位深，不是第 720 / 10 / 4 集（以前会凭空多出「第720集」，栏头集数全乱）。
 _EP_LOOSE_AFTER_SEASON = re.compile(
     r"\bs\d{1,2}\b(?!\s*[eE]\d)(?:\s*[.\-_ ]\s*(?:19|20)\d{2})?"
-    r"\s*[.\-_ ]\s*(0*\d{1,3})(?!\d)", re.I)
-_EP_BRACKET_NUM = re.compile(r"[\[【]\s*(0*\d{1,3})\s*[\]】]")
+    r"\s*[.\-_ ]\s*(0*\d{1,3})(?:v\d+)?(?![\dA-Za-z])", re.I)
+_EP_BRACKET_NUM = re.compile(r"[\[【（(]\s*(0*\d{1,3})\s*[\]】）)]")
+# 标题只写「全集 / 整季 / Complete / S01」但没写集数：当「全集」标注（不参与覆盖集数范围）
+_EP_PACK_HINT_RE = re.compile(
+    r"全集|全季|整季|合集|complete|boxset|box[\s._-]*set|"
+    r"\bseason\s*\d{1,2}\b|\bs\d{1,2}\b(?![eE]\d)", re.I)
+
+
+def _ep_num(raw: str) -> int | None:
+    """集号文本转整数：``22`` / ``022`` / ``二十二`` / ``一百零三``；读不出返回 None。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    total = cur = 0
+    seen = False
+    for ch in text:
+        if ch in _EP_CN_DIGITS:
+            cur = _EP_CN_DIGITS[ch]
+            seen = True
+        elif ch in _EP_CN_UNITS:
+            total += (cur or 1) * _EP_CN_UNITS[ch]
+            cur = 0
+            seen = True
+        else:
+            return None
+    return total + cur if seen else None
 
 
 def _valid_span(lo: int, hi: int) -> tuple[int, int] | None:
@@ -2064,54 +2114,44 @@ def _title_ep_span(title: str) -> tuple[int, int] | None:
         if not m:
             continue
         try:
-            a, b = int(m.group(1)), int(m.group(2))
+            a, b = _ep_num(m.group(1)), _ep_num(m.group(2))
         except (TypeError, ValueError, IndexError):
             continue
-        span = _valid_span(min(a, b), max(a, b)) if a != b else None
-        if span and a <= b:
-            return span
-    m = _EP_PROGRESS_RE.search(text)
-    if m:
-        try:
-            hi = int(m.group(1))
-        except (TypeError, ValueError):
-            hi = 0
-        span = _valid_span(1, hi)
+        if a is None or b is None or a == b:
+            continue
+        span = _valid_span(min(a, b), max(a, b))
         if span:
             return span
-    m = _EP_FULL_RE.search(text)
-    if m:
-        try:
-            hi = int(m.group(1))
-        except (TypeError, ValueError):
-            hi = 0
-        span = _valid_span(1, hi)
-        if span:
-            return span
-    for pat in _EP_TITLE_PATTERNS:
+    for pat in (_EP_PROGRESS_RE, _EP_PROGRESS_BARE_RE, _EP_FULL_RE,
+                _EP_FULL_SUFFIX_RE):
         m = pat.search(text)
         if not m:
             continue
-        try:
-            n = int(m.group(1))
-        except (TypeError, ValueError):
+        hi = _ep_num(m.group(1)) or 0
+        span = _valid_span(1, hi)
+        if span:
+            return span
+    for idx, pat in enumerate(_EP_TITLE_PATTERNS):
+        m = pat.search(text)
+        if not m:
             continue
+        raw = m.group(1)
+        n = _ep_num(raw)
+        if n is None:
+            continue
+        if idx == 0 and len(raw) == 4 and 1900 <= n <= 2099:
+            # S01E2026：年份粘在集号后面（实际第 26 集 + 2026 年）
+            n = n % 100
         if 1 <= n <= 999:
             return n, n
     m = _EP_LOOSE_AFTER_SEASON.search(text)
     if m:
-        try:
-            n = int(m.group(1))
-        except (TypeError, ValueError):
-            n = 0
+        n = _ep_num(m.group(1)) or 0
         if 1 <= n <= 999:
             return n, n
     m = _EP_BRACKET_NUM.search(text)
     if m:
-        try:
-            n = int(m.group(1))
-        except (TypeError, ValueError):
-            n = 0
+        n = _ep_num(m.group(1)) or 0
         if 1 <= n <= 999:
             return n, n
     return None
@@ -2120,17 +2160,15 @@ def _title_ep_span(title: str) -> tuple[int, int] | None:
 def row_ep_span(r: dict) -> tuple[int, int] | None:
     """这一条覆盖的集数范围：单集 ``(22, 22)``，整季包 ``(1, 24)``，认不出 None。
 
-    结构化字段优先：``episode`` 是单集；``episodes`` 是覆盖的集数（整季包 /
-    合集由 filter_candidates 按标题算好放进来），再退回标题解析。
+    标题里明写的范围最可信：filter_candidates 给的 ``episode`` 只认单集写法，
+    「更新至第24集」「E01-E24」会被它认成第 24 / 第 1 集，所以先看完整标题
+    （包 / 区间 / 更新进度 / 单集都认），标题读不出再看结构化 ``episodes``
+    （filter_candidates 算好的整季覆盖）和 ``episode``。
     """
-    ep = r.get("episode")
-    if ep not in (None, ""):
-        try:
-            n = int(ep)
-        except (TypeError, ValueError):
-            n = 0
-        if 1 <= n <= 999:
-            return n, n
+    title = str(r.get("title") or r.get("display_title") or "")
+    span = _title_ep_span(title)
+    if span is not None:
+        return span
     eps = r.get("episodes")
     if isinstance(eps, (list, tuple, set)):
         nums: list[int] = []
@@ -2143,14 +2181,30 @@ def row_ep_span(r: dict) -> tuple[int, int] | None:
                 nums.append(n)
         if nums:
             return min(nums), max(nums)
-    return _title_ep_span(str(r.get("title") or r.get("display_title") or ""))
+    ep = r.get("episode")
+    if ep not in (None, ""):
+        try:
+            n = int(ep)
+        except (TypeError, ValueError):
+            n = 0
+        if 1 <= n <= 999:
+            return n, n
+    return None
+
+
+def _ep_is_unknown_pack(r: dict) -> bool:
+    """标题只写「全集 / 整季 / Complete / S01」没写集数：标成「全集」。"""
+    if row_ep_span(r) is not None:
+        return False
+    title = str(r.get("title") or r.get("display_title") or "")
+    return bool(title and _EP_PACK_HINT_RE.search(title))
 
 
 def row_ep_label(r: dict) -> str:
-    """列表 / 回执里给这一条标的集数：``第22集`` / ``全24集`` / ``13-24集``。"""
+    """列表 / 回执里给这一条标的集数：``第22集`` / ``全24集`` / ``13-24集`` / ``全集``。"""
     span = row_ep_span(r)
     if not span:
-        return ""
+        return "全集" if _ep_is_unknown_pack(r) else ""
     lo, hi = span
     if lo == hi:
         return f"第{lo}集"
@@ -2160,8 +2214,8 @@ def row_ep_label(r: dict) -> str:
 def row_ep_num(r: dict) -> int | None:
     """这一条是第几集：单集返回集号，整季包 / 认不出返回 None。
 
-    优先用 filter_candidates 给的结构化 ``episode``，再退回标题里的
-    S01E05 / 第5集 / EP05 / 裸集号；整季包（全24集 / 1-24集）不当成单集。
+    标题里的完整集数优先（S01E05 / 第5集 / EP05 / 裸集号 / 22集），
+    再看结构化 ``episodes`` / ``episode``；整季包（全24集 / 1-24集）不当成单集。
     """
     span = row_ep_span(r)
     if span and span[0] == span[1]:
@@ -2226,12 +2280,15 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
     for key in keys:
         numbered: dict[int, dict] = {}
         packs: list[tuple[int, int, dict]] = []
+        unknown_packs: list[dict] = []
         rest: list[dict] = []
         covered: set[int] = set()
         for r in buckets[key]:
             span = row_ep_span(r)
             if span is None:
-                rest.append(r)
+                # 只写「全集 / 整季 / S01 / Complete」没写集数的包：排在整季包后、
+                # 认不出的电影 / 无集号资源前，标「全集」，不参与覆盖集数范围。
+                (unknown_packs if _ep_is_unknown_pack(r) else rest).append(r)
                 continue
             lo, hi = span
             covered.update(range(lo, hi + 1))
@@ -2248,7 +2305,7 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
             "key": key,
             "label": f"{key[0]}·{key[1]}",
             "rows": ([numbered[e] for e in sorted(numbered, reverse=True)]
-                     + pack_rows + rest),
+                     + pack_rows + unknown_packs + rest),
             "eps": eps,
             "range": _ep_range_text(eps),
             "missing": _ep_missing_text(eps),
