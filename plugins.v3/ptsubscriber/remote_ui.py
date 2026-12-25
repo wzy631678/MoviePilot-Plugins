@@ -1306,15 +1306,8 @@ def row_year(r: dict) -> str:
 
 
 def row_episode_text(r: dict) -> str:
-    """「第5集」/「全35集」：单集优先，其次是标题里的合集包写法。"""
-    ep = r.get("episode")
-    if ep:
-        try:
-            return f"第{int(ep)}集"
-        except (TypeError, ValueError):
-            pass
-    m = _EP_PACK_RE.search(str(r.get("title") or ""))
-    return f"全{m.group(1)}集" if m else ""
+    """「第5集」/「全35集」/「13-24集」：单集优先，其次读结构化覆盖集数和标题的包写法。"""
+    return row_ep_label(r)
 
 
 def row_subs(r: dict) -> str:
@@ -1880,19 +1873,23 @@ def _qq_detail_text(r: dict, *, width: int = _QQ_META_W,
 
 
 def _qq_title_line(idx: int, r: dict, *, width: int = _QQ_LINE_W,
-                   tag: str = "") -> str:
-    """一条资源的标题行：``序号｜片名``，整行卡在 ``width`` 以内。
+                   tag: str = "", lead: str = "") -> str:
+    """一条资源的标题行：``序号｜[集数]｜片名``，整行卡在 ``width`` 以内。
 
-    三行制之后标题不用再和主演挤一行，能吃掉整行 35 宽（约 17 个汉字），
+    三行制之后标题不用再和主演挤一行，能吃掉整行 35 宽（约 16 个汉字），
     以前只能放 32 宽、长片名一路省略到认不出。
 
     ``tag`` 只在「一屏里混着动漫/剧集/电影」时才给：``1｜【动漫】凡人修仙传…``。
     同类只有一种时标签提到列表头，不占每条的标题宽度。
+    ``lead`` 是分栏页里这一条的集数标签（``第22集`` / ``全24集``）：必须放在
+    标题前，标题再长也不能把「这是哪一集」截掉。
     """
     raw = str(r.get("display_title") or r.get("title") or "").strip()
     num = f"{idx}｜"
     prefix = f"【{tag}】" if tag else ""
-    return f"{num}{prefix}{_fit_width(raw, head_w=width - _dw(num) - _dw(prefix), tail_w=0)}"
+    mid = f"{lead}｜" if lead else ""
+    head = f"{num}{prefix}{mid}"
+    return f"{head}{_fit_width(raw, head_w=max(6, width - _dw(head)), tail_w=0)}"
 
 
 def _pack_qq(items: list[tuple[int, str]], width: int = _QQ_META_W,
@@ -2030,41 +2027,145 @@ _EP_TITLE_PATTERNS = (
     re.compile(r"第\s*(\d{1,4})\s*[集话話]"),
     re.compile(r"(?<![A-Za-z])[eE][pP]?(\d{1,3})(?!\d)"),
 )
+# 标题里的「覆盖一段集数」写法：全24集 / 第1-24集 / 01-24集 / 更新至24集 / E01-E24。
+_EP_RANGE_PATTERNS = (
+    re.compile(r"[sS]\d{1,2}[eE](\d{1,3})\s*[-~～—–至到]\s*(?:[sS]\d{1,2})?[eE]?(\d{1,3})(?!\d)"),
+    re.compile(r"[eE][pP]?(\d{1,3})\s*[-~～—–至到]\s*[eE]?[pP]?(\d{1,3})(?!\d)"),
+    re.compile(r"第\s*(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*[集话話]"),
+    re.compile(r"(?<![\dA-Za-z])(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*[集话話]"),
+    re.compile(r"[\[【（(]\s*(\d{1,3})\s*[-~～—–至到]\s*(\d{1,3})\s*[\]】）)]"),
+)
+_EP_PROGRESS_RE = re.compile(r"(?:更新|更)\s*(?:至|到|出)?\s*第?\s*(\d{1,4})\s*[集话話]")
+_EP_FULL_RE = re.compile(r"[全共]\s*(\d{1,4})\s*[集话話]")
+_EP_LOOSE_AFTER_SEASON = re.compile(
+    r"\bs\d{1,2}\b(?!\s*[eE]\d)(?:\s*[.\-_ ]\s*(?:19|20)\d{2})?"
+    r"\s*[.\-_ ]\s*(0*\d{1,3})(?!\d)", re.I)
+_EP_BRACKET_NUM = re.compile(r"[\[【]\s*(0*\d{1,3})\s*[\]】]")
 
 
-def row_ep_num(r: dict) -> int | None:
-    """这一条是第几集：结构化 ``episode`` 优先，其次标题里的 S01E05 / 第5集 / EP05。
+def _valid_span(lo: int, hi: int) -> tuple[int, int] | None:
+    if 1 <= lo <= hi <= 999 and hi - lo <= 500:
+        return lo, hi
+    return None
 
-    站点搜索回来的卡片常常没带 ``episode`` 字段（标题里明明写着「第22集」），
-    不按集数排就全成了「没集号」，所以这里从标题里补出来。
+
+def _title_ep_span(title: str) -> tuple[int, int] | None:
+    """从标题里读这一条覆盖的集数范围：单集 ``(22, 22)``，整季包 ``(1, 24)``。
+
+    站点常把集数写在标题最后（``新聊斋 2026 1080p ... 全24集`` / ``更至24集``），
+    列表标题被截断时看不见，但这里读的是完整标题。包必须排在单集判定之前：
+    ``第1-24集`` 不能只认成第 24 集。
+    """
+    text = str(title or "")
+    if not text:
+        return None
+    for pat in _EP_RANGE_PATTERNS:
+        m = pat.search(text)
+        if not m:
+            continue
+        try:
+            a, b = int(m.group(1)), int(m.group(2))
+        except (TypeError, ValueError, IndexError):
+            continue
+        span = _valid_span(min(a, b), max(a, b)) if a != b else None
+        if span and a <= b:
+            return span
+    m = _EP_PROGRESS_RE.search(text)
+    if m:
+        try:
+            hi = int(m.group(1))
+        except (TypeError, ValueError):
+            hi = 0
+        span = _valid_span(1, hi)
+        if span:
+            return span
+    m = _EP_FULL_RE.search(text)
+    if m:
+        try:
+            hi = int(m.group(1))
+        except (TypeError, ValueError):
+            hi = 0
+        span = _valid_span(1, hi)
+        if span:
+            return span
+    for pat in _EP_TITLE_PATTERNS:
+        m = pat.search(text)
+        if not m:
+            continue
+        try:
+            n = int(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 999:
+            return n, n
+    m = _EP_LOOSE_AFTER_SEASON.search(text)
+    if m:
+        try:
+            n = int(m.group(1))
+        except (TypeError, ValueError):
+            n = 0
+        if 1 <= n <= 999:
+            return n, n
+    m = _EP_BRACKET_NUM.search(text)
+    if m:
+        try:
+            n = int(m.group(1))
+        except (TypeError, ValueError):
+            n = 0
+        if 1 <= n <= 999:
+            return n, n
+    return None
+
+
+def row_ep_span(r: dict) -> tuple[int, int] | None:
+    """这一条覆盖的集数范围：单集 ``(22, 22)``，整季包 ``(1, 24)``，认不出 None。
+
+    结构化字段优先：``episode`` 是单集；``episodes`` 是覆盖的集数（整季包 /
+    合集由 filter_candidates 按标题算好放进来），再退回标题解析。
     """
     ep = r.get("episode")
     if ep not in (None, ""):
         try:
             n = int(ep)
-            if n > 0:
-                return n
         except (TypeError, ValueError):
-            pass
-    eps = list(r.get("episodes") or [])
-    if len(eps) == 1:
-        try:
-            n = int(eps[0])
-            if n > 0:
-                return n
-        except (TypeError, ValueError):
-            pass
-    title = str(r.get("title") or r.get("display_title") or "")
-    for pat in _EP_TITLE_PATTERNS:
-        m = pat.search(title)
-        if not m:
-            continue
-        try:
-            n = int(m.group(1))
-        except ValueError:
-            continue
+            n = 0
         if 1 <= n <= 999:
-            return n
+            return n, n
+    eps = r.get("episodes")
+    if isinstance(eps, (list, tuple, set)):
+        nums: list[int] = []
+        for x in eps:
+            try:
+                n = int(x)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= n <= 999:
+                nums.append(n)
+        if nums:
+            return min(nums), max(nums)
+    return _title_ep_span(str(r.get("title") or r.get("display_title") or ""))
+
+
+def row_ep_label(r: dict) -> str:
+    """列表 / 回执里给这一条标的集数：``第22集`` / ``全24集`` / ``13-24集``。"""
+    span = row_ep_span(r)
+    if not span:
+        return ""
+    lo, hi = span
+    if lo == hi:
+        return f"第{lo}集"
+    return f"全{hi}集" if lo == 1 else f"{lo}-{hi}集"
+
+
+def row_ep_num(r: dict) -> int | None:
+    """这一条是第几集：单集返回集号，整季包 / 认不出返回 None。
+
+    优先用 filter_candidates 给的结构化 ``episode``，再退回标题里的
+    S01E05 / 第5集 / EP05 / 裸集号；整季包（全24集 / 1-24集）不当成单集。
+    """
+    span = row_ep_span(r)
+    if span and span[0] == span[1]:
+        return span[0]
     return None
 
 
@@ -2124,18 +2225,30 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
     lanes: list[dict] = []
     for key in keys:
         numbered: dict[int, dict] = {}
+        packs: list[tuple[int, int, dict]] = []
         rest: list[dict] = []
+        covered: set[int] = set()
         for r in buckets[key]:
-            ep = row_ep_num(r)
-            if ep is None:
+            span = row_ep_span(r)
+            if span is None:
                 rest.append(r)
-            elif ep not in numbered:
-                numbered[ep] = r
-        eps = sorted(numbered)
+                continue
+            lo, hi = span
+            covered.update(range(lo, hi + 1))
+            if lo == hi:
+                if lo not in numbered:
+                    numbered[lo] = r
+            else:
+                packs.append((lo, hi, r))
+        eps = sorted(covered)
+        # 单集从新到旧；整季包接在后面（覆盖集数多的在前），保持同分原顺序；
+        # 认不出集数的（电影 / 没有集号的合集）放最后。
+        pack_rows = [r for _lo, _hi, r in sorted(packs, key=lambda t: -t[1])]
         lanes.append({
             "key": key,
             "label": f"{key[0]}·{key[1]}",
-            "rows": [numbered[e] for e in reversed(eps)] + rest,
+            "rows": ([numbered[e] for e in sorted(numbered, reverse=True)]
+                     + pack_rows + rest),
             "eps": eps,
             "range": _ep_range_text(eps),
             "missing": _ep_missing_text(eps),
@@ -2179,7 +2292,8 @@ def _row_cat(r: dict, hint: dict | None = None) -> str:
 
 
 def _res_bits_qq(r: dict, *, show_site: bool = False,
-                 sep: str = " · ", width: int = _QQ_META_W) -> str:
+                 sep: str = " · ", width: int = _QQ_META_W,
+                 show_ep: bool = True) -> str:
     """QQ 参数行：年份 · 集数 · 清晰度 · 体积 · 种N · 免，超宽先丢体积。
 
     以前直接把 Markdown 版那串「年份 · 集数 · 1080p·x265·BluRay · 体积 ·
@@ -2191,7 +2305,7 @@ def _res_bits_qq(r: dict, *, show_site: bool = False,
     year = row_year(r)
     if year:
         items.append((100, year))
-    ep = row_episode_text(r)
+    ep = row_episode_text(r) if show_ep else ""
     if ep and _squash(ep) not in _squash(r.get("display_title") or r.get("title") or ""):
         # 标题里已经写了「全35集」，参数行再写一遍纯属重复——那 8 个宽度
         # 够把体积放进来了（第 1 条以前就是被这句「全35集」挤掉 41.0G 的）
@@ -2217,6 +2331,33 @@ def _res_bits_qq(r: dict, *, show_site: bool = False,
         if site:
             items.append((40, site))
     return _pack_qq(items, width=width, sep=sep)
+
+
+def receipt_line(r: dict, *, width: int = 38) -> str:
+    """下载回执里的一行：``· 第24集｜1080p·H.265｜4.0G｜片名``。
+
+    用户反馈以前回执只重复同一部片名，五条看着一模一样，不知道下的是哪一集、
+    什么规格。这里把集数 / 规格 / 体积放最前，片名放最后，整行卡在 38 宽内，
+    超长只切片名，不会把集数切掉。
+    """
+    parts: list[str] = []
+    ep = row_ep_label(r)
+    if ep:
+        parts.append(ep)
+    res, codec, _tone = _row_spec(r)
+    spec = [x for x in (res, codec) if x and not x.startswith("其它")]
+    if spec:
+        parts.append("·".join(spec))
+    size = _size_text(r)
+    if size:
+        parts.append(size)
+    head = "· " + "｜".join(parts) if parts else "· "
+    title = str(r.get("display_title") or r.get("title") or "").strip()
+    if not parts:
+        return _fit_width(head + title, head_w=width, tail_w=0)
+    if not title:
+        return head
+    return _fit_width(f"{head}｜{title}", head_w=width, tail_w=0)
 
 
 def _render_resources_md(
@@ -2530,18 +2671,21 @@ def render_lane_view(query: str, lane: dict, *, offset: int = 0,
         return f"「{query}」这一栏没有种子了，回「返回」看其他栏。"
     first = offset + 1
     last = offset + len(items)
-    right = lane.get("range") or f"{total} 条"
     label = str(lane.get("label") or "")
-    # 第一行当消息标题（宿主加粗）：片名 + 规格；集数范围 / 缺集放正文第一行，
-    # 免得长片名把「缺第几集」挤成省略号。
+    # 第一行当消息标题（宿主加粗）：片名 + 规格；总数 / 集数范围 / 缺集放正文
+    # 第一行，免得长片名把「缺第几集」挤成省略号。
     head = f"「{query}」{label}" if label else f"「{query}」"
     lines = [_fit_width(head, head_w=38, tail_w=0)]
-    info = [right, str(lane.get("missing") or "")]
+    info = [f"共{total}条"]
+    rng = str(lane.get("range") or "")
+    if rng:
+        info.append(rng)
+    miss = str(lane.get("missing") or "")
+    if miss:
+        info.append(miss)
     if lane.get("other"):
         info.append("同名其他")
-    info = [x for x in info if x]
-    if info:
-        lines.append(_fit_width("｜".join(info), head_w=38, tail_w=0))
+    lines.append(_fit_width("｜".join(info), head_w=38, tail_w=0))
     # 一屏里混着动漫/剧集/电影才在标题前挂【分类】；同类只在栏头说一次
     cats = [_row_cat(r, hint) for r in items]
     uniq = [c for c in dict.fromkeys(cats) if c]
@@ -2552,9 +2696,11 @@ def render_lane_view(query: str, lane: dict, *, offset: int = 0,
     multi_site = len(sites) > 1
     for idx in range(first, last + 1):
         r = all_rows[idx - 1]
-        bits = _res_bits_qq(r, show_site=multi_site, sep="｜")
+        ep_label = row_ep_label(r)
+        bits = _res_bits_qq(r, show_site=multi_site, sep="｜",
+                            show_ep=not ep_label)
         tag = cats[idx - first] if mixed else ""
-        lines.append(_qq_title_line(idx, r, tag=tag))
+        lines.append(_qq_title_line(idx, r, tag=tag, lead=ep_label))
         if bits:
             lines.append(f"{_QQ_INDENT}{bits}")
         detail = _qq_detail_text(r, sep="｜")

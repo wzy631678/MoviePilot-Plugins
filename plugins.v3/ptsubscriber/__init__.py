@@ -461,7 +461,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.109"
+    plugin_version = "1.10.110"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -4870,9 +4870,14 @@ class PtSubscriber(_PluginBase):
             lane_idx = pending.get("lane")
             if lane_idx is None:
                 bare = str(raw or "").strip().strip("。.!！ ")
+                picks, extra = remote_ui.parse_dl_reply(
+                    raw, len(lanes), multi=False, site_names=self._site_labels())
+                has_extra = bool(extra.get("sites") or extra.get("resolution")
+                                 or extra.get("year"))
                 if (remote_ui.parse_lane_cmd(raw, len(lanes))
                         or re.fullmatch(r"(?:打开|看)?\s*第?\s*(\d{1,2})\s*栏?", bare)
-                        or remote_ui.is_lane_all(raw)):
+                        or remote_ui.is_lane_all(raw)
+                        or (picks and has_extra)):
                     return self.remote_dl_pick(raw, key=key)
                 return None
             try:
@@ -5332,9 +5337,15 @@ class PtSubscriber(_PluginBase):
                     "然后重试。")
         keyword_list = [k for k in (keywords or [search_keyword({"name": name})]) if k]
         result: Dict[str, Any] = {}
+        # 收资源是手动挑、要「全站条数全」：_max_results 默认 50 常把更早的集 /
+        # 其他规格挤到上限外（用户反馈分栏只剩 13-24 集、后几集对不上）。这里
+        # 把上限拉到 500，并把站点「浏览」直搜的结果并进来（search_by_title 会
+        # 按 TMDB / 规则 / 促销过滤掉一批站点明明有的种子）。
         try:
+            limit = max(int(self._max_results or 0), 500)
             for keyword in keyword_list:
-                result = self.bridge.search(domains, keyword, self._max_results)
+                result = self.bridge.search(domains, keyword, limit)
+                self._merge_site_browse(result, domains, keyword, limit)
                 if result.get("items"):
                     break
         except Exception as exc:  # noqa: BLE001
@@ -5370,6 +5381,7 @@ class PtSubscriber(_PluginBase):
                         f"这次搜到的年份：{'/'.join(uniq) or '没标年份'}。\n"
                         f"去掉年份再搜一次（收 {name}）就能看到全部。")
             passed = kept
+            note = (note + "\n" if note else "") + f"只列 {year} 年的资源"
         elif year_hint and passed:
             # TMDB 那一部的年份只用来**排序**，不做硬过滤：不少种子名里根本不写年份，
             # 硬筛会把它们全砍掉；排序则能把「同年 / 没标年」的排前面。
@@ -5391,13 +5403,11 @@ class PtSubscriber(_PluginBase):
             except Exception as exc:  # noqa: BLE001 - 认不出就退回站点分类
                 logger.info(f"[{self.plugin_name}] 分类识别跳过：{type(exc).__name__}: {exc}")
                 hint = {}
-        # QQ「收 片名」按「分辨率 × 编码」分栏：先摆栏菜单（集数范围 + 缺集），
-        # 回栏号再看这一栏从新到旧的全部种子；别的渠道保持平的资源列表。
-        lanes = self._build_lanes(name, passed) if remote_ui.is_qq() else None
-        if lanes is not None:
-            rows = [r for lane in lanes for r in lane["rows"]]
-        else:
-            rows = self._lane_rows(name, passed)
+        # 「收 片名」按「分辨率 × 编码」分栏：先摆栏菜单（集数范围 + 缺集），
+        # 回栏号再看这一栏从新到旧的全部种子。QQ / 飞书 / 微信统一用这一套；
+        # 订阅预览（mode=preview）仍走原来的平铺列表。
+        lanes = self._build_lanes(name, passed)
+        rows = [r for lane in lanes for r in lane["rows"]]
         pending = {"name": name, "token": result.get("token") or "",
                    "rows": rows, "all_rows": rows, "offset": 0,
                    "ep_start": intent.get("ep_start"),
@@ -5761,6 +5771,12 @@ class PtSubscriber(_PluginBase):
                 _op, idx = cmd
                 return self._dl_submit(
                     pending, key, list(lanes[idx - 1].get("rows") or []))
+            picks, extra = remote_ui.parse_dl_reply(
+                text, len(lanes), multi=False, site_names=self._site_labels())
+            if picks and (extra.get("sites") or extra.get("resolution")
+                          or extra.get("year")):
+                # 菜单上回「1 4K」「1 观众」：按附加条件重搜这一部，不打开栏
+                return self._dl_research(pending, extra, key)
             m = re.fullmatch(r"(?:打开|看)?\s*第?\s*(\d{1,2})\s*栏?", bare)
             if m:
                 idx = int(m.group(1))
@@ -5839,7 +5855,8 @@ class PtSubscriber(_PluginBase):
         self._pending_dl.pop(key, None)
         lines = [f"已提交 {len(done)} 条到「{result.get('downloader') or '默认下载器'}」："]
         for c in done:
-            lines.append("· " + str(c.get("display_title") or c.get("title") or "")[:56])
+            # 每条都要能看出下的是哪一集 / 什么规格 / 多大，不能只重复同一个片名
+            lines.append(remote_ui.receipt_line(c))
         if len(chosen) > len(done):
             lines.append(f"（{len(chosen) - len(done)} 条被下载器拒绝）")
         if sub_id:

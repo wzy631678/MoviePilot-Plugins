@@ -101,8 +101,9 @@ class PtSubFindInput(BaseModel):
     )
     pick: Optional[int] = Field(
         default=None,
-        description="资源序号（从 1 开始）。仅在已返回资源列表后回传；"
-                    "多个用逗号，如「1,3」用 pick_range。",
+        description="要选的分栏号或栏内种子序号（都从 1 开始）。首次返回分栏清单后，"
+                    "用户回「1」是打开第 1 栏，把返回内容原样给用户；"
+                    "打开栏后再传 pick 就是下这一条。多个用逗号，如「1,3」用 pick_range。",
     )
     pick_range: Optional[str] = Field(
         default=None,
@@ -248,8 +249,9 @@ class PtSubFindTool(MoviePilotTool):
         "「查X」「查一下X」「帮我找X的资源」「找一下X」「不用订阅直接下X」「搜X的种子」时，"
         "必须用本工具，不要用 MoviePilot 通用搜索/下载工具，也不要误用订阅工具。"
         "只找资源并下载一次，不创建订阅、不追更。"
-        "第一次调用传 name 搜索，把返回的资源列表原样给用户看（每条带年份/集数/做种/规格，"
-        "用户按序号挑）；用户回序号后再调用一次，传 pick 或 pick_range（如「1-3」）提交下载。"
+        "第一次调用传 name 搜索，返回按「分辨率 × 编码」分栏的资源菜单（每栏带集数范围/缺集），"
+        "把菜单原样给用户看；用户回栏号时传 pick（如 1）打开该栏列出每条种子（每条带集数），"
+        "再回序号时再传 pick 提交下载；要整栏下就传 pick_range（如「1」）。"
         "用户报的是同名作品的某一年时，把年份写进 name（如「天下第一 2005」）。"
         "如果用户其实想要持续追更（明确说「订阅」），改用 ptsub_subscribe 那个订阅工具。"
     )
