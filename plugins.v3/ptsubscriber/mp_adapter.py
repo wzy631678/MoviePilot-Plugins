@@ -277,6 +277,20 @@ class MPBridge:
         （没配置 / 连不上 / 接口报错 / 超时）——调用方不能把「查不到」当成「任务被删了」。
         不传 ``names`` 就查全部已配置下载器。
         """
+        return self._each_downloader(names, self._task_hashes_of)
+
+    def task_states(self, names=None) -> dict[str, dict[str, dict] | None]:
+        """查各下载器当前任务：在不在下 / 下完没有。
+
+        返回 ``{下载器名: {hash: {"done": bool | None, "progress": int | None}} | None}``。
+        ``None`` 同 :meth:`task_hashes`（这个下载器查不了）；``done`` True = 下载器里
+        种子已下完（做种 / 等待整理入库），False = 还在下载，None = 没读到进度；
+        ``progress`` 是 0~100 的整数百分比（读不出 None）。
+        """
+        return self._each_downloader(names, self._task_states_of)
+
+    def _each_downloader(self, names, fn):
+        """按下载器名取实例后调 ``fn(inst)``；没配置 / 取不到实例 → None（查不了）。"""
         from app.sdk.services import DownloaderHelper
 
         helper = DownloaderHelper()
@@ -284,7 +298,7 @@ class MPBridge:
         wanted = [str(n) for n in (names or []) if str(n)]
         if not wanted:
             wanted = list(configs.keys())
-        out: dict[str, set[str] | None] = {}
+        out: dict = {}
         for name in wanted:
             if name not in configs:
                 out[name] = None
@@ -295,16 +309,76 @@ class MPBridge:
                 inst = getattr(service, "instance", None) if service else None
             except Exception as exc:  # noqa: BLE001 - 实例取不到按查不了算
                 self._log("debug", f"读取下载器「{name}」失败：{type(exc).__name__}: {exc}")
-            out[name] = self._task_hashes_of(inst) if inst is not None else None
+            out[name] = fn(inst) if inst is not None else None
         return out
 
-    def _task_hashes_of(self, inst) -> set[str] | None:
-        """一个下载器实例当前全部任务（下载中 / 做种 / 等待整理）的种子 hash 集合。
+    @staticmethod
+    def _task_row_hash(row) -> str:
+        """从一条下载器任务里取种子 hash（qB: hash / Transmission: hashString）。"""
+        h = ""
+        if isinstance(row, dict):
+            for field in ("hash", "hashString", "info_hash", "infohash"):
+                val = row.get(field)
+                if isinstance(val, str) and val.strip():
+                    h = val
+                    break
+        else:
+            for field in ("hash", "hashString", "info_hash", "infohash"):
+                val = getattr(row, field, "")
+                if isinstance(val, str) and val.strip():
+                    h = val
+                    break
+        return str(h).strip().lower()
 
-        读不到返回 ``None``（≠ 空集合：空集合是连上了但一个任务都没有，说明任务确实被删了）。
-        兼容 v3 返回 ``(torrents, error)`` 的形态与直接返回列表的老接口；qB 任务字段叫
-        ``hash``，Transmission 是 ``hashString``。
-        """
+    @staticmethod
+    def _task_row_value(row, fields):
+        """兼容 dict / 对象两种任务记录，按序取第一个非空字段。"""
+        for field in fields:
+            if isinstance(row, dict):
+                val = row.get(field)
+            else:
+                val = getattr(row, field, None)
+            if val is not None and val != "":
+                return val
+        return None
+
+    @classmethod
+    def _task_row_state(cls, row) -> dict[str, object]:
+        """一条下载器任务的进度：``done``（下完没有）/ ``progress``（0~100 百分比）。"""
+        raw_prog = cls._task_row_value(
+            row, ("progress", "percentDone", "percent_done", "completion", "percent"))
+        done: bool | None = None
+        progress: int | None = None
+        if isinstance(raw_prog, (int, float)) and not isinstance(raw_prog, bool):
+            p = float(raw_prog)
+            if p > 1.5:   # 有的下载器直接给 0~100
+                p /= 100.0
+            p = max(0.0, min(1.0, p))
+            progress = int(p * 100)
+            done = p >= 0.999
+        comp = cls._task_row_value(row, ("completed",))
+        if done is None and isinstance(comp, bool):
+            done = comp
+        if done is None:
+            state = cls._task_row_value(row, ("state", "status", "status_text"))
+            if state is not None:
+                s = str(state).strip().lower()
+                if s in ("6", "seeding", "seed", "seeded", "complete", "completed", "done"):
+                    done = True
+                elif s in ("uploading", "stalledup", "pausedup", "stoppedup", "forcedup",
+                           "queuedup", "checkingup", "做种", "做种中", "上传中"):
+                    done = True
+                elif s in ("downloading", "download", "stalleddl", "pauseddl", "stoppeddl",
+                           "forceddl", "queueddl", "checkingdl", "metadl", "allocating",
+                           "moving", "checkingresumedata", "downloadingmetadata",
+                           "下载中", "等待下载", "校验中"):
+                    done = False
+                elif s.isdigit():
+                    done = False
+        return {"done": done, "progress": progress}
+
+    def _task_rows_of(self, inst):
+        """一个下载器实例当前全部任务行；读不到返回 None（≠ 空列表）。"""
         if inst is None or not hasattr(inst, "get_torrents"):
             return None
         try:
@@ -317,27 +391,37 @@ class MPBridge:
         if error or raw is None:
             return None
         try:
-            rows = list(raw)
+            return list(raw)
         except TypeError:
+            return None
+
+    def _task_hashes_of(self, inst) -> set[str] | None:
+        """一个下载器实例当前全部任务（下载中 / 做种 / 等待整理）的种子 hash 集合。
+
+        读不到返回 ``None``（≠ 空集合：空集合是连上了但一个任务都没有，说明任务确实被删了）。
+        兼容 v3 返回 ``(torrents, error)`` 的形态与直接返回列表的老接口；qB 任务字段叫
+        ``hash``，Transmission 是 ``hashString``。
+        """
+        rows = self._task_rows_of(inst)
+        if rows is None:
             return None
         out: set[str] = set()
         for row in rows:
-            h = ""
-            if isinstance(row, dict):
-                for field in ("hash", "hashString", "info_hash", "infohash"):
-                    val = row.get(field)
-                    if isinstance(val, str) and val.strip():
-                        h = val
-                        break
-            else:
-                for field in ("hash", "hashString", "info_hash", "infohash"):
-                    val = getattr(row, field, "")
-                    if isinstance(val, str) and val.strip():
-                        h = val
-                        break
-            h = str(h).strip().lower()
+            h = self._task_row_hash(row)
             if h:
                 out.add(h)
+        return out
+
+    def _task_states_of(self, inst) -> dict[str, dict] | None:
+        """一个下载器实例当前任务 → ``{hash: {"done": bool|None, "progress": int|None}}``。"""
+        rows = self._task_rows_of(inst)
+        if rows is None:
+            return None
+        out: dict[str, dict] = {}
+        for row in rows:
+            h = self._task_row_hash(row)
+            if h and h not in out:
+                out[h] = self._task_row_state(row)
         return out
 
     # ---------------------------------------------------------------- 异步桥

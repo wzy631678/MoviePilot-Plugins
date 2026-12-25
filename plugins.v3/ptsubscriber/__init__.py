@@ -58,6 +58,7 @@ from .models import (
     looks_like_movie,
     next_episode,
     parse_episode,
+    parse_season,
     recommend_from_air,
     resolution_of,
     resource_mismatch,
@@ -476,7 +477,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.118"
+    plugin_version = "1.10.119"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -3700,13 +3701,36 @@ class PtSubscriber(_PluginBase):
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
     def api_logs(self) -> dict:
-        # 打开「运行记录 / 已下载资源」时顺手对一次账：只留下媒体库里真存着的集，
-        # 下载器删了 / 没入库 / 入库后又删掉的旧记录自动清掉，不再误判「已下载」。
+        # 打开「运行记录 / 已下载资源 / 下载中」时顺手做两件事：
+        # 1) 问下载器当前任务的实时状态（下载中 / 已下完 / 已不在）；
+        # 2) 对一次账：只留下媒体库里真存着的集，下载器删了 / 没入库的旧记录自动清掉。
+        states: Optional[dict] = None
+        if callable(getattr(self.bridge, "task_states", None)):
+            try:
+                states = self._task_state_map()
+            except Exception as exc:  # noqa: BLE001 - 状态拿不到不能影响日志加载
+                logger.debug(f"[{self.plugin_name}] 下载器任务状态读取跳过：{type(exc).__name__}: {exc}")
+                states = {}
+            if not states:
+                states = None   # 回退到 hash 探测 / 全部按未知处理
         try:
-            self._reconcile_hits()
+            self._reconcile_hits(states=states)
         except Exception as exc:  # noqa: BLE001 - 对账失败不能影响日志加载
             logger.debug(f"[{self.plugin_name}] 已下载记录自动清理跳过：{type(exc).__name__}: {exc}")
-        return {"ok": True, "logs": self.store.logs(), "hits": self.store.hits(),
+        hits = self.store.hits()
+        try:
+            downloading = self._downloading_rows(hits, states or {})
+            # 下载器里已经下完、只等刮削整理的：立刻再对一次账，入库确认了就本轮
+            # 直接从「下载中」挪进「已下载资源」（不等 5 分钟节流）
+            if any(r.get("live_state") == "ready" for r in downloading):
+                self._reconcile_hits(force=True, states=states)
+                hits = self.store.hits()
+                downloading = self._downloading_rows(hits, states or {})
+        except Exception as exc:  # noqa: BLE001 - 下载中列表算不出不能影响日志加载
+            logger.debug(f"[{self.plugin_name}] 下载中列表计算跳过：{type(exc).__name__}: {exc}")
+            downloading = []
+        return {"ok": True, "logs": self.store.logs(), "hits": hits,
+                "downloading": downloading,
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
     def api_probe(self) -> dict:
@@ -4400,6 +4424,22 @@ class PtSubscriber(_PluginBase):
             detail = {str(it.get("key")): it for it in (data.get("items") or [])
                       if isinstance(it, dict)}
             src = str(data.get("sub") or "").strip() or "手动下载"
+            # 找资源手动挑种子也要带上作品身份：后面「下载中 / 已下载资源」对账
+            # 全靠 tmdb_id + kind + season 查媒体库有没有真入库，缺了就只能一直挂待入库。
+            kind = "movie" if str(data.get("kind") or "") == "movie" else "series"
+            try:
+                tmdb_id = int(data.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tmdb_id = 0
+            season = data.get("season")
+            if kind == "movie" or season in (None, ""):
+                season = None
+            else:
+                try:
+                    season = int(season)
+                except (TypeError, ValueError):
+                    season = None
+            show = str(data.get("show") or src or "").strip()
             accepted = []
             for row in result.get("results", []):
                 if not row.get("ok"):
@@ -4413,8 +4453,17 @@ class PtSubscriber(_PluginBase):
                                          extra.get("attrs"), title)
                 # 手动下载以前只记标题/下载器/哈希，站点、分辨率、集数全丢了；
                 # 找资源页会把种子信息一起带过来，统一走 _hit_extra 记全。
+                row_season = season
+                if row_season is None and kind != "movie":
+                    # 没显式带季号就从种子标题里认（S02E05 / 第2季）：对账按季查媒体库
+                    try:
+                        row_season = parse_season(title)
+                    except Exception:  # noqa: BLE001 - 认不出季就按全季并集查
+                        row_season = None
                 self.store.add_hit({
                     "sub_id": str(data.get("sub_id") or ""), "sub": src,
+                    "show": show, "tmdb_id": tmdb_id, "kind": kind,
+                    "season": row_season,
                     "dedup_key": row["key"], "title": title,
                     "downloader": result.get("downloader"), "status": "submitted",
                     # 手动挑的也要能被整理自检盯上（认错片一样自动重整）
@@ -5686,6 +5735,122 @@ class PtSubscriber(_PluginBase):
             return None
         return any(h in v for v in known)
 
+    def _task_state_map(self) -> Dict[str, Optional[dict]]:
+        """问下载器当前任务实时状态 → {下载器名: {hash: {"done","progress"}} | None}。
+
+        ``None`` / 不在返回里的下载器 = 查不了（没配置 / 连不上 / 超时 / 报错），
+        和 ``_task_hash_sets`` 一样不能当「任务被删了」。``done`` True = 下载器里
+        已下完（做种 / 等待整理），False = 还在下载，None = 没读到进度。
+        """
+        fn = getattr(self.bridge, "task_states", None)
+        if not callable(fn):
+            return {}
+        try:
+            res = fn()
+        except Exception as exc:  # noqa: BLE001 - 查询失败按未知处理
+            logger.info(f"[{self.plugin_name}] 下载器任务状态查询跳过："
+                        f"{type(exc).__name__}: {exc}")
+            return {}
+        if not isinstance(res, dict):
+            return {}
+        out: Dict[str, Optional[dict]] = {}
+        for key, val in res.items():
+            if not isinstance(val, dict):
+                out[str(key)] = None
+                continue
+            norm: Dict[str, dict] = {}
+            for h, st in val.items():
+                hh = str(h or "").strip().lower()
+                if not hh:
+                    continue
+                st = st if isinstance(st, dict) else {}
+                done = st.get("done")
+                prog = st.get("progress")
+                norm[hh] = {
+                    "done": done if isinstance(done, bool) else None,
+                    "progress": (int(prog) if isinstance(prog, (int, float))
+                                 and not isinstance(prog, bool) else None),
+                }
+            out[str(key)] = norm
+        return out
+
+    @staticmethod
+    def _hash_sets_of(states: Optional[dict]) -> Dict[str, Optional[set[str]]]:
+        """任务状态映射 → 任务 hash 集合映射（对账复用同一轮探测，不再问一遍下载器）。"""
+        if not isinstance(states, dict):
+            return {}
+        return {str(k): (None if v is None else set(v.keys()))
+                for k, v in states.items()}
+
+    @staticmethod
+    def _hit_live_state(hit: dict, states: Optional[dict]) -> dict:
+        """这条提交的种子此刻在下载器里的状态。
+
+        返回 ``{"state", "progress"}``：``downloading`` 下载器明确说还在下；
+        ``ready`` 下载器里已下完（做种 / 待整理），等刮削入库；``gone`` 下载器
+        查得到但任务已不在；``unknown`` 没记 hash / 查不了 / 没返回进度。
+        """
+        h = str(hit.get("hash") or "").strip().lower()
+        if not h or not isinstance(states, dict):
+            return {"state": "unknown", "progress": None}
+        name = str(hit.get("downloader") or "").strip()
+        row = None
+        found = False
+        if name:
+            if name in states:
+                m = states.get(name)
+                if isinstance(m, dict):
+                    found = True
+                    row = m.get(h)
+        else:
+            known = [m for m in states.values() if isinstance(m, dict)]
+            if known:
+                found = True
+                for m in known:
+                    if h in m:
+                        row = m[h]
+                        break
+        if not found:
+            return {"state": "unknown", "progress": None}
+        if row is None:
+            return {"state": "gone", "progress": None}
+        done = row.get("done") if isinstance(row, dict) else None
+        prog = row.get("progress") if isinstance(row, dict) else None
+        prog = prog if isinstance(prog, int) and not isinstance(prog, bool) else None
+        if done is True:
+            return {"state": "ready", "progress": prog}
+        if done is False:
+            return {"state": "downloading", "progress": prog}
+        return {"state": "unknown", "progress": prog}
+
+    @staticmethod
+    def _hit_is_landed(hit: dict) -> bool:
+        """这条台账是否已经确认入库过（电影 landed / 剧集 landed_eps 有集号）。"""
+        return hit.get("landed") is True or bool(_ep_numbers(hit.get("landed_eps") or []))
+
+    def _downloading_rows(self, hits: list, states: Optional[dict]) -> list[dict]:
+        """「下载中」栏数据：已提交未入库的记录 + 下载器实时状态。
+
+        已入库的不进这栏（它们在「已下载资源」永久保存）；下载器明确查不到任务
+        的也不进（下载中删了 = 既不算已下也不算在下载，下一轮对账会清掉台账）。
+        """
+        out: list[dict] = []
+        for hit in hits or []:
+            if not isinstance(hit, dict):
+                continue
+            if str(hit.get("status") or "submitted") != "submitted":
+                continue
+            if self._hit_is_landed(hit):
+                continue
+            live = self._hit_live_state(hit, states or {})
+            if live["state"] == "gone":
+                continue
+            row = dict(hit)
+            row["live_state"] = live["state"]
+            row["live_progress"] = live["progress"]
+            out.append(row)
+        return out
+
     def _inflight_eps(self, sub: dict) -> set[int]:
         """已提交还没入库、且下载器里任务还在的集（「在途集」）。
 
@@ -5743,7 +5908,8 @@ class PtSubscriber(_PluginBase):
                 out.update(eps)
         return out
 
-    def _reconcile_hits(self, *, force: bool = False) -> int:
+    def _reconcile_hits(self, *, force: bool = False,
+                        states: Optional[dict] = None) -> int:
         """自动核对「已下载资源」台账：入库过的永久记住，下载器里删了没下完的立刻清掉。
 
         判定规则只有一条 —— **下载完成并入库过才算已下载**：
@@ -5792,23 +5958,35 @@ class PtSubscriber(_PluginBase):
                 tid = 0
             if tid:
                 return tid
-            show = str(hit.get("show") or (sub or {}).get("name") or "").strip()
-            if not show:
-                return 0
             kind = str(hit.get("kind") or (sub or {}).get("kind") or "series")
-            ck = (_norm_name(show), kind)
-            if ck in tid_cache:
-                return tid_cache[ck]
-            tid = 0
-            if ident_left[0] > 0:
-                ident_left[0] -= 1
-                try:
-                    info = meta_identify(show, kind) or {}
-                    tid = int(info.get("tmdb_id") or 0)
-                except Exception:  # noqa: BLE001 - 认不出是哪部就不动这条记录
+            # 老记录（尤其「找资源」手动下载）没存 tmdb_id / show：依次拿
+            # 台账片名 → 订阅名 → 来源片名（hit.sub，跳过「手动下载」这类通用名）
+            # → 种子标题，逐个去 TMDB 认一次；认出了一次就记公用缓存。
+            names: list[str] = []
+            for raw in (hit.get("show"), (sub or {}).get("name"),
+                        hit.get("sub"), hit.get("title")):
+                s = str(raw or "").strip()
+                if not s or s in ("手动下载", "远程直下", "订阅先手"):
+                    continue
+                if s not in names:
+                    names.append(s)
+            for show in names:
+                ck = (_norm_name(show), kind)
+                if ck in tid_cache:
+                    tid = tid_cache[ck]
+                else:
                     tid = 0
-            tid_cache[ck] = tid
-            return tid
+                    if ident_left[0] > 0:
+                        ident_left[0] -= 1
+                        try:
+                            info = meta_identify(show, kind) or {}
+                            tid = int(info.get("tmdb_id") or 0)
+                        except Exception:  # noqa: BLE001 - 认不出是哪部就不动这条记录
+                            tid = 0
+                    tid_cache[ck] = tid
+                if tid:
+                    return tid
+            return 0
 
         def _age_hours(hit: dict) -> float:
             raw = str(hit.get("at") or "")[:19]
@@ -5849,7 +6027,9 @@ class PtSubscriber(_PluginBase):
             if probe["done"]:
                 return
             probe["done"] = True
-            probe["sets"] = self._task_hash_sets()
+            # 调用方（打开已下载资源）已经拿过实时任务状态就复用，别再问一次下载器
+            probe["sets"] = (self._hash_sets_of(states) if states is not None
+                             else self._task_hash_sets())
 
         def _task_present(hit: dict) -> Optional[bool]:
             """提交的种子还在下载器里吗？True=在 / False=已被删 / None=查不了。"""
