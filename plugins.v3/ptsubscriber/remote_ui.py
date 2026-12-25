@@ -2157,18 +2157,35 @@ def _title_ep_span(title: str) -> tuple[int, int] | None:
     return None
 
 
+def _row_ep_texts(r: dict) -> list[str]:
+    """这一条的集数线索：标题优先，其次简介（站点常把集数范围写在简介里）。
+
+    有的站标题只写中文名（「新聊斋 新聊斋_新聊斋」），真正覆盖哪几集在简介里：
+    「新聊斋/聊斋新编/聊斋 | 第23-24集 | 导演…」——多集打包不读简介就会被当成
+    没有集号的资源，列表里几条长得一模一样、栏头也算不出范围。``display_title``
+    是 MP 拆出来的中文名（有时也带「第23-24集」），一并当线索。
+    """
+    out: list[str] = []
+    for key in ("title", "display_title", "description", "display_subtitle"):
+        text = str(r.get(key) or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
 def row_ep_span(r: dict) -> tuple[int, int] | None:
     """这一条覆盖的集数范围：单集 ``(22, 22)``，整季包 ``(1, 24)``，认不出 None。
 
     标题里明写的范围最可信：filter_candidates 给的 ``episode`` 只认单集写法，
     「更新至第24集」「E01-E24」会被它认成第 24 / 第 1 集，所以先看完整标题
-    （包 / 区间 / 更新进度 / 单集都认），标题读不出再看结构化 ``episodes``
-    （filter_candidates 算好的整季覆盖）和 ``episode``。
+    （包 / 区间 / 更新进度 / 单集都认）；标题读不出再看简介里的集数范围
+    （「第23-24集」这类多集打包），最后才用结构化 ``episodes``（filter_candidates
+    算好的整季覆盖）和 ``episode``。
     """
-    title = str(r.get("title") or r.get("display_title") or "")
-    span = _title_ep_span(title)
-    if span is not None:
-        return span
+    for text in _row_ep_texts(r):
+        span = _title_ep_span(text)
+        if span is not None:
+            return span
     eps = r.get("episodes")
     if isinstance(eps, (list, tuple, set)):
         nums: list[int] = []
@@ -2193,11 +2210,11 @@ def row_ep_span(r: dict) -> tuple[int, int] | None:
 
 
 def _ep_is_unknown_pack(r: dict) -> bool:
-    """标题只写「全集 / 整季 / Complete / S01」没写集数：标成「全集」。"""
+    """标题 / 简介只写「全集 / 整季 / Complete / S01」没写集数：标成「全集」。"""
     if row_ep_span(r) is not None:
         return False
-    title = str(r.get("title") or r.get("display_title") or "")
-    return bool(title and _EP_PACK_HINT_RE.search(title))
+    hay = " ".join(_row_ep_texts(r))
+    return bool(hay and _EP_PACK_HINT_RE.search(hay))
 
 
 def row_ep_label(r: dict) -> str:
