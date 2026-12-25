@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.51';
+const UI_VERSION = '1.5.52';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1247,6 +1247,8 @@ export function mountUI(root, api, opts) {
     state.tab = key;
     for (const b of tabbar.children) b.classList.toggle('active', b.dataset.tab === key);
     for (const [k, p] of Object.entries(panels)) p.classList.toggle('active', k === key);
+    // 切到运行记录立刻拉一次最新的下载器进度，不用等下一轮轮询
+    if (key === 'logs') refreshLogsQuiet(true);
   }
 
   function banner(panel, text, kind) {
@@ -1387,6 +1389,42 @@ export function mountUI(root, api, opts) {
     } catch (_) { /* 网络抖一下不提示，下一轮再来 */ } finally { tickBusy = false; }
   }
   setInterval(autoRefresh, 45000);
+
+  // 「下载中」进度自动刷新：停在运行记录页时每 5 秒静默拉一次（读下载器实时状态），
+  // 只有内容真变了才重画——进度在走、状态变成「已下完」、入库后冒到「已下载资源」，
+  // 都不用再手动点「刷新」。没有下载中的记录就不轮询，省得白问下载器。
+  function logsTickSig(logs, hits, downloading) {
+    return JSON.stringify([
+      (logs || []).length,
+      (hits || []).map((h) => [h.dedup_key || h.hash || h.title || '',
+        (h.landed_eps || []).join(','), h.landed ? 1 : 0]),
+      (downloading || []).map((h) => [h.dedup_key || h.hash || h.title || '',
+        h.live_state || '', h.live_progress, h.live_eps || '']),
+    ]);
+  }
+  let logsBusy = false;
+  async function refreshLogsQuiet(force) {
+    if (logsBusy || activeOverlay || document.hidden || !state.prefix) return;
+    if (wallOnly || searchOnly || !panels.logs) return;
+    if (!force && state.tab !== 'logs') return;
+    logsBusy = true;
+    try {
+      const logs = await call('GET', 'logs');
+      const next = { logs: logs.logs || [], hits: logs.hits || [],
+                     downloading: logs.downloading || [] };
+      if (!force && logsTickSig(next.logs, next.hits, next.downloading)
+          === logsTickSig(state.logs, state.hits, state.downloading)) return;
+      state.logs = next.logs;
+      state.hits = next.hits;
+      state.downloading = next.downloading;
+      state.logDays = Number(logs.log_days) || state.logDays || 3;
+      renderLogs();
+    } catch (_) { /* 网络抖一下不提示，下一轮再来 */ } finally { logsBusy = false; }
+  }
+  setInterval(() => {
+    if (!state.downloading || !state.downloading.length) return;
+    refreshLogsQuiet(false);
+  }, 5000);
 
   // ---------------------------------------------------------- 从 MP 导入订阅
   /* 把 MoviePilot 自带的订阅复制成本插件任务。
@@ -4001,7 +4039,8 @@ export function mountUI(root, api, opts) {
     }
     const hint = el('div', 'pts-sec-desc',
       '这里读的是下载器里种子的实时状态：下载器还在下 → 显示进度；下载器里已下完（做种 / 等待整理）→「已下完 · 等待刮削入库」；'
-      + '刮削完成并入库后才进「已下载资源」永久保存。下载器里把任务删了就两边都不算（不算已下，也不算在下载）。');
+      + '刮削完成并入库后才进「已下载资源」永久保存。下载器里把任务删了就两边都不算（不算已下，也不算在下载）。'
+      + '进度每 5 秒自动刷新，不用手动点刷新。');
     p.append(hint);
     const list = el('div', 'pts-hit-list');
     for (const h of rows) {

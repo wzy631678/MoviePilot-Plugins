@@ -477,7 +477,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.120"
+    plugin_version = "1.10.121"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -926,16 +926,65 @@ class PtSubscriber(_PluginBase):
                 if now - self._transfer_notified[k] > 3600:
                     self._transfer_notified.pop(k, None)
 
+    def _import_origin(self, tmdb_id: int, title: str, sub: dict | None,
+                       hits: list[dict] | None = None) -> tuple[str, str]:
+        """入库通知的来源三分类：订阅 / 资源 / 自添。
+
+        - 订阅：插件订阅自动追更入库的（有匹配订阅）；
+        - 资源：找资源页手动下载、QQ「收 片名」远程直下（台账里有提交记录但没挂订阅）；
+        - 自添：自己往下载器里加种子，MP 整理入库的（台账里根本没这条提交）。
+        返回 ``(标签, 显示名)``，通知里写成「订阅：xx / 资源：xx / 自添：xx」。
+        """
+        name = str(title or "").strip()
+        if sub and (sub.get("tmdb_id") or sub.get("name")):
+            return "订阅", str(sub.get("name") or name).strip() or name
+        if hits is None:
+            try:
+                hits = self.store.hits()
+            except Exception:  # noqa: BLE001 - 读不到台账就当自添
+                hits = []
+        try:
+            tid = int(tmdb_id or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        want = _norm_name(name) if name else ""
+        for hit in hits or []:
+            if not isinstance(hit, dict):
+                continue
+            if str(hit.get("status") or "submitted") != "submitted":
+                continue
+            try:
+                htid = int(hit.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                htid = 0
+            same = bool(tid and htid and tid == htid)
+            if not same and want:
+                for key in ("show", "sub", "title"):
+                    raw = str(hit.get(key) or "").strip()
+                    if not raw or raw in ("手动下载", "远程直下", "订阅先手"):
+                        continue
+                    if _norm_name(raw) == want:
+                        same = True
+                        break
+            if not same:
+                continue
+            if str(hit.get("sub_id") or "").strip():
+                # 订阅提交过（订阅后来删了也算订阅来源）
+                return "订阅", str(hit.get("sub") or name).strip() or name
+            return "资源", name
+        return "自添", name
+
     def _build_library_event_message(self, *, tmdb_id: int, title: str, year: str,
                                      kind: str, season: int | None, eps: list[int],
                                      dest: str, sub: dict | None) -> tuple[str, str]:
         """拼一条「实时入库」通知（事件驱动）。
 
         ``sub`` 非空表示属于插件订阅 → 标题前加「订阅推送」标记；为空则不带。
-        精简格式：订阅 / 集数或类型 / 状态 / 入库路径 / 时间。
+        精简格式：来源（订阅 / 资源 / 自添）/ 集数或类型 / 状态 / 入库路径 / 时间。
         """
         now = self._now_text()
-        prefix = "订阅推送｜" if sub else ""
+        origin, origin_name = self._import_origin(tmdb_id, title, sub)
+        prefix = "订阅推送｜" if origin == "订阅" else ""
         ep_text = ""
         if kind == "movie":
             ep_text = "类型：电影"
@@ -943,7 +992,7 @@ class PtSubscriber(_PluginBase):
             # 聚合窗口里的集只是这一小批到达的；之前窗口已推过的集不在其中，
             # 所以这里不标「缺第 x 集」（那会把已入库的集误报成缺）。
             ep_text = f"集数：第 {_ep_seq_text(eps)} 集"
-        lines = [f"订阅：{title}"]
+        lines = [f"{origin}：{origin_name}"]
         if ep_text:
             lines.append(ep_text)
         lines.append("状态：已入库（刮削完成）")

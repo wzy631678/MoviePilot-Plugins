@@ -391,12 +391,42 @@ def replace_markdown_images(content: str) -> str:
     return _MARKDOWN_IMAGE_RE.sub(_sub, content)
 
 
+_FAILURE_HINTS = ("入库失败", "整理失败", "转移失败", "识别失败", "刮削失败")
+
+
+def is_failure_notice(title: Any = None, text: Any = None) -> bool:
+    """这条通知是不是「失败」类（入库/整理失败等）：失败通知只发纯文字，不带图。
+
+    用户 12-25 反馈：入库失败的 QQ 通知还附了一张图，图又显示不出来（破图方块），
+    失败原因全是文字，配图纯属添乱——失败通知一律去掉图片，纯文本更清爽。
+    """
+    head = str(title or "")
+    if "失败" in head:
+        return True
+    for part in (head, str(text or "")):
+        if any(k in part for k in _FAILURE_HINTS):
+            return True
+    return False
+
+
 def _make_patched(original: Callable[..., Any]) -> Callable[..., Any]:
     """包装 QQBot._format_message_markdown 的输出，保持原签名与返回值。"""
     def patched(*args, **kwargs):
         image = kwargs.get("image")
         if image is None and len(args) >= 3:
             image = args[2]
+        title = args[0] if len(args) >= 1 else kwargs.get("title")
+        text = args[1] if len(args) >= 2 else kwargs.get("text")
+        failure = is_failure_notice(title, text)
+        if failure and image:
+            # 失败通知不出图：把 image 置空，正文里残留的图片语法也一并去掉
+            if "image" in kwargs:
+                kwargs["image"] = None
+            elif len(args) >= 3:
+                args = list(args)
+                args[2] = None
+                args = tuple(args)
+            image = None
         if image:
             try:
                 from app.modules.qqbot.qqbot import QQBot
@@ -415,7 +445,8 @@ def _make_patched(original: Callable[..., Any]) -> Callable[..., Any]:
         result = original(*args, **kwargs)
         try:
             if isinstance(result, tuple) and result and isinstance(result[0], str):
-                body = replace_markdown_images(result[0])
+                body = (_MARKDOWN_IMAGE_RE.sub("", result[0]).rstrip()
+                        if failure else replace_markdown_images(result[0]))
                 if body != result[0]:
                     return (body, *result[1:])
         except Exception as exc:  # noqa: BLE001
