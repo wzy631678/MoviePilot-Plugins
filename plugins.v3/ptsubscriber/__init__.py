@@ -476,7 +476,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.117"
+    plugin_version = "1.10.118"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2219,14 +2219,30 @@ class PtSubscriber(_PluginBase):
             nxt = next_episode(sub)
             if nxt is not None:
                 targets = [nxt]
-        target = targets[0] if targets else None
-        target_text = _ep_seq_text(targets) if targets else ""
+        # 在途集：已提交、还没入库、但下载器里任务还在的集——不算已下，但也不能
+        # 当缺集再挑另一条种重复提交。下载器查不了 / 认不出在途 → 照旧按缺集补。
+        inflight: set[int] = set()
+        inflight_skipped: List[int] = []
+        if not is_movie and targets:
+            try:
+                inflight = self._inflight_eps(sub)
+            except Exception as exc:  # noqa: BLE001 - 判不出在途就按平常补，别卡住
+                logger.debug(f"[{self.plugin_name}] 在途集判断跳过：{type(exc).__name__}: {exc}")
+                inflight = set()
+            if inflight:
+                inflight_skipped = [ep for ep in targets if ep in inflight]
+                if inflight_skipped:
+                    targets = [ep for ep in targets if ep not in inflight]
+                    pending_eps = [ep for ep in pending_eps if ep not in inflight]
+        shown_targets = targets or inflight_skipped
+        target = shown_targets[0] if shown_targets else None
+        target_text = _ep_seq_text(shown_targets) if shown_targets else ""
         entry: dict[str, Any] = {
             "sub_id": sid, "sub": sub.get("name"), "sites": len(domains), "keyword": keyword,
             # 非计划时间触发的补跑，日志里标一下，方便核对「昨晚漏的今天补上了」
             "note": reason,
             "target": ("电影" if is_movie else
-                       (f"第 {target_text} 集" if targets
+                       (f"第 {target_text} 集" if shown_targets
                         else ("全部未下集" if not one_by_one else "已补齐"))),
             "found": 0, "submitted": 0, "status": "ok", "message": "",
             # 手动「立即执行」标记：没下到时也要回一条通知，不能只写运行记录
@@ -2238,6 +2254,16 @@ class PtSubscriber(_PluginBase):
             # 明细：站点 / 分辨率 / 集数 / 每条资源，运行记录里直接展示
             "site": "", "resolution": "", "episode": "", "items": [],
         }
+        if inflight_skipped and not targets:
+            # 要补的集全都在下载器里下着（任务还在、还没入库）：先不重复搜/下
+            entry.update(
+                status="inflight",
+                message=(f"第 {_ep_seq_text(inflight_skipped)} 集已提交，任务还在下载器 / 待入库，"
+                         "先不重复下（入库后算已下载；任务删了下一轮自动补）"))
+            self._finish(sub, entry)
+            return
+        if inflight_skipped:
+            entry["inflight_eps"] = sorted(set(inflight_skipped))
         # 更新日门控：追更中的订阅只在 TMDB 更新日（有新集已播）才去站点找，
         # 没到更新日直接跳过——不搜站点、不推通知，只留一条记录说明下次哪天播。
         if (not force and not gap_eps and one_by_one
@@ -2322,6 +2348,13 @@ class PtSubscriber(_PluginBase):
             done_eps = {int(x) for x in (sub.get("delivered_eps") or [])}
             # 整季包优先只在「库里还没有单集」时生效；已有单集就只补缺集，不重下整季包
             allow_pack = (not is_movie) and self._allow_pack(sub)
+
+            def _drop_inflight(rows: list[dict]) -> list[dict]:
+                """盖到在途集的候选（单集或整季包）这轮不提交，免得同一集下两遍。"""
+                if not inflight:
+                    return rows
+                return [x for x in rows if not (row_episodes(x) & inflight)]
+
             for label, rs in chain:
                 p, r = filter_candidates(sub, result["items"], hit_keys,
                                          target_ep=(targets or None), rules_override=rs,
@@ -2331,6 +2364,7 @@ class PtSubscriber(_PluginBase):
                 if not one_by_one and not is_movie and done_eps:
                     p = [x for x in p
                          if not (x.get("episode") and int(x["episode"]) in done_eps)]
+                p = _drop_inflight(p)
                 if label == "主规则":
                     main_rejected = r
                 if p:
@@ -2341,6 +2375,8 @@ class PtSubscriber(_PluginBase):
                     fill_rows.extend(p)
                 else:
                     layer_notes.append(f"{label}（{rs.summary()}）0 命中")
+            passed = _drop_inflight(passed)
+            fill_rows = _drop_inflight(fill_rows)
             entry["rules_used"] = used_label
             entry["rules_summary"] = used_rules.summary()
             # 只提交严格符合规则的资源。曾经为了「点了立即执行必须下到点东西」
@@ -2358,6 +2394,7 @@ class PtSubscriber(_PluginBase):
                 all_rows, _ = filter_candidates(
                     sub, result["items"], hit_keys, rules_override={},
                     target_ep=targets, allow_pack=allow_pack)
+                all_rows = _drop_inflight(all_rows)
                 rule_res = [str(x).lower() for x in (chain[0][1].resolutions or [])]
                 main_spec = ("4k" if "4k" in rule_res else
                              ("1080p" if "1080p" in rule_res else ""))
@@ -2381,6 +2418,7 @@ class PtSubscriber(_PluginBase):
                 _, _, pref_spec = self._last_pick_hint(self.store.hits(), sid)
                 rescue_rows, rescue_text = cross_site_rescue(
                     all_rows, targets, specs=(pref_spec, sub_spec, "4k", "1080p"))
+                rescue_rows = _drop_inflight(rescue_rows)
                 if rescue_rows:
                     passed = sort_candidates(rescue_rows, self.store.prefs())
                     entry["cross_site_fill"] = rescue_text
@@ -5602,6 +5640,109 @@ class PtSubscriber(_PluginBase):
     # 给正在下载的大包留足时间，过了宽限期自动从「已下载资源」台账清掉。
     HIT_LAND_GRACE_HOURS = 24
 
+    def _task_hash_sets(self) -> Dict[str, Optional[set[str]]]:
+        """问下载器当前任务里的种子 hash（小写）→ {下载器名: 集合 | None}。
+
+        None = 这个下载器查不了（没配置 / 连不上 / 超时 / 报错 / 接口不支持），
+        调用方不能把「查不到」当成「任务被删了」；桥不支持或整体出错返回 {}。
+        """
+        fn = getattr(self.bridge, "task_hashes", None)
+        if not callable(fn):
+            return {}
+        try:
+            res = fn()
+        except Exception as exc:  # noqa: BLE001 - 下载器查不了就当未知
+            logger.info(f"[{self.plugin_name}] 已下载台账查询下载器任务跳过："
+                        f"{type(exc).__name__}: {exc}")
+            return {}
+        if not isinstance(res, dict):
+            return {}
+        out: Dict[str, Optional[set[str]]] = {}
+        for key, val in res.items():
+            if val is None:
+                out[str(key)] = None
+                continue
+            try:
+                out[str(key)] = {str(x).strip().lower() for x in val if str(x).strip()}
+            except TypeError:
+                out[str(key)] = None
+        return out
+
+    @staticmethod
+    def _hit_task_state(hit: dict, sets: Dict[str, Optional[set[str]]]) -> Optional[bool]:
+        """提交的种子还在下载器里吗？True=在 / False=已删 / None=查不了。"""
+        h = str(hit.get("hash") or "").strip().lower()
+        if not h:
+            return None
+        name = str(hit.get("downloader") or "").strip()
+        if name:
+            got = sets.get(name)
+            if got is None:
+                return None
+            return h in got
+        # 老记录没记下载器名：任一已配置下载器里有就算在；全查不了才算查不了
+        known = [v for v in sets.values() if v is not None]
+        if not known:
+            return None
+        return any(h in v for v in known)
+
+    def _inflight_eps(self, sub: dict) -> set[int]:
+        """已提交还没入库、且下载器里任务还在的集（「在途集」）。
+
+        没入库不算已下（``delivered_eps`` 不认），但同一集已经在下载器里下着，
+        补搜别再把它当缺集、挑另一条种重复提交。返回本订阅（以及同 TMDB 身份
+        的直下记录）在途的集号；下载器查不了 / 没记 hash → 不当成在途。
+        """
+        if (sub.get("kind") or "series") == "movie":
+            return set()
+        sid = str(sub.get("id") or "")
+        try:
+            tid = int(sub.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        season = sub.get("season")
+        try:
+            hits = self.store.hits()
+        except Exception:  # noqa: BLE001 - 台账读不到就当没有在途
+            return set()
+        cand: list[tuple[dict, list[int]]] = []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            if str(hit.get("status") or "submitted") != "submitted":
+                continue
+            if hit.get("landed") is True and not _ep_numbers(hit.get("landed_eps") or []):
+                continue   # 电影 / 无集号已确认入库 = 已下，不算在途
+            same = str(hit.get("sub_id") or "") == sid
+            if not same and tid:
+                try:
+                    same = (int(hit.get("tmdb_id") or 0) == tid
+                            and str(hit.get("kind") or "series") != "movie"
+                            and (hit.get("season") in (None, "")
+                                 or season in (None, "")
+                                 or str(hit.get("season")) == str(season)))
+                except (TypeError, ValueError):
+                    same = False
+            if not same:
+                continue
+            # 已确认入库的集（landed_eps）不算；同一条记录里还没入库的集（如整包只入库了一部分）
+            # 仍在下载器任务里的话照样算在途，别把它当缺集重复下。
+            landed = set(_ep_numbers(hit.get("landed_eps") or []))
+            eps = _ep_numbers(hit.get("all_eps") or []) or self._hit_eps(hit)
+            eps = [e for e in eps if e not in landed]
+            if eps:
+                cand.append((hit, eps))
+        if not cand:
+            return set()
+        sets = self._task_hash_sets()
+        if not sets:
+            return set()
+        out: set[int] = set()
+        for hit, eps in cand:
+            if self._hit_task_state(hit, sets) is True:
+                out.update(eps)
+        return out
+
     def _reconcile_hits(self, *, force: bool = False) -> int:
         """自动核对「已下载资源」台账：入库过的永久记住，下载器里删了没下完的立刻清掉。
 
@@ -5708,28 +5849,7 @@ class PtSubscriber(_PluginBase):
             if probe["done"]:
                 return
             probe["done"] = True
-            fn = getattr(self.bridge, "task_hashes", None)
-            if not callable(fn):
-                return
-            try:
-                res = fn()
-            except Exception as exc:  # noqa: BLE001 - 下载器查不了就当未知，照旧走宽限期
-                logger.info(f"[{self.plugin_name}] 已下载台账查询下载器任务跳过："
-                            f"{type(exc).__name__}: {exc}")
-                return
-            if isinstance(res, dict):
-                # hash 统一小写比对（下载器可能原样回大写）；None 保持 None＝查不了
-                norm: dict[str, Any] = {}
-                for key, val in res.items():
-                    if val is None:
-                        norm[str(key)] = None
-                    else:
-                        try:
-                            norm[str(key)] = {str(x).strip().lower() for x in val
-                                              if str(x).strip()}
-                        except TypeError:
-                            norm[str(key)] = None
-                probe["sets"] = norm
+            probe["sets"] = self._task_hash_sets()
 
         def _task_present(hit: dict) -> Optional[bool]:
             """提交的种子还在下载器里吗？True=在 / False=已被删 / None=查不了。"""
@@ -5737,18 +5857,7 @@ class PtSubscriber(_PluginBase):
             if not h:
                 return None
             _probe_all()
-            sets = probe["sets"] or {}
-            name = str(hit.get("downloader") or "").strip()
-            if name:
-                got = sets.get(name)
-                if got is None:
-                    return None
-                return h in got
-            # 老记录没记下载器名：任一已配置下载器里有就算在；全查不了才算查不了
-            known = [v for v in sets.values() if v is not None]
-            if not known:
-                return None
-            return any(h in v for v in known)
+            return self._hit_task_state(hit, probe["sets"] or {})
 
         grace = float(getattr(self, "HIT_LAND_GRACE_HOURS", 24) or 24)
         kept: list[dict] = []

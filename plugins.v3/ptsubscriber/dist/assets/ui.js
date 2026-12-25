@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.49';
+const UI_VERSION = '1.5.50';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -292,6 +292,7 @@ const CSS = `
 .pts-hit.open .pts-hit-body{display:block}
 .pts-hit-eps{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-bottom:10px;font-size:11.8px}
 .pts-hit-ep{min-width:24px;text-align:center;padding:1.5px 6px;border-radius:7px;background:var(--soft);color:var(--acc);font-size:11.4px;font-weight:650;border:1px solid rgba(139,92,246,.22)}
+.pts-hit-ep.pending{background:rgba(245,158,11,.16);color:var(--warn);border-color:rgba(245,158,11,.4)}
 .pts-hit .pts-tablewrap{margin-bottom:0;background:var(--sur)}
 .pts-hit-sub{display:block;font-size:11px;color:var(--muted);margin-top:2px}
 /* 执行记录：按订阅归组，一行一个订阅（像文件夹），点开看该订阅每次执行的卡片 */
@@ -3741,6 +3742,7 @@ export function mountUI(root, api, opts) {
     if (st === 'waiting') return el('span', 'pts-badge mid', '等待更新');
     if (st === 'error') return el('span', 'pts-badge warn', '出错');
     if (st === 'fixing') return el('span', 'pts-badge mid', '自动重整');
+    if (st === 'inflight') return el('span', 'pts-badge mid', '待入库');
     if (st === 'skip') return el('span', 'pts-badge', '未到更新日');
     return el('span', 'pts-badge', st || '—');
   }
@@ -3789,6 +3791,29 @@ export function mountUI(root, api, opts) {
       }
     }
     return Array.from(new Set(out)).sort((a, b) => a - b);
+  }
+
+  // v1.10.118：已下载 = 下载完成并入库确认过（landed_eps / 电影 landed）；
+  // 提交了但还没入库的（下载中 / 等整理 / 删了任务未入库）一律标「待入库」，不再写已下载。
+  function hitLandedEpsOf(h) {
+    const out = [];
+    if (h && Array.isArray(h.landed_eps)) {
+      for (const x of h.landed_eps) {
+        const n = Number(x);
+        if (Number.isFinite(n) && n > 0) out.push(n);
+      }
+    }
+    return Array.from(new Set(out)).sort((a, b) => a - b);
+  }
+
+  function hitIsLanded(h) {
+    if (!h) return false;
+    if (h.landed === true) return true;
+    return hitLandedEpsOf(h).length > 0;
+  }
+
+  function hitIsPending(h) {
+    return !!h && String(h.status || 'submitted') === 'submitted' && !hitIsLanded(h);
   }
 
   function hitEpText(h) {
@@ -3850,11 +3875,22 @@ export function mountUI(root, api, opts) {
     for (const h of hits) {
       const key = hitShowOf(h);
       if (!groups.has(key)) {
-        groups.set(key, { key, name: key, hits: [], eps: new Set(), sites: new Set(), res: new Set() });
+        groups.set(key, { key, name: key, hits: [], landedEps: new Set(), pendingEps: new Set(),
+                          landedHits: 0, pendingHits: 0, sites: new Set(), res: new Set() });
       }
       const g = groups.get(key);
       g.hits.push(h);
-      for (const e of hitEpsOf(h)) g.eps.add(e);
+      if (hitIsPending(h)) {
+        g.pendingHits += 1;
+        for (const e of hitEpsOf(h)) g.pendingEps.add(e);
+      } else if (hitIsLanded(h)) {
+        g.landedHits += 1;
+        for (const e of hitLandedEpsOf(h)) g.landedEps.add(e);
+      } else {
+        // 非 submitted 的老记录也还没确认入库：按待入库展示，不写成已下载
+        g.pendingHits += 1;
+        for (const e of hitEpsOf(h)) g.pendingEps.add(e);
+      }
       if (h.site) g.sites.add(String(h.site));
       const r = hitResText(h);
       if (r) g.res.add(r);
@@ -3863,7 +3899,8 @@ export function mountUI(root, api, opts) {
     for (const g of groups.values()) {
       const open = hitOpen.has(g.key);
       const box = el('div', 'pts-hit' + (open ? ' open' : ''));
-      const eps = Array.from(g.eps).sort((a, b) => a - b);
+      const landedEps = Array.from(g.landedEps).sort((a, b) => a - b);
+      const pendingEps = Array.from(g.pendingEps).sort((a, b) => a - b);
       const latestAt = g.hits.reduce((at, h) => (h && h.at && String(h.at) > String(at || '') ? h.at : at), '');
       // 展开后的明细按集号升序排（1、2、3、4…）：以前按提交时间倒序，找漏了哪集很费劲；
       // 同集多条再按提交时间排，整季包（没有单集号）排在最后。
@@ -3878,9 +3915,22 @@ export function mountUI(root, api, opts) {
       row.setAttribute('role', 'button');
       row.tabIndex = 0;
       row.title = open ? '点击收起已下载集数与每条资源的详细记录' : '点击展开已下载集数与每条资源的详细记录';
+      const badges = [];
+      if (landedEps.length) {
+        badges.push(el('span', 'pts-badge ok', `已下载 ${landedEps.length} 集`));
+      } else if (g.landedHits) {
+        badges.push(el('span', 'pts-badge ok', `已下载 ${g.landedHits} 条`));
+      }
+      if (g.pendingHits) {
+        const pText = pendingEps.length ? `待入库 ${pendingEps.length} 集` : `待入库 ${g.pendingHits} 条`;
+        const pBadge = el('span', 'pts-badge mid', pText);
+        pBadge.title = '已提交下载但还没确认入库：不算已下载，入库确认后才写已下载';
+        badges.push(pBadge);
+      }
+      if (!badges.length) badges.push(el('span', 'pts-badge', `记录 ${g.hits.length} 条`));
       row.append(el('span', 'pts-hit-caret', '▶'),
         el('b', 'pts-hit-name', g.name),
-        el('span', 'pts-badge ok', eps.length ? `已下载 ${eps.length} 集` : `已下载 ${g.hits.length} 条`),
+        ...badges,
         el('span', 'pts-hit-meta', `共 ${g.hits.length} 条记录`));
       if (g.sites.size) row.append(el('span', 'pts-hit-meta', '站点：' + Array.from(g.sites).join(' / ')));
       if (g.res.size) row.append(el('span', 'pts-hit-meta', '分辨率：' + Array.from(g.res).join(' / ')));
@@ -3897,16 +3947,36 @@ export function mountUI(root, api, opts) {
       if (open) {
         const body = el('div', 'pts-hit-body');
         const epWrap = el('div', 'pts-hit-eps');
-        epWrap.append(el('span', 'pts-muted', eps.length ? '已下载集数（按集号升序）：' : '已下载记录：'));
-        if (eps.length) {
-          for (const n of eps) {
+        if (landedEps.length) {
+          epWrap.append(el('span', 'pts-muted', '已下载集数（按集号升序）：'));
+          for (const n of landedEps) {
             const chip = el('span', 'pts-hit-ep', String(n));
-            chip.title = `第 ${n} 集`;
+            chip.title = `第 ${n} 集 · 已入库`;
             epWrap.append(chip);
           }
-          const gap = epGapText(eps);
+          const gap = epGapText(landedEps);
           if (gap) epWrap.append(el('span', 'pts-muted', gap));
-        } else {
+        } else if (g.landedHits) {
+          epWrap.append(el('span', 'pts-muted', '已下载：'));
+          for (const h of g.hits.filter(hitIsLanded)) {
+            epWrap.append(el('span', 'pts-hit-ep', h.pack ? '全集' : '正片'));
+          }
+        }
+        if (pendingEps.length) {
+          epWrap.append(el('span', 'pts-muted', '待入库集数（还没入库，不算已下）：'));
+          for (const n of pendingEps) {
+            const chip = el('span', 'pts-hit-ep pending', String(n));
+            chip.title = `第 ${n} 集 · 待入库`;
+            epWrap.append(chip);
+          }
+        } else if (g.pendingHits) {
+          epWrap.append(el('span', 'pts-muted', '待入库（还没入库，不算已下）：'));
+          for (const h of g.hits.filter(hitIsPending)) {
+            epWrap.append(el('span', 'pts-hit-ep pending', h.pack ? '全集' : '正片'));
+          }
+        }
+        if (!epWrap.childNodes.length) {
+          epWrap.append(el('span', 'pts-muted', '记录：'));
           for (const h of g.hits) epWrap.append(el('span', 'pts-hit-ep', h.pack ? '全集' : '正片'));
         }
         body.append(epWrap);
@@ -3918,6 +3988,11 @@ export function mountUI(root, api, opts) {
           const tAt = el('span', 'pts-lg-time', shortTime(h.at));
           tAt.title = h.at || '';
           line.append(tAt);
+          if (hitIsPending(h)) {
+            const pb = el('span', 'pts-badge mid', '待入库');
+            pb.title = '已提交下载但还没确认入库：不算已下载；入库确认后这里会变成已下载';
+            line.append(pb);
+          }
           const epText = hitEpText(h);
           if (epText) line.append(el('span', 'pts-log-chip', epText));
           const resText = hitResText(h);
