@@ -2218,14 +2218,60 @@ def _ep_is_unknown_pack(r: dict) -> bool:
 
 
 def row_ep_label(r: dict) -> str:
-    """列表 / 回执里给这一条标的集数：``第22集`` / ``全24集`` / ``13-24集`` / ``全集``。"""
+    """列表 / 回执里给这一条标的集数：``第22集`` / ``1-8集`` / ``13-24集`` / ``全集``。
+
+    以前只要从第 1 集起算就写成「全8集」，可站点里明明是「第01-08集」
+    （后面还有 09-16、17-24），用户对着站点列表看会以为读错了条目。
+    只有标题自己写了「全N集」（真正完结打包）才保留「全N集」写法。
+    """
     span = row_ep_span(r)
     if not span:
         return "全集" if _ep_is_unknown_pack(r) else ""
     lo, hi = span
     if lo == hi:
         return f"第{lo}集"
-    return f"全{hi}集" if lo == 1 else f"{lo}-{hi}集"
+    if lo == 1:
+        title = str(r.get("title") or "")
+        if re.search(rf"全\s*0*{hi}\s*集", title):
+            return f"全{hi}集"
+    return f"{lo}-{hi}集"
+
+
+def done_eps_label(eps: Iterable[int], *, short: bool = False) -> str:
+    """同一规则下已经下过的集数提示：``已下1-10集`` / ``已下第5集`` / ``已下8集``。
+
+    连续一段（含从 1 开始）写成「已下1-8集」，用户一眼知道下过哪几集；
+    零散几集列出来（``已下3、5集``），再多只报总数。``short`` 给栏菜单用，
+    只报个数（``已下8集``），省出宽度给集数范围和缺集。
+    """
+    nums: list[int] = []
+    for e in eps or []:
+        try:
+            n = int(str(e).strip())
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            nums.append(n)
+    nums = sorted(set(nums))
+    if not nums:
+        return ""
+    if short:
+        return f"已下{len(nums)}集"
+    if len(nums) == 1:
+        return f"已下第{nums[0]}集"
+    segs: list[list[int]] = []
+    for n in nums:
+        if segs and n == segs[-1][1] + 1:
+            segs[-1][1] = n
+        else:
+            segs.append([n, n])
+    if len(segs) == 1:
+        return f"已下{segs[0][0]}-{segs[0][1]}集"
+    parts = [str(a) if a == b else f"{a}-{b}" for a, b in segs]
+    text = "已下" + "、".join(parts) + "集"
+    if len(parts) <= 3 and _dw(text) <= 20:
+        return text
+    return f"已下{len(nums)}集"
 
 
 def row_ep_num(r: dict) -> int | None:
@@ -2320,6 +2366,8 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
         pack_rows = [r for _lo, _hi, r in sorted(packs, key=lambda t: -t[1])]
         lanes.append({
             "key": key,
+            "res": key[0],
+            "codec": key[1],
             "label": f"{key[0]}·{key[1]}",
             "rows": ([numbered[e] for e in sorted(numbered, reverse=True)]
                      + pack_rows + unknown_packs + rest),
@@ -2403,7 +2451,9 @@ def _res_bits_qq(r: dict, *, show_site: bool = False,
     if show_site:
         site = str(r.get("site") or r.get("domain") or "").strip()
         if site:
-            items.append((40, site))
+            # 站点是用户对账用的（站点页 6 条 ↔ QQ 回读逐条对得上），
+            # 优先级提到仅低于年份：宁可挤掉体积也不能把站点名裁没。
+            items.append((95, site))
     return _pack_qq(items, width=width, sep=sep)
 
 
@@ -2681,7 +2731,7 @@ def _render_resources_qq(
                 lines.append(f"【{lane_label(r)}】{counts.get(k, 0)} 条")
                 prev_lane = k
         # 每条内部也是「分栏」样式：序号｜片名，参数 ｜ 分列，主演｜规格 ｜ 分列
-        bits = _res_bits_qq(r, show_site=multi_site, sep="｜")
+        bits = _res_bits_qq(r, show_site=show_site, sep="｜")
         tag = cats[idx - first] if mixed else ""
         lines.append(_qq_title_line(idx, r, tag=tag))
         if bits:
@@ -2704,9 +2754,9 @@ def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
     例::
 
         「剧集王」3 栏 · 到第22集
-        1｜4K·H.265｜22-18集｜缺第3集
-        2｜1080p·H.265｜22-1集
-        3｜1080p·H.264｜22-10集
+        1｜4K·H.265｜3条｜22-18集｜缺第3集
+        2｜1080p·H.265｜6条｜22-1集｜已下3集
+        3｜1080p·H.264｜1条｜22-10集
     """
     items = list(lanes)
     max_ep = max((max(l.get("eps") or [0]) for l in items), default=0)
@@ -2721,18 +2771,35 @@ def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
         if lane.get("other") and not said_other:
             lines.append("—— 以下可能是同名其他作品 ——")
             said_other = True
-        right = lane.get("range") or f"{len(lane.get('rows') or [])} 条"
+        count = len(lane.get("rows") or [])
+        right = lane.get("range") or f"{count} 条"
         miss = str(lane.get("missing") or "")
-        line = f"{i}｜{lane.get('label') or ''}｜{right}"
+        done = str(lane.get("done_short") or "")
+        # 每栏都报条数：站点有 6 条但分成 1080p·H.265(5) + 1080p·H.264(1)
+        # 两栏时，菜单上一眼能看出「没丢，在另一栏」。
+        line = f"{i}｜{lane.get('label') or ''}｜{count}条｜{right}"
+        if done:
+            # 已下提示放缺集前面：一行宽度吃紧时宁可缺集备注被省略号收尾，
+            # 也别把用户新要的「已下N集」裁掉。
+            line += f"｜{done}"
         if miss:
             line += f"｜{miss}"
+            if _dw(line) > 38:
+                # 一行只有 38 宽：缺集备注太长时去掉「第 / 集」省出 3 格，
+                # 至少把缺哪几集都留住，而不是被省略号截掉一半。
+                short_miss = miss
+                if short_miss.startswith("缺第") and short_miss.endswith("集"):
+                    short_miss = "缺" + short_miss[2:-1]
+                cand = line[: -len(miss)] + short_miss
+                if _dw(cand) < _dw(line):
+                    line = cand
         lines.append(_fit_width(line, head_w=38, tail_w=0))
     return "\n".join(lines)
 
 
 def render_lane_view(query: str, lane: dict, *, offset: int = 0,
                      page_size: int | None = None,
-                     hint: dict | None = None) -> str:
+                     hint: dict | None = None, siblings: str = "") -> str:
     """QQ「收 片名」第二屏：某一栏的全部种子，按集数从新到旧，一条三行。"""
     all_rows = list(lane.get("rows") or [])
     total = len(all_rows)
@@ -2759,19 +2826,22 @@ def render_lane_view(query: str, lane: dict, *, offset: int = 0,
         info.append(miss)
     if lane.get("other"):
         info.append("同名其他")
+    done = str(lane.get("done_text") or "")
+    if done:
+        info.append(done)
     lines.append(_fit_width("｜".join(info), head_w=38, tail_w=0))
+    if siblings:
+        lines.append(_fit_width(siblings, head_w=38, tail_w=0))
     # 一屏里混着动漫/剧集/电影才在标题前挂【分类】；同类只在栏头说一次
     cats = [_row_cat(r, hint) for r in items]
     uniq = [c for c in dict.fromkeys(cats) if c]
     uniform = bool(uniq) and len(uniq) == 1 and all(cats)
     mixed = bool(uniq) and not uniform
-    sites = {str(r.get("site") or r.get("domain") or "").strip() for r in items}
-    sites.discard("")
-    multi_site = len(sites) > 1
     for idx in range(first, last + 1):
         r = all_rows[idx - 1]
         ep_label = row_ep_label(r)
-        bits = _res_bits_qq(r, show_site=multi_site, sep="｜",
+        # 每条都带站点名：用户拿 QQ 回读和站点搜索结果一条条对，单站也要看得到。
+        bits = _res_bits_qq(r, show_site=True, sep="｜",
                             show_ep=not ep_label)
         tag = cats[idx - first] if mixed else ""
         lines.append(_qq_title_line(idx, r, tag=tag, lead=ep_label))

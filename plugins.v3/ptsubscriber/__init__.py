@@ -473,7 +473,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.112"
+    plugin_version = "1.10.113"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -5445,6 +5445,63 @@ class PtSubscriber(_PluginBase):
         return (remote_ui.build_lanes(rows[:cut - 1])
                 + remote_ui.build_lanes(rows[cut - 1:], other=True))
 
+    def _mark_lane_done(self, name: str, lanes: list) -> None:
+        """把「同一部片、同一规格栏（分辨率×编码）」已下过的集数写到栏上。
+
+        用户再收同一部片时，菜单 / 栏头要能提示「已下1-10集」，避免重下。
+        只在下载台账 hits 里真有过同片、同规格的提交记录时才写：第一次下、
+        没下过、或换了规格（4K / 1080p、H.265 / H.264）都不提示。
+        集号口径与 hits 一致：多集包按展开后的每一集计，单集计那一集。
+        """
+        for lane in lanes:
+            lane.pop("done_short", None)
+            lane.pop("done_text", None)
+        core = _norm_name(name)
+        if not core or not lanes:
+            return
+        wanted = {(str(l.get("res") or ""), str(l.get("codec") or ""))
+                  for l in lanes}
+        try:
+            hits = self.store.hits()
+        except Exception as exc:  # noqa: BLE001 - 查不到历史就按没下过处理
+            logger.info(f"[{self.plugin_name}] 已下集数统计跳过：{type(exc).__name__}: {exc}")
+            return
+        got: dict[tuple[str, str], set[int]] = {}
+        for hit in hits:
+            if str(hit.get("status") or "submitted") != "submitted":
+                continue
+            who = _norm_name(str(hit.get("show") or hit.get("sub") or ""))
+            if not who or who != core:
+                continue
+            attrs = dict(hit.get("attrs") or {})
+            if not attrs.get("resolutions") and hit.get("resolution"):
+                attrs["resolutions"] = [hit.get("resolution")]
+            res, codec, _tone = remote_ui._row_spec({
+                "attrs": attrs,
+                "title": hit.get("title") or "",
+                "original_title": hit.get("original_title") or "",
+                "description": hit.get("description") or "",
+                "badges": hit.get("badges") or [],
+            })
+            key = (res, codec)
+            if key not in wanted:
+                continue
+            eps = set(_ep_numbers(hit.get("episodes") or []))
+            if hit.get("episode") not in (None, ""):
+                eps.update(_ep_numbers([hit.get("episode")]))
+            if eps:
+                got.setdefault(key, set()).update(eps)
+        for lane in lanes:
+            eps = got.get((str(lane.get("res") or ""), str(lane.get("codec") or "")))
+            if not eps:
+                continue
+            short = remote_ui.done_eps_label(eps, short=True)
+            full = remote_ui.done_eps_label(eps)
+            if short:
+                lane["done_short"] = short
+            if full:
+                lane["done_text"] = full
+
     def _lane_rows(self, name: str, rows: list) -> list:
         """把榜单按规格分栏重排（只归类，不改 ``_rank_rows`` 的排序逻辑）。
 
@@ -5528,6 +5585,7 @@ class PtSubscriber(_PluginBase):
         if not lanes:
             return "这次没搜到可分栏的资源。发「收 片名」重新搜一次。"
         name = str(pending.get("name") or "")
+        self._mark_lane_done(name, lanes)
         plugin_id = self.__class__.__name__
         qq = remote_ui.is_qq()
         lane_idx = pending.get("lane")
@@ -5565,9 +5623,22 @@ class PtSubscriber(_PluginBase):
             if tag not in done:
                 self._fill_cast(rows, name)
                 done.append(tag)
+        # 其他栏也带一句：同片 6 条可能分成两栏（1080p·H.265 5 条 + H.264 1 条），
+        # 开着一栏时提醒「另一栏还有几条」，用户不会以为站点那 6 条被读丢了。
+        sib_parts = []
+        for i, other in enumerate(lanes, 1):
+            if i - 1 == lane_idx:
+                continue
+            cnt = len(other.get("rows") or [])
+            piece = f"{other.get('label') or ''}×{cnt}"
+            done_short = str(other.get("done_short") or "")
+            if done_short:
+                piece += f"({done_short})"
+            sib_parts.append(piece)
+        siblings = ("其他栏 " + "｜".join(sib_parts)) if sib_parts else ""
         text = remote_ui.render_lane_view(
             name, lane, offset=0, page_size=max(1, len(rows)),
-            hint=pending.get("hint") or {})
+            hint=pending.get("hint") or {}, siblings=siblings)
         if qq:
             text += ("\n回序号下这一条；多条回「1-3」\n"
                      "回「全」整栏全部下\n"
