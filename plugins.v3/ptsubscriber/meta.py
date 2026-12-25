@@ -536,7 +536,13 @@ def identify(name: str, kind: str = "series") -> dict:
         rows = []
     if rows:
         top = rows[0]
+        try:
+            tid = int(top.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
         out = {
+            # 带上 TMDB 编号：「已下集数」按媒体库统计时不用再查一次 TMDB
+            "tmdb_id": tid,
             "kind": str(top.get("kind") or ""),
             "is_anim": bool(top.get("is_anim")),
             "year": str(top.get("year") or ""),
@@ -806,17 +812,17 @@ def library_movie(tmdb_id: int, title: str = "", year: Any = "") -> bool | None:
     return None if unknown else False
 
 
-def library_eps(tmdb_id: int, season: int | None = None) -> list[int]:
-    """查 MoviePilot 媒体库（MediaServerItem 表）里已入库的集数。
+def library_eps_checked(tmdb_id: int, season: int | None = None) -> list[int] | None:
+    """查媒体库里已入库的集数；数据库读不到时返回 ``None``（区别于「库里没有」）。
 
-    用户要求「订阅好了可以读取媒体库有没有下载好入库了的补全其它」——
-    已入库的集数直接视为已下过，订阅只补缺失的。查不到就返回空，不影响订阅。
+    自动清理「已下载资源」台账要靠这个区分：``None`` 是查不了、不能据此删记录；
+    ``[]`` 是查到了、库里确实一集都没有。提示类调用仍用 ``library_eps``（失败当空）。
     """
     try:
         rows = _lib_rows(int(tmdb_id))
     except Exception as exc:
         logger.debug(f"[PtSubscriber] 媒体库读取失败：{type(exc).__name__}: {str(exc)[:120]}")
-        return []
+        return None
     eps: set[int] = set()
     for row in rows or []:
         info = getattr(row, "seasoninfo", None) or {}
@@ -838,6 +844,15 @@ def library_eps(tmdb_id: int, season: int | None = None) -> list[int]:
                 if num >= 1:
                     eps.add(num)
     return sorted(eps)
+
+
+def library_eps(tmdb_id: int, season: int | None = None) -> list[int]:
+    """查 MoviePilot 媒体库（MediaServerItem 表）里已入库的集数。
+
+    用户要求「订阅好了可以读取媒体库有没有下载好入库了的补全其它」——
+    已入库的集数直接视为已下过，订阅只补缺失的。查不到就返回空，不影响订阅。
+    """
+    return library_eps_checked(tmdb_id, season) or []
 
 
 def library_info(tmdb_id: int) -> dict:

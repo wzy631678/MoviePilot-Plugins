@@ -41,6 +41,7 @@ from .meta import card as meta_card
 from .meta import identify as meta_identify
 from .meta import air_dates as meta_air_dates
 from .meta import library_eps as meta_library_eps
+from .meta import library_eps_checked as meta_library_eps_checked
 from .meta import library_movie as meta_library_movie
 from .meta import library_info as meta_library_info
 from .meta import transferred_eps as meta_transferred_eps
@@ -63,7 +64,7 @@ from .models import (
     short_title,
 )
 from .mp_adapter import MPBridge
-from .rules import (RULE_OPTIONS, codec_swap_advice, fallback_advice,
+from .rules import (RULE_OPTIONS, codec_swap_advice, fallback_advice, match_rules,
                     parse_fallbacks, parse_rules, rule_chain)
 
 try:
@@ -473,7 +474,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.113"
+    plugin_version = "1.10.114"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1915,6 +1916,10 @@ class PtSubscriber(_PluginBase):
         ``FIX_MAX_TRIES`` 次，成功/放弃都会推一条通知，不刷屏。
         """
         try:
+            self._reconcile_hits()
+        except Exception as exc:  # noqa: BLE001 - 台账对账失败不影响整理自检
+            logger.debug(f"[{self.plugin_name}] 已下载记录自动清理跳过：{type(exc).__name__}: {exc}")
+        try:
             hits = self.store.hits()
             subs = {str(s.get("id") or ""): s for s in self.store.subs()}
         except Exception as exc:  # noqa: BLE001 - 台账读不到就下轮再来
@@ -2626,6 +2631,7 @@ class PtSubscriber(_PluginBase):
                     # 身份随台账走：订阅后来被删了，自检仍能按这个 TMDB ID 判认错
                     "tmdb_id": sub.get("tmdb_id") or 0,
                     "kind": sub.get("kind") or "series",
+                    "season": sub.get("season"),
                     "status": "submitted",
                     # 站点 / 分辨率 / 集数 / 编码 / 字幕 / 大小 / 发布时间等
                     **_hit_extra(pick),
@@ -3653,6 +3659,12 @@ class PtSubscriber(_PluginBase):
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
     def api_logs(self) -> dict:
+        # 打开「运行记录 / 已下载资源」时顺手对一次账：只留下媒体库里真存着的集，
+        # 下载器删了 / 没入库 / 入库后又删掉的旧记录自动清掉，不再误判「已下载」。
+        try:
+            self._reconcile_hits()
+        except Exception as exc:  # noqa: BLE001 - 对账失败不能影响日志加载
+            logger.debug(f"[{self.plugin_name}] 已下载记录自动清理跳过：{type(exc).__name__}: {exc}")
         return {"ok": True, "logs": self.store.logs(), "hits": self.store.hits(),
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
@@ -5363,8 +5375,10 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001
             return f"搜索失败：{type(exc).__name__}: {str(exc)[:140]}"
 
-        # 只按集数过滤，不套订阅规则；但默认规格按「固定设置」里的规则筛：
-        # 回复里带了清晰度（如「1 1080P」）就按它，没带就按固定设置里的默认规则。
+        # 只按集数过滤，不套订阅规则：先把「标题/集数能对上」的资源全部留下，
+        # 再按固定设置（回复里带了清晰度如「1 1080P」就按它，没带按默认规则）
+        # 标出哪些是规则栏；不满足规则的「其它规则」栏也照样分栏列出来，
+        # 想换 4K / H.264 时可以直接开栏下（以前这里直接滤掉，只剩一栏）。
         pseudo = {
             "include_words": "", "exclude_words": "",
             "ep_start": intent.get("ep_start"), "ep_end": intent.get("ep_end"),
@@ -5378,8 +5392,22 @@ class PtSubscriber(_PluginBase):
         rules_override = dict(defaults.get("rules") or {})
         if intent.get("resolution"):
             rules_override["resolutions"] = [str(intent["resolution"])]
+        try:
+            rules_obj = parse_rules(rules_override)
+        except Exception:  # noqa: BLE001 - 规则坏了就按不限规则展示，别让收资源崩掉
+            rules_obj = parse_rules({})
         passed, _ = filter_candidates(pseudo, result.get("items") or [], set(),
-                                      rules_override=rules_override)
+                                      rules_override={})
+        rules_active = not rules_obj.is_empty()
+        if rules_active:
+            for r in passed:
+                ok, why = match_rules(
+                    r.get("attrs") or {}, rules_obj,
+                    size_gb=r.get("size_gb"), seeders=r.get("seeders"),
+                    grabs=r.get("grabs"))
+                r["_rule_ok"] = bool(ok)
+                if not ok:
+                    r["_rule_why"] = why
         passed = self._rank_rows(name, passed, self.store.prefs())
 
         # 带了年份就只留那一年：同名作品（天下第一 2005 剧集 / 1983 电影）靠这一条分开
@@ -5419,10 +5447,17 @@ class PtSubscriber(_PluginBase):
         # 回栏号再看这一栏从新到旧的全部种子。QQ / 飞书 / 微信统一用这一套；
         # 订阅预览（mode=preview）仍走原来的平铺列表。
         lanes = self._build_lanes(name, passed)
+        if rules_active:
+            # 规则栏（默认下载）排前，其它规则栏接后；栏上标出规则栏 / 其它规则
+            for lane in lanes:
+                lane["rule"] = bool(lane.get("rule", True))
+                lane["rule_label"] = "规则栏" if lane["rule"] else "其它规则"
+            lanes = self._order_lanes(lanes)
         rows = [r for lane in lanes for r in lane["rows"]]
         pending = {"name": name, "token": result.get("token") or "",
                    "rows": rows, "all_rows": rows, "offset": 0,
                    "ep_start": intent.get("ep_start"),
+                   "season": intent.get("season"),
                    "kind": intent.get("kind") or "series",
                    "year": year, "note": note, "hint": hint,
                    "chosen": dict(intent.get("chosen") or {}),
@@ -5445,34 +5480,86 @@ class PtSubscriber(_PluginBase):
         return (remote_ui.build_lanes(rows[:cut - 1])
                 + remote_ui.build_lanes(rows[cut - 1:], other=True))
 
-    def _mark_lane_done(self, name: str, lanes: list) -> None:
-        """把「同一部片、同一规格栏（分辨率×编码）」已下过的集数写到栏上。
+    @staticmethod
+    def _order_lanes(lanes: list) -> list:
+        """规则栏（默认下载）排前、其它规则栏接后；同名其他作品的栏始终在最后。"""
+        main = [l for l in lanes if not l.get("other")]
+        other = [l for l in lanes if l.get("other")]
+        return ([l for l in main if l.get("rule", True)]
+                + [l for l in main if not l.get("rule", True)]
+                + [l for l in other if l.get("rule", True)]
+                + [l for l in other if not l.get("rule", True)])
 
-        用户再收同一部片时，菜单 / 栏头要能提示「已下1-10集」，避免重下。
-        只在下载台账 hits 里真有过同片、同规格的提交记录时才写：第一次下、
-        没下过、或换了规格（4K / 1080p、H.265 / H.264）都不提示。
-        集号口径与 hits 一致：多集包按展开后的每一集计，单集计那一集。
+    @staticmethod
+    def _hit_eps(hit: dict) -> list[int]:
+        """一条下载台账记录覆盖的集号：先看记下的 episodes/episode，再从标题补认。"""
+        eps = set(_ep_numbers(hit.get("episodes") or []))
+        if hit.get("episode") not in (None, ""):
+            eps.update(_ep_numbers([hit.get("episode")]))
+        if not eps:
+            try:
+                span = remote_ui.row_ep_span(hit)
+            except Exception:  # noqa: BLE001 - 老记录字段不全，认不出就当没有
+                span = None
+            if span:
+                eps.update(range(span[0], span[1] + 1))
+        return sorted(eps)
+
+    def _mark_lane_done(self, name: str, lanes: list, *, tmdb_id: int = 0,
+                        kind: str = "series", season: Optional[int] = None) -> None:
+        """把「同一部片、已真正入库」的集数写到栏上：已下 N 集 / 已下1-10集。
+
+        口径以**媒体库现存数据**为准（MediaServerItem.seasoninfo）：
+        - 下载器只是提交过、还没入库 / 入库后又被删掉的集 —— 不算；
+        - 台账 hits 只用来判断「这集是哪一栏（分辨率×编码）下过的」，
+          集号是否还算已下载，一律和媒体库取交集；
+        - 查不到 TMDB / 媒体库 / 库里一集都没有 —— 不提示（宁缺勿错）；
+        - 规则栏才显示（固定设置未变时它就是默认栏）；其它规则栏只有在
+          台账里确实用同一规格下过、且集还在库里时才提示。
         """
         for lane in lanes:
             lane.pop("done_short", None)
             lane.pop("done_text", None)
         core = _norm_name(name)
-        if not core or not lanes:
+        if not core or not lanes or str(kind) == "movie":
             return
-        wanted = {(str(l.get("res") or ""), str(l.get("codec") or ""))
-                  for l in lanes}
+        try:
+            tid = int(tmdb_id or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        if not tid:
+            try:
+                info = meta_identify(name, kind) or {}
+                tid = int(info.get("tmdb_id") or 0)
+            except Exception as exc:  # noqa: BLE001 - 认不出片就不提示
+                logger.info(f"[{self.plugin_name}] 已下集数识别跳过：{type(exc).__name__}: {exc}")
+                tid = 0
+        if not tid:
+            return
+        try:
+            lib = meta_library_eps_checked(tid, season)
+        except Exception as exc:  # noqa: BLE001 - 媒体库查不了就按没下过处理
+            logger.info(f"[{self.plugin_name}] 已下集数读取媒体库跳过：{type(exc).__name__}: {exc}")
+            return
+        if not lib:
+            return
+        lib_set = {int(x) for x in lib if int(x) > 0}
+        if not lib_set:
+            return
         try:
             hits = self.store.hits()
-        except Exception as exc:  # noqa: BLE001 - 查不到历史就按没下过处理
-            logger.info(f"[{self.plugin_name}] 已下集数统计跳过：{type(exc).__name__}: {exc}")
-            return
+        except Exception as exc:  # noqa: BLE001 - 台账读不到就只看规则栏兜底
+            logger.info(f"[{self.plugin_name}] 已下集数读台账跳过：{type(exc).__name__}: {exc}")
+            hits = []
         got: dict[tuple[str, str], set[int]] = {}
+        show_hits = 0
         for hit in hits:
             if str(hit.get("status") or "submitted") != "submitted":
                 continue
             who = _norm_name(str(hit.get("show") or hit.get("sub") or ""))
             if not who or who != core:
                 continue
+            show_hits += 1
             attrs = dict(hit.get("attrs") or {})
             if not attrs.get("resolutions") and hit.get("resolution"):
                 attrs["resolutions"] = [hit.get("resolution")]
@@ -5483,16 +5570,17 @@ class PtSubscriber(_PluginBase):
                 "description": hit.get("description") or "",
                 "badges": hit.get("badges") or [],
             })
-            key = (res, codec)
-            if key not in wanted:
-                continue
-            eps = set(_ep_numbers(hit.get("episodes") or []))
-            if hit.get("episode") not in (None, ""):
-                eps.update(_ep_numbers([hit.get("episode")]))
+            eps = set(self._hit_eps(hit)) & lib_set
             if eps:
-                got.setdefault(key, set()).update(eps)
+                got.setdefault((res, codec), set()).update(eps)
+        rule_lanes = [l for l in lanes if l.get("rule", True) and not l.get("other")]
+        if not got and not show_hits and len(rule_lanes) == 1:
+            # 台账里一条同片记录都没有（刚用插件 / 记录已清）：唯一规则栏直接以入库为准
+            only = rule_lanes[0]
+            got[(str(only.get("res") or ""), str(only.get("codec") or ""))] = set(lib_set)
         for lane in lanes:
-            eps = got.get((str(lane.get("res") or ""), str(lane.get("codec") or "")))
+            key = (str(lane.get("res") or ""), str(lane.get("codec") or ""))
+            eps = got.get(key)
             if not eps:
                 continue
             short = remote_ui.done_eps_label(eps, short=True)
@@ -5501,6 +5589,170 @@ class PtSubscriber(_PluginBase):
                 lane["done_short"] = short
             if full:
                 lane["done_text"] = full
+
+    # 已提交多久还没进媒体库就视作失效提交（下载器删了 / 没下完 / 入库后又删了）：
+    # 给正在下载的大包留足时间，过了宽限期自动从「已下载资源」台账清掉。
+    HIT_LAND_GRACE_HOURS = 24
+
+    def _reconcile_hits(self, *, force: bool = False) -> int:
+        """自动清理「已下载资源」台账：已下载只认媒体库里真正存着的集。
+
+        - 集还在媒体库 → 保留（只删掉一部分的，记录收缩成还在库的集数）；
+        - 已过宽限期、媒体库查得到但不在库里（下载器里删了 / 没下完 / 入库后删了）
+          → 清掉；老台账没记集号、认不出入库情况的也一并清掉；
+        - 宽限期内的提交视为还在下载，先保留；媒体库查不了（数据库不可用）
+          或认不出是哪部片的记录保持原样，宁可不删。
+        返回本次清理 / 收缩的条数。
+        """
+        now_ts = time.time()
+        last = float(getattr(self, "_hits_reconciled_at", 0.0) or 0.0)
+        if not force and now_ts - last < 300:
+            return 0
+        self._hits_reconciled_at = now_ts
+        try:
+            hits = self.store.hits()
+        except Exception:  # noqa: BLE001 - 台账读不到下轮再来
+            return 0
+        if not hits:
+            return 0
+        try:
+            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
+        except Exception:  # noqa: BLE001
+            subs = {}
+        try:
+            now_dt = self._now_dt().replace(tzinfo=None)
+        except Exception:  # noqa: BLE001
+            now_dt = None
+        tid_cache: dict[tuple[str, str], int] = {}
+        lib_cache: dict[tuple[int, int], Optional[set[int]]] = {}
+        # 老记录没存 tmdb_id 才要现查 TMDB：每次最多认 12 部，别让打开「已下载资源」
+        # 等 TMDB 等到转圈；剩下的等下轮（5 分钟巡检 / 下次打开）接着认。
+        ident_left = [12]
+
+        def _tid_of(hit: dict, sub: dict) -> int:
+            try:
+                tid = int(hit.get("tmdb_id") or (sub or {}).get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tid = 0
+            if tid:
+                return tid
+            show = str(hit.get("show") or (sub or {}).get("name") or "").strip()
+            if not show:
+                return 0
+            kind = str(hit.get("kind") or (sub or {}).get("kind") or "series")
+            ck = (_norm_name(show), kind)
+            if ck in tid_cache:
+                return tid_cache[ck]
+            tid = 0
+            if ident_left[0] > 0:
+                ident_left[0] -= 1
+                try:
+                    info = meta_identify(show, kind) or {}
+                    tid = int(info.get("tmdb_id") or 0)
+                except Exception:  # noqa: BLE001 - 认不出是哪部就不动这条记录
+                    tid = 0
+            tid_cache[ck] = tid
+            return tid
+
+        def _age_hours(hit: dict) -> float:
+            raw = str(hit.get("at") or "")[:19]
+            if not raw or now_dt is None:
+                return 1e9
+            try:
+                from datetime import datetime
+
+                at = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+                return max(0.0, (now_dt - at).total_seconds() / 3600.0)
+            except (TypeError, ValueError):
+                return 1e9
+
+        grace = float(getattr(self, "HIT_LAND_GRACE_HOURS", 24) or 24)
+        kept: list[dict] = []
+        changed = 0
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            if str(hit.get("status") or "submitted") != "submitted":
+                kept.append(hit)
+                continue
+            # 整理自检还在重试的提交（认错片等待重整）先不动，交给自检收敛
+            if str(hit.get("fix_state") or "") in ("failed", "wrong", "retrying"):
+                kept.append(hit)
+                continue
+            sub = subs.get(str(hit.get("sub_id") or "")) or {}
+            tid = _tid_of(hit, sub)
+            if not tid:
+                kept.append(hit)
+                continue
+            settled = _age_hours(hit) >= grace
+            kind = str(hit.get("kind") or sub.get("kind") or "series")
+            if kind == "movie":
+                title = str(hit.get("show") or sub.get("meta_title") or sub.get("name") or "")
+                try:
+                    in_lib = meta_library_movie(tid, title, "")
+                except Exception:  # noqa: BLE001
+                    in_lib = None
+                if in_lib is False and settled:
+                    changed += 1
+                    continue
+                kept.append(hit)
+                continue
+            season_raw = hit.get("season")
+            if season_raw in (None, ""):
+                season_raw = sub.get("season")
+            try:
+                season = int(season_raw) if season_raw not in (None, "") else None
+            except (TypeError, ValueError):
+                season = None
+            ck = (tid, int(season or 0))
+            if ck not in lib_cache:
+                try:
+                    lib = meta_library_eps_checked(tid, season)
+                except Exception:  # noqa: BLE001
+                    lib = None
+                lib_cache[ck] = None if lib is None else {int(x) for x in lib if int(x) > 0}
+            lib = lib_cache[ck]
+            if lib is None:
+                kept.append(hit)
+                continue
+            eps = self._hit_eps(hit)
+            if eps:
+                still = sorted(set(eps) & lib)
+                if not still:
+                    if settled:
+                        changed += 1
+                        continue
+                    kept.append(hit)
+                    continue
+                if len(still) < len(eps):
+                    # 部分集已删：记录按媒体库现存集数收缩，不再显示已删掉的集
+                    new_hit = dict(hit)
+                    if len(still) == 1:
+                        new_hit["episode"] = still[0]
+                        new_hit["episodes"] = []
+                    else:
+                        new_hit["episode"] = None
+                        new_hit["episodes"] = still
+                    new_hit["pack"] = len(still) > 1
+                    new_hit["lib_trimmed"] = True
+                    kept.append(new_hit)
+                    changed += 1
+                    continue
+                kept.append(hit)
+                continue
+            # 老台账没记集号：宽限期后清掉（无法确认入库的旧记录最容易误判）
+            if settled:
+                changed += 1
+                continue
+            kept.append(hit)
+        if changed:
+            try:
+                self.store.save_hits(kept)
+            except Exception as exc:  # noqa: BLE001 - 写不回就下轮再清
+                logger.info(f"[{self.plugin_name}] 已下载记录清理写回失败：{type(exc).__name__}: {exc}")
+                return 0
+            logger.info(f"[{self.plugin_name}] 已下载记录自动清理 {changed} 条（以媒体库入库数据为准）")
+        return changed
 
     def _lane_rows(self, name: str, rows: list) -> list:
         """把榜单按规格分栏重排（只归类，不改 ``_rank_rows`` 的排序逻辑）。
@@ -5585,7 +5837,15 @@ class PtSubscriber(_PluginBase):
         if not lanes:
             return "这次没搜到可分栏的资源。发「收 片名」重新搜一次。"
         name = str(pending.get("name") or "")
-        self._mark_lane_done(name, lanes)
+        chosen = pending.get("chosen") or {}
+        try:
+            chosen_tid = int(chosen.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            chosen_tid = 0
+        self._mark_lane_done(
+            name, lanes, tmdb_id=chosen_tid,
+            kind=str(pending.get("kind") or chosen.get("kind") or "series"),
+            season=pending.get("season"))
         plugin_id = self.__class__.__name__
         qq = remote_ui.is_qq()
         lane_idx = pending.get("lane")
@@ -5633,7 +5893,7 @@ class PtSubscriber(_PluginBase):
             piece = f"{other.get('label') or ''}×{cnt}"
             done_short = str(other.get("done_short") or "")
             if done_short:
-                piece += f"({done_short})"
+                piece += f"（{done_short}）"
             sib_parts.append(piece)
         siblings = ("其他栏 " + "｜".join(sib_parts)) if sib_parts else ""
         text = remote_ui.render_lane_view(
@@ -5902,6 +6162,11 @@ class PtSubscriber(_PluginBase):
         for c in done:
             got = rows_by_key.get(str(c.get("key"))) or {}
             title = c.get("display_title") or c.get("title") or ""
+            chosen = pending.get("chosen") or {}
+            try:
+                tmdb_id = int(chosen.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tmdb_id = 0
             self.store.add_hit({
                 "sub_id": sub_id, "sub": "远程直下" if not sub_id else "订阅先手",
                 "show": str(pending.get("name") or ""),
@@ -5909,6 +6174,10 @@ class PtSubscriber(_PluginBase):
                 "title": title,
                 "downloader": result.get("downloader"), "status": "submitted",
                 "hash": got.get("hash") or "", "path": got.get("path") or "",
+                # 身份随台账走：「已下载资源」对账（只认入库）和已下提示都要用
+                "tmdb_id": tmdb_id,
+                "kind": str(pending.get("kind") or "series"),
+                "season": pending.get("season"),
                 **_hit_extra({**c, "title": title}),
             })
             # 远程直下也记偏好：QQ/微信里挑过 H.265，网页订阅下一轮就跟着用 H.265

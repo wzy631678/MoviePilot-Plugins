@@ -286,6 +286,11 @@ class Store:
         items.insert(0, {**hit, "at": _now()})
         self.backend.save("hits", items[: self.hit_limit])
 
+    def save_hits(self, items: list[dict]) -> None:
+        """整体写回「已下载资源」台账（自动清理 / 对账收缩时用）。"""
+        clean = [x for x in (items or []) if isinstance(x, dict)]
+        self.backend.save("hits", clean[: self.hit_limit])
+
     def update_hit(self, key: str, **fields) -> bool:
         """按去重键（或 hash / 下载目录）更新一条提交台账。
 

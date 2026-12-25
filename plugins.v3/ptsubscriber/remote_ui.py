@@ -2331,7 +2331,9 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
 
     栏内按集数从新到旧（第22集 → 第1集）；同一集多个版本只留榜单里最靠前的那条；
     没集号的（整季包、电影）排在带集号的后面，保持榜单原顺序。
-    每项：``key / label / rows / eps / range / missing / other``。
+    每项：``key / label / rows / eps / range / missing / other / rule``。
+    ``rule`` 表示这一栏是否命中固定规则（默认下载的「规则栏」）：资源行带
+    ``_rule_ok`` 标记时按它算（同栏有一条命中就算规则栏），没带标记时默认 True。
     """
     buckets: dict[tuple[str, str], list[dict]] = {}
     for r in rows:
@@ -2364,6 +2366,8 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
         # 单集从新到旧；整季包接在后面（覆盖集数多的在前），保持同分原顺序；
         # 认不出集数的（电影 / 没有集号的合集）放最后。
         pack_rows = [r for _lo, _hi, r in sorted(packs, key=lambda t: -t[1])]
+        flags = [r.get("_rule_ok") for r in buckets[key]
+                 if isinstance(r.get("_rule_ok"), bool)]
         lanes.append({
             "key": key,
             "res": key[0],
@@ -2375,6 +2379,8 @@ def build_lanes(rows: Iterable[dict], *, other: bool = False) -> list[dict]:
             "range": _ep_range_text(eps),
             "missing": _ep_missing_text(eps),
             "other": bool(other),
+            # 规则栏（固定设置命中的默认栏）：有一行命中规则就算；未标注时默认 True
+            "rule": any(flags) if flags else True,
         })
     return lanes
 
@@ -2766,11 +2772,25 @@ def render_lane_menu(query: str, lanes: Iterable[dict], *, cat_note: str = "",
     lines = [_fit_width(head, head_w=38, tail_w=0)]
     if note:
         lines.append(note)
+    # 有「其它规则」栏时才插分组标题：规则栏排前（默认下它，下载1 就是它），
+    # 其它规则栏列出不满足固定设置的规格（4K / 其它编码），想下也能开栏下。
+    labels = [str(l.get("rule_label") or "") for l in items]
+    show_heads = any(x == "其它规则" for x in labels)
     said_other = False
+    said_rule_head = False
+    said_other_head = False
     for i, lane in enumerate(items, 1):
         if lane.get("other") and not said_other:
             lines.append("—— 以下可能是同名其他作品 ——")
             said_other = True
+        if show_heads and not lane.get("other"):
+            is_rule = lane.get("rule", True)
+            if is_rule and not said_rule_head:
+                lines.append("—— 规则栏（默认下载）——")
+                said_rule_head = True
+            elif not is_rule and not said_other_head:
+                lines.append("—— 其它规则（不满足固定设置）——")
+                said_other_head = True
         count = len(lane.get("rows") or [])
         right = lane.get("range") or f"{count} 条"
         miss = str(lane.get("missing") or "")
@@ -2816,6 +2836,10 @@ def render_lane_view(query: str, lane: dict, *, offset: int = 0,
     # 第一行当消息标题（宿主加粗）：片名 + 规格；总数 / 集数范围 / 缺集放正文
     # 第一行，免得长片名把「缺第几集」挤成省略号。
     head = f"「{query}」{label}" if label else f"「{query}」"
+    rule_label = str(lane.get("rule_label") or "")
+    if rule_label:
+        # 规则栏 / 其它规则直接写在标题上：不占正文宽度，也一眼知道这栏受不受固定设置约束
+        head += f"（{rule_label}）"
     lines = [_fit_width(head, head_w=38, tail_w=0)]
     info = [f"共{total}条"]
     rng = str(lane.get("range") or "")
