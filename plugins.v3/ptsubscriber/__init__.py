@@ -552,7 +552,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.130"
+    plugin_version = "1.10.131"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -4747,14 +4747,19 @@ class PtSubscriber(_PluginBase):
         # 打开「运行记录 / 已下载资源 / 下载中」时顺手做两件事：
         # 1) 问下载器当前任务的实时状态（下载中 / 已下完 / 已不在）；
         # 2) 对一次账：只留下媒体库里真存着的集，下载器删了 / 没入库的旧记录自动清掉。
+        # v1.10.131：只查**一次**下载器（task_full_rows 全量详情），「待入库 / 下载中」
+        # 全部从这一份已读好的数据派生（_states_from_full），已下完的种子不再重复挂载。
         states: Optional[dict] = None
-        if callable(getattr(self.bridge, "task_states", None)):
+        full: Optional[dict] = None
+        if callable(getattr(self.bridge, "task_full_rows", None)):
             try:
-                states = self._task_state_map()
+                full = self._task_full_map()
             except Exception as exc:  # noqa: BLE001 - 状态拿不到不能影响日志加载
-                logger.debug(f"[{self.plugin_name}] 下载器任务状态读取跳过：{type(exc).__name__}: {exc}")
-                states = {}
-            if not states:
+                logger.debug(f"[{self.plugin_name}] 下载器任务详情读取跳过：{type(exc).__name__}: {exc}")
+                full = {}
+            if full:
+                states = self._states_from_full(full)
+            else:
                 states = None   # 回退到 hash 探测 / 全部按未知处理
         try:
             self._reconcile_hits(states=states)
@@ -4763,9 +4768,10 @@ class PtSubscriber(_PluginBase):
         hits = self.store.hits()
         try:
             downloading = self._downloading_rows(hits, states or {})
-            # 自添种子（不在插件台账、用户直接往下载器加的）也列进来，按来源分类
+            # 自添种子（不在插件台账、用户直接往下载器加的）也列进来，按来源分类；
+            # 复用同一份 full（不再单独查一次下载器）
             try:
-                downloading += self._selfadd_download_rows(states)
+                downloading += self._selfadd_download_rows(states, full)
             except Exception as exc:  # noqa: BLE001 - 自添列表算不出不能影响下载中加载
                 logger.debug(f"[{self.plugin_name}] 自添下载列表计算跳过：{type(exc).__name__}: {exc}")
             # 下载器里已经下完、只等刮削整理的：立刻再对一次账，入库确认了就本轮
@@ -4775,7 +4781,7 @@ class PtSubscriber(_PluginBase):
                 hits = self.store.hits()
                 downloading = self._downloading_rows(hits, states or {})
                 try:
-                    downloading += self._selfadd_download_rows(states)
+                    downloading += self._selfadd_download_rows(states, full)
                 except Exception as exc:  # noqa: BLE001 - 同上
                     logger.debug(f"[{self.plugin_name}] 自添下载列表重算跳过：{type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001 - 下载中列表算不出不能影响日志加载
@@ -6928,6 +6934,36 @@ class PtSubscriber(_PluginBase):
         return {str(k): (None if v is None else set(v.keys()))
                 for k, v in states.items()}
 
+    @staticmethod
+    def _states_from_full(full: Optional[dict]) -> Dict[str, Optional[dict]]:
+        """从「任务全量详情」映射派生「任务状态」映射，避免再问一遍下载器。
+
+        ``_task_full_map`` 返回的每行已含 ``done`` / ``progress`` / ``seeders`` /
+        ``leechers``，与 ``_task_state_map`` 需要的字段一致；这里直接取子集，
+        让「下载中 / 待入库」整屏只查询一次下载器，已下完的数据不再重复挂载。
+        """
+        if not isinstance(full, dict):
+            return {}
+        out: Dict[str, Optional[dict]] = {}
+        for key, val in full.items():
+            if not isinstance(val, dict):
+                out[str(key)] = None
+                continue
+            norm: Dict[str, dict] = {}
+            for h, st in val.items():
+                hh = str(h or "").strip().lower()
+                if not hh:
+                    continue
+                st = st if isinstance(st, dict) else {}
+                norm[hh] = {
+                    "done": st.get("done"),
+                    "progress": st.get("progress"),
+                    "seeders": st.get("seeders"),
+                    "leechers": st.get("leechers"),
+                }
+            out[str(key)] = norm
+        return out
+
     def _task_full_map(self) -> Dict[str, Optional[dict]]:
         """问下载器当前全部任务（带种子名 / 保存路径 / 分类）。
 
@@ -7048,12 +7084,15 @@ class PtSubscriber(_PluginBase):
             out.append(row)
         return out
 
-    def _selfadd_download_rows(self, states: Optional[dict] = None) -> list[dict]:
+    def _selfadd_download_rows(self, states: Optional[dict] = None,
+                               full: Optional[dict] = None) -> list[dict]:
         """「下载中」栏补充：自添种子（不在插件台账、用户直接往下载器加的）。
 
         从下载器读**全部**任务，任务 hash 不在插件台账任何 hits 的 hash 里 = 自添。
         返回行带 ``source="自添"``、``live_state``（downloading / ready）、``live_progress``，
         以及 ``name``（种子名）；供前端按来源分类展示。读不到 / 没有就返回空。
+        ``full`` 由调用方传入（``api_logs`` 只查一次下载器的全量详情），
+        传 ``None`` 时兜底自己查一遍（对账等其它路径仍可独立调用）。
         """
         try:
             hits = self.store.hits()
@@ -7067,7 +7106,8 @@ class PtSubscriber(_PluginBase):
                 v = str(hit.get(f) or "").strip().lower()
                 if v:
                     known.add(v)
-        full = self._task_full_map()
+        if full is None:
+            full = self._task_full_map()
         if not full:
             return []
         out: list[dict] = []
