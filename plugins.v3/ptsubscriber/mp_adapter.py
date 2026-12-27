@@ -352,6 +352,37 @@ class MPBridge:
         return None
 
     @classmethod
+    def _task_peer_count(cls, row, swarm_fields, conn_fields):
+        """取种子「做种 / 下载人数」，优先群内总数，读不到再退回连接数。
+
+        qBittorrent 的 ``num_complete`` / ``num_incomplete`` 是**群内**做种 / 下载
+        总数（来自 tracker），``num_seeds`` / ``num_leechs`` 只是本机**已连接**的
+        对等数——做种时连接数常为 0（自己是唯一做种 / 没连到别人），用户要看的
+        「当前做种人数」应是群内总数。Transmission 的 ``seeders`` / ``leechers``
+        本身就是群内数。所以先试群内字段（返回正数就用），没有 / 为 0 再退连接数，
+        都读不到返回 None（界面显示为空，不显示 0 误导）。
+        """
+        for field in (*swarm_fields, *conn_fields):
+            val = cls._task_row_value(row, (field,))
+            try:
+                n = int(float(val))
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                return n
+        # 全 0 / 读不到：退回「第一个能读出的非负值」——群内或连接哪个字段存在
+        # 都接受，只有真的读不到才 None。避免群内为 0 但连接有值时误显示 0。
+        for field in (*swarm_fields, *conn_fields):
+            val = cls._task_row_value(row, (field,))
+            try:
+                n = int(float(val))
+            except (TypeError, ValueError):
+                continue
+            if n >= 0:
+                return n
+        return None
+
+    @classmethod
     def _task_row_state(cls, row) -> dict[str, object]:
         """一条下载器任务的进度：``done``（下完没有）/ ``progress``（0~100 百分比）。"""
         raw_prog = cls._task_row_value(
@@ -433,11 +464,14 @@ class MPBridge:
                 st = self._task_row_state(row)
                 out[h] = {
                     "done": st.get("done"), "progress": st.get("progress"),
-                    # 做种 / 下载人数：qB 用 num_seeds / num_leechs，TR 用 seeders / leechers
-                    "seeders": self._task_row_value(
-                        row, ("num_seeds", "num_complete", "seeders", "seed_count")),
-                    "leechers": self._task_row_value(
-                        row, ("num_leechs", "num_incomplete", "leechers", "leech_count", "peers")),
+                    # 做种 / 下载人数：优先群内总数（qB num_complete / num_incomplete，
+                    # TR seeders / leechers），读不到退连接数（num_seeds / num_leechs）
+                    "seeders": self._task_peer_count(
+                        row, ("num_complete", "seeders", "seed_count"),
+                        ("num_seeds",)),
+                    "leechers": self._task_peer_count(
+                        row, ("num_incomplete", "leechers", "leech_count"),
+                        ("num_leechs", "peers")),
                 }
         return out
 
@@ -463,12 +497,13 @@ class MPBridge:
             save_path = self._task_row_value(
                 row, ("save_path", "content_path", "download_path", "path"))
             category = self._task_row_value(row, ("category", "labels", "tags"))
-            # 做种 / 下载人数：qB 用 num_seeds / num_leechs，Transmission 用 seeders / leechers。
-            # peers 是下载人数（leechers），只归 leechers，不能同时当 seeders。
-            seeders = self._task_row_value(
-                row, ("num_seeds", "num_complete", "seeders", "seed_count"))
-            leechers = self._task_row_value(
-                row, ("num_leechs", "num_incomplete", "leechers", "leech_count", "peers"))
+            # 做种 / 下载人数：优先群内总数（qB num_complete / num_incomplete，
+            # TR seeders / leechers），读不到退连接数（num_seeds / num_leechs）。
+            # peers 只归下载人数（leechers），不能同时当做种。
+            seeders = self._task_peer_count(
+                row, ("num_complete", "seeders", "seed_count"), ("num_seeds",))
+            leechers = self._task_peer_count(
+                row, ("num_incomplete", "leechers", "leech_count"), ("num_leechs", "peers"))
             out[h] = {
                 "done": st.get("done"), "progress": st.get("progress"),
                 "name": str(name or "").strip() if name is not None else "",

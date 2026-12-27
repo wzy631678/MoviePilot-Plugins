@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.59';
+const UI_VERSION = '1.5.60';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -4054,128 +4054,190 @@ export function mountUI(root, api, opts) {
     p.append(list);
   }
 
-  // ---- 下载中：读下载器实时状态（还在下 / 已下完等待刮削入库），入库后自动进「已下载资源」 ----
+  // ---- 下载中：读下载器实时状态（真正还在下的种子），已下完的挪「待入库」，入库后自动进「已下载资源」 ----
+  // v1.10.130：按来源分栏（订阅 / 收资源 / 自添）+ 只留真正下载中的种子。
+  let dlSourceFilter = 'all';   // all / 订阅 / 收资源 / 自添
+
+  // 一张「下载中 / 待入库」卡片：head 徽标 + 标题 + 来源 chip + 做种/下载人数 + 主体 + 手动按钮 + 进度条
+  function renderDlCard(h) {
+    const st = String(h.live_state || 'unknown');
+    const progRaw = Number(h.live_progress);
+    const prog = (h.live_progress === null || h.live_progress === undefined || !Number.isFinite(progRaw))
+      ? null : Math.max(0, Math.min(100, progRaw));
+    const box = el('div', 'pts-hit');
+    const head = el('div', 'pts-hit-row static');
+    let badge;
+    if (st === 'downloading') {
+      badge = el('span', 'pts-badge mid', prog !== null ? `下载中 ${prog}%` : '下载中');
+      badge.title = '下载器实时状态：种子还在下载中，进度取自下载器';
+    } else if (st === 'ready') {
+      badge = el('span', 'pts-badge ok', '已下完 · 等待刮削入库');
+      badge.title = '下载器里已经下完（做种 / 等待整理），刮削入库确认后自动进「已下载资源」永久保存';
+    } else {
+      badge = el('span', 'pts-badge', '待确认');
+      badge.title = '下载器没返回这个种子的进度（查不了 / 没记 hash / 状态未知）；入库后会自动进「已下载资源」';
+    }
+    head.append(badge, el('b', 'pts-hit-name', hitShowOf(h)));
+    // v1.10.128：来源分类（订阅 / 收资源 / 自添）——自添是用户直接往下载器加的种子
+    if (h.source) {
+      const srcChip = el('span', 'pts-log-chip', h.source);
+      srcChip.title = h.source === '自添'
+        ? '用户自己往下载器加的种子（不在插件台账）：同样盯是否刮削入库，入库完毕为完结；自添只记录有没有入库，通过 QQ 互通通知'
+        : '来源：' + h.source;
+      head.append(srcChip);
+    }
+    const epText = hitEpText(h);
+    if (epText) head.append(el('span', 'pts-log-chip', epText));
+    const resText = hitResText(h);
+    if (resText) head.append(el('span', 'pts-hit-meta', resText));
+    if (h.site || h.domain) head.append(el('span', 'pts-hit-meta', h.site || h.domain));
+    const sizeText = hitSizeText(h);
+    if (sizeText) head.append(el('span', 'pts-hit-meta', sizeText));
+    // v1.10.129：实时做种 / 下载人数（随下载器状态每 5 秒刷新）
+    const seedPeerText = hitSeedPeerText(h);
+    if (seedPeerText) head.append(el('span', 'pts-hit-meta', seedPeerText));
+    if (h.downloader) head.append(el('span', 'pts-hit-meta', h.downloader));
+    if (h.at) head.append(el('span', 'pts-hit-meta', shortTime(h.at)));
+    box.append(head);
+    const body = el('div', 'pts-hit-body');
+    body.style.display = 'block';
+    const tTitle = el('span', 'pts-hit-item-title', h.title || '');
+    const tips = [h.title || ''];
+    if (h.original_title && h.original_title !== h.title) tips.push(h.original_title);
+    if (h.page_url) tips.push(h.page_url);
+    tTitle.title = tips.filter(Boolean).join('\n');
+    body.append(tTitle);
+    const specText = hitSpecText(h);
+    if (specText) body.append(el('span', 'pts-hit-item-spec', specText));
+    // v1.10.124：自动触发失败的原因留个痕（老记录 / 下载器报错时知道卡在哪）
+    if (h.ingest_state === 'failed' && h.ingest_msg) {
+      const failNote = el('div', 'pts-hit-meta', '自动触发未成功：' + h.ingest_msg);
+      failNote.style.marginTop = '6px';
+      body.append(failNote);
+    }
+    // v1.10.125/129：已触发刮削入库、还在等入库——让用户知道系统在干活
+    if (h.ingest_state === 'triggered') {
+      const okNote = el('div', 'pts-hit-meta',
+        '正在刮削入库…' + (Number(h.ingest_tries) > 0 ? `（第 ${h.ingest_tries} 次）` : ''));
+      okNote.style.marginTop = '6px';
+      body.append(okNote);
+    }
+    // v1.10.124：手动刮削入库兜底——不等自动巡检，立刻按订阅 TMDB 身份让 MP 整理刮削
+    // （还在下载中不打扰；已下完待入库 / 状态待确认的老记录都能点）
+    if (st !== 'downloading') {
+      const acts = el('div', 'pts-hit-acts');
+      // v1.10.130：按钮 + 说明压成一行，不再折两行
+      acts.style.marginTop = '10px';
+      acts.style.display = 'flex';
+      acts.style.alignItems = 'center';
+      acts.style.flexWrap = 'nowrap';
+      acts.style.gap = '8px';
+      const ingestBtn = button('手动刮削入库', async () => {
+        if (ingestBtn.disabled) return;
+        ingestBtn.disabled = true;
+        ingestBtn.textContent = '正在触发…';
+        try {
+          const r = await call('POST', 'ingest/now', {
+            key: h.dedup_key || h.hash || h.path || '', hash: h.hash || '',
+          });
+          alert(r.ok ? (r.message || '已触发刮削入库') : ('没触发成功：' + (r.message || '未知错误')));
+          await refreshLogsQuiet(true);
+        } catch (e) {
+          const raw = String(e && e.message ? e.message : e);
+          const msg = /\b404\b/.test(raw)
+            ? '插件后端还没加载「手动刮削入库」接口：刚升级的话去 MoviePilot 插件页重载一次本插件，再刷新本页重试'
+            : raw;
+          alert('触发失败：' + msg);
+        } finally {
+          ingestBtn.disabled = false;
+          ingestBtn.textContent = '手动刮削入库';
+        }
+      }, '');
+      ingestBtn.title = '兜底：不等自动巡检 / 目录监控，立刻按订阅 TMDB 身份让 MP 整理刮削入库（原先下载的老记录也能用）';
+      ingestBtn.style.whiteSpace = 'nowrap';
+      acts.append(ingestBtn);
+      const actNote = el('span', 'pts-muted', st === 'ready'
+        ? '已下完，点一下立刻入库（不等 2 分钟自动巡检）' : '下载器没返回进度，点一下按身份重试入库');
+      actNote.style.whiteSpace = 'nowrap';
+      acts.append(actNote);
+      body.append(acts);
+    }
+    const pct = st === 'ready' ? 100 : prog;
+    if (pct !== null) {
+      const bar = el('div', 'pts-dl-prog');
+      const fill = el('span');
+      fill.style.width = pct + '%';
+      bar.append(fill);
+      body.append(bar);
+    }
+    box.append(body);
+    return box;
+  }
+
+  // 按来源过滤行（all / 订阅 / 收资源 / 自添）
+  function dlRowsBySource(rows) {
+    if (dlSourceFilter === 'all') return rows;
+    return rows.filter((r) => (r.source || '') === dlSourceFilter);
+  }
+
+  // 来源分栏（订阅 / 收资源 / 自添）+ 渲染行列表
+  function renderDlSubTabs(p, rows, emptyText) {
+    const all = rows.length;
+    const sub = rows.filter((r) => (r.source || '') === '订阅').length;
+    const collect = rows.filter((r) => (r.source || '') === '收资源').length;
+    const selfadd = rows.filter((r) => (r.source || '') === '自添').length;
+    const seg = segmented([
+      { value: 'all', label: `全部 ${all}` },
+      { value: '订阅', label: `订阅 ${sub}` },
+      { value: '收资源', label: `收资源 ${collect}` },
+      { value: '自添', label: `自添 ${selfadd}` },
+    ], dlSourceFilter, () => { dlSourceFilter = seg.get(); renderLogs(); });
+    const sbar = el('div', 'pts-lgbar');
+    sbar.append(seg.node);
+    p.append(sbar);
+    const shown = dlRowsBySource(rows);
+    if (!shown.length) {
+      p.append(el('div', 'pts-empty', rows.length
+        ? `这个来源下没有记录，换「全部」或其它来源看看。`
+        : emptyText));
+      return;
+    }
+    const list = el('div', 'pts-hit-list');
+    for (const h of shown) list.append(renderDlCard(h));
+    p.append(list);
+  }
+
+  // 「下载中」：只留真正还在下的种子（stage=downloading），按来源分栏
   function renderDownloadingModule(p) {
-    const rows = state.downloading || [];
+    const rows = (state.downloading || []).filter((r) => r.stage === 'downloading');
     if (!rows.length) {
-      p.append(el('div', 'pts-empty', '当前没有正在下载 / 等待入库的资源。提交下载后这里会实时读下载器状态：还在下显示进度，下完等待刮削入库显示「已下完」；刮削入库后自动进「已下载资源」。'));
+      p.append(el('div', 'pts-empty', '当前没有正在下载的种子。提交下载后这里实时读下载器状态：还在下显示进度；'
+        + '下完的种子自动进「待入库」，刮削入库后进「已下载资源」。进度与做种 / 下载人数每 5 秒自动刷新。'));
       return;
     }
     const hint = el('div', 'pts-sec-desc',
-      '这里读的是下载器里种子的实时状态：下载器还在下 → 显示进度；下载器里已下完（做种 / 等待整理）→「已下完 · 等待刮削入库」；'
-      + '刮削完成并入库后才进「已下载资源」永久保存。下载器里把任务删了就两边都不算（不算已下，也不算在下载）。'
-      + '订阅 / 收资源下完 2 分钟还没识别到入库，会自动刮削入库（不用问，失败自动重试）；'
-      + '自添种子（你自己往下载器加的）才发 QQ 互通确认，回「确认入库」才按解析身份入库。'
-      + '来源 chip 标出订阅 / 收资源 / 自添——自添入库完毕为完结，只记录有没有入库并通过 QQ 互通通知。'
-      + '行内实时显示做种 / 下载人数。等不及也可以点这条下面的「手动刮削入库」立刻触发。'
-      + '进度与做种 / 下载人数每 5 秒自动刷新，不用手动点刷新。');
+      '这里只显示下载器里**还在下**的种子（下载中）：按来源分栏——订阅（插件订阅下载的）/ 收资源（收资源添加的下载）'
+      + ' / 自添（你自己往下载器加的）。已下完的种子不在这里，自动挪到「待入库」。'
+      + '行内实时显示做种 / 下载人数（群内总数，来自下载器 tracker），每 5 秒自动刷新。');
     p.append(hint);
-    const list = el('div', 'pts-hit-list');
-    for (const h of rows) {
-      const st = String(h.live_state || 'unknown');
-      const progRaw = Number(h.live_progress);
-      const prog = (h.live_progress === null || h.live_progress === undefined || !Number.isFinite(progRaw))
-        ? null : Math.max(0, Math.min(100, progRaw));
-      const box = el('div', 'pts-hit');
-      const head = el('div', 'pts-hit-row static');
-      let badge;
-      if (st === 'downloading') {
-        badge = el('span', 'pts-badge mid', prog !== null ? `下载中 ${prog}%` : '下载中');
-        badge.title = '下载器实时状态：种子还在下载中，进度取自下载器';
-      } else if (st === 'ready') {
-        badge = el('span', 'pts-badge ok', '已下完 · 等待刮削入库');
-        badge.title = '下载器里已经下完（做种 / 等待整理），刮削入库确认后自动进「已下载资源」永久保存';
-      } else {
-        badge = el('span', 'pts-badge', '待确认');
-        badge.title = '下载器没返回这个种子的进度（查不了 / 没记 hash / 状态未知）；入库后会自动进「已下载资源」';
-      }
-      head.append(badge, el('b', 'pts-hit-name', hitShowOf(h)));
-      // v1.10.128：来源分类（订阅 / 收资源 / 自添）——自添是用户直接往下载器加的种子
-      if (h.source) {
-        const srcChip = el('span', 'pts-log-chip', h.source);
-        srcChip.title = h.source === '自添'
-          ? '用户自己往下载器加的种子（不在插件台账）：同样盯是否刮削入库，入库完毕为完结；自添只记录有没有入库，通过 QQ 互通通知'
-          : '来源：' + h.source;
-        head.append(srcChip);
-      }
-      const epText = hitEpText(h);
-      if (epText) head.append(el('span', 'pts-log-chip', epText));
-      const resText = hitResText(h);
-      if (resText) head.append(el('span', 'pts-hit-meta', resText));
-      if (h.site || h.domain) head.append(el('span', 'pts-hit-meta', h.site || h.domain));
-      const sizeText = hitSizeText(h);
-      if (sizeText) head.append(el('span', 'pts-hit-meta', sizeText));
-      // v1.10.129：实时做种 / 下载人数（随下载器状态每 5 秒刷新）
-      const seedPeerText = hitSeedPeerText(h);
-      if (seedPeerText) head.append(el('span', 'pts-hit-meta', seedPeerText));
-      if (h.downloader) head.append(el('span', 'pts-hit-meta', h.downloader));
-      if (h.at) head.append(el('span', 'pts-hit-meta', shortTime(h.at)));
-      box.append(head);
-      const body = el('div', 'pts-hit-body');
-      body.style.display = 'block';
-      const tTitle = el('span', 'pts-hit-item-title', h.title || '');
-      const tips = [h.title || ''];
-      if (h.original_title && h.original_title !== h.title) tips.push(h.original_title);
-      if (h.page_url) tips.push(h.page_url);
-      tTitle.title = tips.filter(Boolean).join('\n');
-      body.append(tTitle);
-      const specText = hitSpecText(h);
-      if (specText) body.append(el('span', 'pts-hit-item-spec', specText));
-      // v1.10.124：自动触发失败的原因留个痕（老记录 / 下载器报错时知道卡在哪）
-      if (h.ingest_state === 'failed' && h.ingest_msg) {
-        const failNote = el('div', 'pts-hit-meta', '自动触发未成功：' + h.ingest_msg);
-        failNote.style.marginTop = '6px';
-        body.append(failNote);
-      }
-      // v1.10.125/129：已触发刮削入库、还在等入库——让用户知道系统在干活
-      if (h.ingest_state === 'triggered') {
-        const okNote = el('div', 'pts-hit-meta',
-          '正在刮削入库…' + (Number(h.ingest_tries) > 0 ? `（第 ${h.ingest_tries} 次）` : ''));
-        okNote.style.marginTop = '6px';
-        body.append(okNote);
-      }
-      // v1.10.124：手动刮削入库兜底——不等自动巡检，立刻按订阅 TMDB 身份让 MP 整理刮削
-      // （还在下载中不打扰；已下完待入库 / 状态待确认的老记录都能点）
-      if (st !== 'downloading') {
-        const acts = el('div', 'pts-hit-acts');
-        acts.style.marginTop = '10px';
-        const ingestBtn = button('手动刮削入库', async () => {
-          if (ingestBtn.disabled) return;
-          ingestBtn.disabled = true;
-          ingestBtn.textContent = '正在触发…';
-          try {
-            const r = await call('POST', 'ingest/now', {
-              key: h.dedup_key || h.hash || h.path || '', hash: h.hash || '',
-            });
-            alert(r.ok ? (r.message || '已触发刮削入库') : ('没触发成功：' + (r.message || '未知错误')));
-            await refreshLogsQuiet(true);
-          } catch (e) {
-            const raw = String(e && e.message ? e.message : e);
-            const msg = /\b404\b/.test(raw)
-              ? '插件后端还没加载「手动刮削入库」接口：刚升级的话去 MoviePilot 插件页重载一次本插件，再刷新本页重试'
-              : raw;
-            alert('触发失败：' + msg);
-          } finally {
-            ingestBtn.disabled = false;
-            ingestBtn.textContent = '手动刮削入库';
-          }
-        }, '');
-        ingestBtn.title = '兜底：不等自动巡检 / 目录监控，立刻按订阅 TMDB 身份让 MP 整理刮削入库（原先下载的老记录也能用）';
-        acts.append(ingestBtn);
-        body.append(acts);
-      }
-      const pct = st === 'ready' ? 100 : prog;
-      if (pct !== null) {
-        const bar = el('div', 'pts-dl-prog');
-        const fill = el('span');
-        fill.style.width = pct + '%';
-        bar.append(fill);
-        body.append(bar);
-      }
-      box.append(body);
-      list.append(box);
+    renderDlSubTabs(p, rows, '当前没有正在下载的种子。');
+  }
+
+  // 「待入库」：已下完（做种 / 等待整理）还没刮削入库 + 状态待确认的种子
+  function renderIngestModule(p) {
+    const rows = (state.downloading || []).filter((r) => r.stage === 'ingest');
+    if (!rows.length) {
+      p.append(el('div', 'pts-empty', '当前没有待入库的种子。已下完的种子会在这里等刮削入库：'
+        + '订阅 / 收资源下完 2 分钟自动刮削入库（不用问，失败自动重试）；'
+        + '自添种子才发 QQ 互通确认，回「确认入库」才按解析身份入库。'));
+      return;
     }
-    p.append(list);
+    const hint = el('div', 'pts-sec-desc',
+      '已下完（做种 / 等待整理）但还没刮削入库的种子在这里等。订阅 / 收资源下完 2 分钟还没识别到入库，会自动刮削入库'
+      + '（不用问，失败自动重试）；自添种子（你自己往下载器加的）才发 QQ 互通确认。'
+      + '等不及可以点「手动刮削入库」立刻触发。');
+    p.append(hint);
+    renderDlSubTabs(p, rows, '当前没有待入库的种子。');
   }
 
   // v1.10.88 固定设置独立标签页：新建订阅默认用的常用站点 / 默认自带 / 资源规则。
@@ -4309,11 +4371,14 @@ export function mountUI(root, api, opts) {
     libToggle.node.title = '「入库刮削推送」总开关，默认关闭：刮削完成进媒体库就实时推一条「已入库」（插件订阅的标题带「订阅推送｜」，非订阅的不带）；关着就一律不推';
     const hitLandedCount = (state.hits || []).filter(hitIsLanded).length;
     const dlRows = state.downloading || [];
+    // v1.10.130：下载中只留真正在下的（stage=downloading），已下完 / 待确认挪「待入库」
+    const dlLive = dlRows.filter((r) => r.stage === 'downloading').length;
+    const dlIngest = dlRows.filter((r) => r.stage === 'ingest').length;
     bar.append(btn, btnNotify, btnSample, libToggle.node, el('span', 'pts-muted',
-      `运行记录 ${state.logs.length} 条 · 下载中 ${dlRows.length} 条 · 已下载 ${hitLandedCount} 条`));
+      `运行记录 ${state.logs.length} 条 · 下载中 ${dlLive} 条 · 待入库 ${dlIngest} 条 · 已下载 ${hitLandedCount} 条`));
     p.append(bar);
 
-    // 顶上按模块分：下载中 / 已下载资源单独分栏（和「有下载」分开）；其余是执行记录筛选，
+    // 顶上按模块分：下载中 / 待入库 / 已下载资源单独分栏（和「有下载」分开）；其余是执行记录筛选，
     // 执行记录只留最近 N 天，超时自动清掉；下载中与已下载资源由下载器状态 / 台账给出。
     const logs = state.logs || [];
     const nHit = logs.filter((l) => Number(l.submitted || 0) > 0).length;
@@ -4322,7 +4387,8 @@ export function mountUI(root, api, opts) {
       logFilter = 'downloading';   // 刚提交下载还没入库：默认先看「下载中」
     }
     const seg = segmented([
-      { value: 'downloading', label: `下载中 ${dlRows.length}` },
+      { value: 'downloading', label: `下载中 ${dlLive}` },
+      { value: 'ingest', label: `待入库 ${dlIngest}` },
       { value: 'hits', label: `已下载资源 ${hitLandedCount}` },
       { value: 'all', label: `全部 ${logs.length}` },
       { value: 'hit', label: `有下载 ${nHit}` },
@@ -4334,9 +4400,17 @@ export function mountUI(root, api, opts) {
 
     if (logFilter === 'downloading') {
       const dTitle = sectionTitle('下载中');
-      dTitle.append(el('span', 'pts-muted', '读下载器实时状态：还在下 / 已下完等刮削入库；入库确认后才进「已下载资源」'));
+      dTitle.append(el('span', 'pts-muted', '只显示下载器里还在下的种子，按来源分栏；已下完的自动挪「待入库」'));
       p.append(dTitle);
       renderDownloadingModule(p);
+      return;
+    }
+
+    if (logFilter === 'ingest') {
+      const iTitle = sectionTitle('待入库');
+      iTitle.append(el('span', 'pts-muted', '已下完（做种 / 等待整理）还没刮削入库的种子：订阅 / 收资源下完 2 分钟自动刮削入库，自添才发 QQ 互通确认'));
+      p.append(iTitle);
+      renderIngestModule(p);
       return;
     }
 
