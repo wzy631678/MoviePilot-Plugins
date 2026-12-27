@@ -289,6 +289,15 @@ class MPBridge:
         """
         return self._each_downloader(names, self._task_states_of)
 
+    def task_full_rows(self, names=None) -> dict[str, dict[str, dict] | None]:
+        """查各下载器当前任务（带种子名 / 保存路径 / 分类）。
+
+        返回 ``{下载器名: {hash: {"done", "progress", "name", "save_path", "category"}} | None}``。
+        用于「自添」识别：任务 hash 不在插件台账里的种子，用 ``name`` 解析片名身份。
+        读不到的下载器为 ``None``（≠ 空列表，连上了但一个任务都没有）。
+        """
+        return self._each_downloader(names, self._task_full_rows_of)
+
     def _each_downloader(self, names, fn):
         """按下载器名取实例后调 ``fn(inst)``；没配置 / 取不到实例 → None（查不了）。"""
         from app.sdk.services import DownloaderHelper
@@ -422,6 +431,35 @@ class MPBridge:
             h = self._task_row_hash(row)
             if h and h not in out:
                 out[h] = self._task_row_state(row)
+        return out
+
+    def _task_full_rows_of(self, inst) -> dict[str, dict] | None:
+        """一个下载器实例当前任务 → ``{hash: {"done", "progress", "name", "save_path"}}``。
+
+        比 :meth:`_task_states_of` 多带种子名 / 保存路径 / 分类，供「自添」识别——
+        任务 hash 不在插件台账里、又是自己往下载器加的种子时，用名字解析身份。
+        读不到返回 ``None``（≠ 空列表）。
+        """
+        rows = self._task_rows_of(inst)
+        if rows is None:
+            return None
+        out: dict[str, dict] = {}
+        for row in rows:
+            h = self._task_row_hash(row)
+            if not h or h in out:
+                continue
+            st = self._task_row_state(row)
+            name = self._task_row_value(
+                row, ("name", "title", "torrent_name", "name_string", "display_name"))
+            save_path = self._task_row_value(
+                row, ("save_path", "content_path", "download_path", "path"))
+            category = self._task_row_value(row, ("category", "labels", "tags"))
+            out[h] = {
+                "done": st.get("done"), "progress": st.get("progress"),
+                "name": str(name or "").strip() if name is not None else "",
+                "save_path": str(save_path or "").strip() if save_path is not None else "",
+                "category": str(category or "").strip() if category is not None else "",
+            }
         return out
 
     # ---------------------------------------------------------------- 删除任务（自动清理用）

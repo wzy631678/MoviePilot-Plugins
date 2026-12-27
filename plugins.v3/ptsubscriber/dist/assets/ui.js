@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.57';
+const UI_VERSION = '1.5.58';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -4053,6 +4053,8 @@ export function mountUI(root, api, opts) {
       + '刮削完成并入库后才进「已下载资源」永久保存。下载器里把任务删了就两边都不算（不算已下，也不算在下载）。'
       + '下完 2 分钟还没识别到入库，会发「是否刮削入库？」确认到通知渠道，回「确认入库」才按设置目录入库；'
       + '几部一起到点会合并成一条带编号（1. / 2.），回「1 确认」挑第 1 条；每个只提醒一次。'
+      + '来源 chip 标出订阅 / 收资源 / 自添——自添是你自己往下载器加的种子，同样盯是否刮削入库，入库完毕为完结，'
+      + '只记录有没有入库并通过 QQ 互通通知。'
       + '等不及也可以点这条下面的「手动刮削入库」立刻发确认。'
       + '进度每 5 秒自动刷新，不用手动点刷新。');
     p.append(hint);
@@ -4076,6 +4078,14 @@ export function mountUI(root, api, opts) {
         badge.title = '下载器没返回这个种子的进度（查不了 / 没记 hash / 状态未知）；入库后会自动进「已下载资源」';
       }
       head.append(badge, el('b', 'pts-hit-name', hitShowOf(h)));
+      // v1.10.128：来源分类（订阅 / 收资源 / 自添）——自添是用户直接往下载器加的种子
+      if (h.source) {
+        const srcChip = el('span', 'pts-log-chip', h.source);
+        srcChip.title = h.source === '自添'
+          ? '用户自己往下载器加的种子（不在插件台账）：同样盯是否刮削入库，入库完毕为完结；自添只记录有没有入库，通过 QQ 互通通知'
+          : '来源：' + h.source;
+        head.append(srcChip);
+      }
       const epText = hitEpText(h);
       if (epText) head.append(el('span', 'pts-log-chip', epText));
       const resText = hitResText(h);
