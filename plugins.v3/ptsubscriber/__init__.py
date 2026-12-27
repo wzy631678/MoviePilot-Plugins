@@ -479,7 +479,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.123"
+    plugin_version = "1.10.124"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2182,8 +2182,8 @@ class PtSubscriber(_PluginBase):
     INGEST_WATCH_SECONDS = 30        # 巡检间隔：只读台账 + 查一次下载器任务状态
     INGEST_BOOT_SECONDS = 90         # 开机延后：等下载器 / 目录监控就绪
     INGEST_GRACE_SECONDS = 25        # 看到「下完」后先等这么久，给目录监控抢先的机会
-    INGEST_FRESH_DAYS = 7            # 只盯最近 7 天的提交，老账不翻
-    INGEST_MAX_TRIES = 2             # 同一条最多主动触发 2 次
+    INGEST_FRESH_DAYS = 30           # 老数据也检查：30 天内提交过、还卡着没入库的都盯
+    INGEST_MAX_TRIES = 4             # 同一条最多主动触发 4 次（间隔内不重复）
     INGEST_GAP_SECONDS = 180         # 两次触发至少隔 3 分钟（等上一次整理跑完）
 
     def _install_ingest_job(self) -> None:
@@ -2213,16 +2213,23 @@ class PtSubscriber(_PluginBase):
     def _ingest_trigger_scan(self) -> int:
         """下载器说下完了、目录监控还没扫到（实测要 10~20 分钟）→ 主动触发一次整理刮削。
 
-        准入门槛和自动重整一样保守：
-        - 只碰 ``status=submitted``、还没入库、有 hash / path / TMDB 身份的台账；
+        准入门槛和自动重整一样保守，但**老数据也要检查**：
+        - 只碰 ``status=submitted``、还没入库、有 hash / path / TMDB 身份之一的台账；
+          30 天内提交过的都算（含旧版本留下的、以前触发失败 / 自动重整放弃的）；
         - 下载器实时状态必须是 ready（done=True 才算「下载好了」；还在下、任务没了、
           查不了都不动，免得把没下完的提前硬整理）；
         - 第一次看到 ready 先记 ``ingest_ready_at``，等 ``INGEST_GRACE_SECONDS`` 给目录
           监控抢先整理的机会；
-        - 已经有整理记录（inspect 不是 pending）就不插手：成功等对账标入库，失败 /
-          认错交给 5 分钟一轮的自动重整；
-        - 触发后记 ``ingest_tries`` / ``ingest_at`` / ``ingest_state``：同一条最多
-          ``INGEST_MAX_TRIES`` 次、间隔 ``INGEST_GAP_SECONDS``，不重复也不刷屏。
+        - 回读整理记录：
+          · ``pending`` / ``none``（还没轮到整理 / 没整理记录）→ 按订阅 TMDB 身份走
+            manual_transfer（force，跳过历史门禁）触发整理刮削；老台账没 path 的话
+            用 inspect 从下载历史里解出来的源目录；
+          · ``failed`` / ``wrong`` 但自动重整已放弃（``fix_state=gave_up``）→ 老数据
+            兜底，按订阅身份再重整一次；
+          · 其他（成功等对账标入库；失败 / 认错正在 5 分钟一轮自动重整；资源对不上
+            已标 mismatch）不插手；
+        - 触发后记 ``ingest_tries`` / ``ingest_at`` / ``ingest_state`` / ``ingest_msg``：
+          同一条最多 ``INGEST_MAX_TRIES`` 次、间隔 ``INGEST_GAP_SECONDS``，不重复也不刷屏。
         返回本轮触发的条数。
         """
         try:
@@ -2238,7 +2245,8 @@ class PtSubscriber(_PluginBase):
         except Exception:  # noqa: BLE001
             return 0
         now_text = self._now_text()
-        skip_fix = ("ok", "fixed", "gave_up", "mismatch", "failed", "wrong", "retrying")
+        # 自动重整 / 已确认对 / 资源对不上：各有归属，快速触发不抢
+        skip_fix = ("ok", "fixed", "mismatch", "failed", "wrong", "retrying")
         cands: list[tuple[dict, dict, int, str, str]] = []
         for hit in hits:
             if not isinstance(hit, dict):
@@ -2248,23 +2256,21 @@ class PtSubscriber(_PluginBase):
             if self._hit_is_landed(hit) or hit.get("auto_deleted_at"):
                 continue
             if hit.get("fix_state") in skip_fix:
-                continue
+                continue        # gave_up 不跳：老数据放弃的也要再兜一次
             if hit.get("ingest_state") in ("done", "gave_up"):
                 continue
             h = str(hit.get("hash") or "").strip().lower()
             p = str(hit.get("path") or "").strip()
-            if not h or not p:
-                continue
             sub = subs.get(str(hit.get("sub_id") or "")) or {}
             try:
                 tid = int(hit.get("tmdb_id") or sub.get("tmdb_id") or 0)
             except (TypeError, ValueError):
                 tid = 0
-            if not tid:
-                continue
+            if not (h or p or tid):
+                continue        # 什么身份都没有，认不出是哪条下载
             at = self._hit_time_dt(hit.get("at"))
             if at is not None and (now_dt - at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
-                continue
+                continue        # 超过老数据窗口：交给台账对账按宽限期清理
             try:
                 tries = int(hit.get("ingest_tries") or 0)
             except (TypeError, ValueError):
@@ -2304,8 +2310,18 @@ class PtSubscriber(_PluginBase):
                 download_hash=h, path=p, tmdb_id=tid, kind=kind,
                 since=self._fix_since(hit), hint=self._hit_episode_hint(hit),
             )
-            if info.get("state") != "pending":
-                continue        # 已经有整理记录（成功 / 失败 / 认错 / 正在整理）就不插手
+            state = str(info.get("state") or "none")
+            if not tid:
+                try:
+                    tid = int(info.get("tmdb_id") or 0)
+                except (TypeError, ValueError):
+                    tid = 0
+            if not tid:
+                continue        # 认不出是哪部片：绝不按种子名猜
+            retry_gave_up = (state in ("failed", "wrong")
+                             and str(hit.get("fix_state") or "") == "gave_up")
+            if state not in ("pending", "none") and not retry_gave_up:
+                continue        # 已经有整理记录（成功 / 正在自动重整 / 资源对不上）就不插手
             src = str(info.get("src") or p or "").strip()
             if not src:
                 continue
@@ -2314,15 +2330,26 @@ class PtSubscriber(_PluginBase):
             except (TypeError, ValueError):
                 season = 0
             tries = int(hit.get("ingest_tries") or 0)
-            ok, msg = transferfix.trigger_ingest(
-                src=src, tmdb_id=tid,
-                kind="movie" if kind == "movie" else "series", season=season,
-                download_hash=h,
-                downloader=str(hit.get("downloader") or sub.get("downloader_id") or ""),
-            )
+            dn = str(hit.get("downloader") or sub.get("downloader_id") or "")
+            if retry_gave_up:
+                # 老数据兜底：自动重整放弃的失败 / 认错记录，再按订阅身份重整一次
+                ok, msg = transferfix.reorganize(
+                    history_id=info.get("history_id"), src=src, tmdb_id=tid,
+                    kind="movie" if kind == "movie" else "series", season=season,
+                    download_hash=h, downloader=dn, state=state,
+                )
+            else:
+                ok, msg = transferfix.trigger_ingest(
+                    src=src, tmdb_id=tid,
+                    kind="movie" if kind == "movie" else "series", season=season,
+                    download_hash=h, downloader=dn,
+                )
+            msg = str(msg or "")[:160]
             written = self.store.update_hit(
                 key, ingest_tries=tries + 1, ingest_at=self._now_text(),
-                ingest_state="triggered" if ok else "failed",
+                ingest_state="triggered" if ok else "failed", ingest_msg=msg,
+                **(dict(fix_state="", fix_tries=0)
+                   if ok and hit.get("fix_state") == "gave_up" else {}),
             )
             if not written:
                 deny.add(key)
@@ -2332,10 +2359,104 @@ class PtSubscriber(_PluginBase):
                 triggered += 1
                 name = str(hit.get("sub") or sub.get("name") or "").strip() or "订阅"
                 logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完但还没入库，"
-                            f"已按 TMDB {tid} 主动触发整理刮削（第 {tries + 1} 次）")
+                            f"已按 TMDB {tid} 主动触发{'重新整理' if retry_gave_up else '整理刮削'}"
+                            f"（第 {tries + 1} 次）")
             else:
                 logger.warning(f"[{self.plugin_name}] 下载完成触发整理未发起（TMDB {tid}）：{msg}")
         return triggered
+
+    def _ingest_hit_now(self, hit: dict, sub: Optional[dict] = None) -> tuple[bool, str]:
+        """手动兜底：对一条台账立刻按订阅 TMDB 身份触发整理刮削（不等巡检，也不看下载器状态）。
+
+        按整理记录现状选路：
+        - ``pending`` / ``none``（还没轮到整理 / 没整理记录）→ 手动整理触发（force）；
+          失败再用 ``reorganize=True`` 清旧记录强硬重整一次（老记录兜底）；
+        - ``failed`` / ``wrong`` → 按记录重整；不行退回按订阅身份强制重建；
+        - ``ok``（记录成功但台账一直没确认入库）→ 强制重整一次（先清旧记录 / 旧目标）。
+        结果写回台账（manual_ingest_at / ingest_state / ingest_msg），并把自动巡检次数清零。
+        """
+        hit = hit if isinstance(hit, dict) else {}
+        sub = sub if isinstance(sub, dict) else {}
+        try:
+            tid = int(hit.get("tmdb_id") or sub.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        h = str(hit.get("hash") or "").strip().lower()
+        p = str(hit.get("path") or "").strip()
+        kind = str(hit.get("kind") or sub.get("kind") or "series")
+        kind = "movie" if kind == "movie" else "series"
+        try:
+            season = int(hit.get("season") or sub.get("season") or 0)
+        except (TypeError, ValueError):
+            season = 0
+        dn = str(hit.get("downloader") or sub.get("downloader_id") or "")
+        if not (tid or h or p):
+            return False, "这条下载没记 TMDB / hash / 源目录，认不出是哪部片"
+        info = transferfix.inspect(
+            download_hash=h, path=p, tmdb_id=tid, kind=kind,
+            since=self._fix_since(hit), hint=self._hit_episode_hint(hit),
+        )
+        if not tid:
+            try:
+                tid = int(info.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tid = 0
+        if not tid:
+            return False, "这条下载识别不出 TMDB 身份，没法按订阅身份整理（只能等目录监控或去整理记录里手动重试）"
+        state = str(info.get("state") or "none")
+        src = str(info.get("src") or p or "").strip()
+        if state in ("failed", "wrong"):
+            ok, msg = transferfix.reorganize(
+                history_id=info.get("history_id"), src=src, tmdb_id=tid, kind=kind,
+                season=season, download_hash=h, downloader=dn, state=state,
+            )
+            if not ok and src:
+                ok2, msg2 = transferfix.trigger_ingest(
+                    src=src, tmdb_id=tid, kind=kind, season=season,
+                    download_hash=h, downloader=dn, reorganize=True,
+                )
+                if ok2:
+                    ok, msg = ok2, msg2
+                elif msg2:
+                    msg = f"{msg}；强制重整也失败：{msg2}" if msg else msg2
+        elif state == "ok":
+            if not src:
+                return False, "整理记录显示已成功入库，但找不到源目录；等媒体库刷新确认即可"
+            ok, msg = transferfix.trigger_ingest(
+                src=src, tmdb_id=tid, kind=kind, season=season,
+                download_hash=h, downloader=dn, reorganize=True,
+            )
+        else:
+            if not src:
+                return False, "找不到这条下载的源目录（下载历史里也没有），可能文件被删了；刷新台账会自动清掉"
+            ok, msg = transferfix.trigger_ingest(
+                src=src, tmdb_id=tid, kind=kind, season=season,
+                download_hash=h, downloader=dn,
+            )
+            if not ok:
+                ok2, msg2 = transferfix.trigger_ingest(
+                    src=src, tmdb_id=tid, kind=kind, season=season,
+                    download_hash=h, downloader=dn, reorganize=True,
+                )
+                if ok2:
+                    ok, msg = ok2, msg2
+                elif msg2:
+                    msg = f"{msg}；强制重整也失败：{msg2}" if msg else msg2
+        msg = str(msg or "").strip()
+        key = str(hit.get("dedup_key") or h or p or "")
+        if key:
+            self.store.update_hit(
+                key, manual_ingest_at=self._now_text(),
+                ingest_tries=0, ingest_at=self._now_text(),
+                ingest_state="triggered" if ok else "failed",
+                ingest_msg=msg[:160], fix_tries=0, fix_state="",
+            )
+        if ok:
+            logger.info(f"[{self.plugin_name}] 手动兜底：已按 TMDB {tid} 触发整理刮削"
+                        f"（{src or '—'}）")
+            return True, "已按订阅 TMDB 身份触发整理刮削，跑完自动入库；稍等片刻会从「下载中」消失" + (
+                f"（{msg}）" if msg else "")
+        return False, msg or "宿主没有接受这次整理请求"
 
     def _fix_since(self, hit: dict) -> str:
         """这条提交的前两天：老台账没 hash 时，按 TMDB 编号反查下载历史的起点。"""
@@ -4192,6 +4313,41 @@ class PtSubscriber(_PluginBase):
         return {"ok": True, "logs": self.store.logs(), "hits": hits,
                 "downloading": downloading,
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
+
+    def api_ingest_now(self, payload: dict = Body(default={})) -> dict:
+        """「下载中」栏的「手动刮削入库」兜底：马上按订阅 TMDB 身份触发一次整理刮削。"""
+        payload = payload if isinstance(payload, dict) else {}
+        key = str(payload.get("key") or payload.get("dedup_key") or "").strip()
+        hv = str(payload.get("hash") or "").strip().lower()
+        if not key and not hv:
+            return {"ok": False, "message": "没带要处理的记录（key / hash）"}
+        try:
+            hits = self.store.hits()
+        except Exception as exc:  # noqa: BLE001 - 台账读不到直接回错误
+            return {"ok": False, "message": f"读取台账失败：{type(exc).__name__}: {str(exc)[:120]}"}
+        hit = None
+        for row in hits:
+            if not isinstance(row, dict):
+                continue
+            rkey = str(row.get("dedup_key") or row.get("hash") or row.get("path") or "")
+            rh = str(row.get("hash") or "").strip().lower()
+            if (key and rkey == key) or (hv and rh == hv):
+                hit = row
+                break
+        if hit is None:
+            return {"ok": False, "message": "台账里找不到这条下载记录（可能已被对账清掉），刷新再看"}
+        subs: dict = {}
+        try:
+            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
+        except Exception as exc:  # noqa: BLE001 - 订阅读不到还能靠台账里的身份
+            logger.debug(f"[{self.plugin_name}] 手动刮削读取订阅跳过：{type(exc).__name__}: {exc}")
+        sub = subs.get(str(hit.get("sub_id") or "")) or {}
+        try:
+            ok, msg = self._ingest_hit_now(hit, sub)
+        except Exception as exc:  # noqa: BLE001 - 手动触发失败要回给界面
+            logger.warning(f"[{self.plugin_name}] 手动触发整理失败：{type(exc).__name__}: {exc}")
+            return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        return {"ok": bool(ok), "message": msg}
 
     def api_probe(self) -> dict:
         """部署后自检：确认站点/下载器/调度器都通，便于排障。"""

@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.53';
+const UI_VERSION = '1.5.54';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1399,7 +1399,8 @@ export function mountUI(root, api, opts) {
       (hits || []).map((h) => [h.dedup_key || h.hash || h.title || '',
         (h.landed_eps || []).join(','), h.landed ? 1 : 0]),
       (downloading || []).map((h) => [h.dedup_key || h.hash || h.title || '',
-        h.live_state || '', h.live_progress, h.live_eps || '']),
+        h.live_state || '', h.live_progress, h.live_eps || '',
+        h.ingest_tries || 0, h.ingest_state || '', h.ingest_msg || '']),
     ]);
   }
   let logsBusy = false;
@@ -4092,6 +4093,38 @@ export function mountUI(root, api, opts) {
       body.append(tTitle);
       const specText = hitSpecText(h);
       if (specText) body.append(el('span', 'pts-hit-item-spec', specText));
+      // v1.10.124：自动触发失败的原因留个痕（老记录 / 下载器报错时知道卡在哪）
+      if (h.ingest_state === 'failed' && h.ingest_msg) {
+        const failNote = el('div', 'pts-hit-meta', '自动触发未成功：' + h.ingest_msg);
+        failNote.style.marginTop = '6px';
+        body.append(failNote);
+      }
+      // v1.10.124：手动刮削入库兜底——不等自动巡检，立刻按订阅 TMDB 身份让 MP 整理刮削
+      // （还在下载中不打扰；已下完待入库 / 状态待确认的老记录都能点）
+      if (st !== 'downloading') {
+        const acts = el('div', 'pts-hit-acts');
+        acts.style.marginTop = '10px';
+        const ingestBtn = button('手动刮削入库', async () => {
+          if (ingestBtn.disabled) return;
+          ingestBtn.disabled = true;
+          ingestBtn.textContent = '正在触发…';
+          try {
+            const r = await call('POST', 'ingest/now', {
+              key: h.dedup_key || h.hash || h.path || '', hash: h.hash || '',
+            });
+            alert(r.ok ? (r.message || '已触发整理刮削') : ('没触发成功：' + (r.message || '未知错误')));
+            await refreshLogsQuiet(true);
+          } catch (e) {
+            alert('触发失败：' + String(e && e.message ? e.message : e));
+          } finally {
+            ingestBtn.disabled = false;
+            ingestBtn.textContent = '手动刮削入库';
+          }
+        }, '');
+        ingestBtn.title = '兜底：不等自动巡检 / 目录监控，立刻按订阅的 TMDB 身份让 MP 整理刮削入库（原先下载的老记录也能用）';
+        acts.append(ingestBtn);
+        body.append(acts);
+      }
       const pct = st === 'ready' ? 100 : prog;
       if (pct !== null) {
         const bar = el('div', 'pts-dl-prog');

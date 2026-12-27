@@ -225,13 +225,15 @@ def _redo_by_item(src: str, *, tmdb_id: int, kind: str, season: int = 0,
 
 def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
                    season: int = 0, download_hash: str = "",
-                   downloader: str = "") -> tuple[bool, str]:
+                   downloader: str = "", reorganize: bool = False) -> tuple[bool, str]:
     """下载器已下完、目录监控还没扫到时，主动按订阅身份触发一次整理 / 刮削入库。
 
-    跟目录监控走同一个 ``TransferChain.do_transfer`` 入口，区别是**显式带 TMDB
-    身份**（不再按种子名猜）并带上文件项元信息 + 下载器 / hash 让 MP 找得到这条
-    下载历史。调用方只在没有整理记录（inspect 为 pending）时调用；历史门禁照常
-    生效，万一目录监控同时抢到，MP 自己的整理历史去重会拦下，不会整理两遍。
+    优先走 MP 的 ``TransferChain.manual_transfer``（跟界面「手动整理」同一条链）：
+    **显式带 TMDB 身份**（不再按种子名猜）、``force=True`` 跳过历史门禁（v1.10.123
+    走自动入参 do_transfer 不带 force，老记录一撞门禁就被「已整理过」拦回），
+    并带上文件项元信息 + 下载器 / hash 让 MP 找得到这条下载历史；老宿主没有
+    manual_transfer 时退回 ``do_transfer``（同样带 force）。``reorganize=True``
+    会先清掉旧的整理记录 / 旧目标再重建，兜底「成功但认错片」的老记录。
     """
     if not tmdb_id:
         return False, "订阅没有 TMDB 编号"
@@ -257,12 +259,15 @@ def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
             fileitem=item,
             media_source=MediaSource.TMDB, media_id=str(int(tmdb_id)),
             mtype=MediaType.MOVIE if kind == "movie" else MediaType.TV,
-            background=True,
+            force=True, reorganize=bool(reorganize), background=True,
             downloader=downloader or None, download_hash=download_hash or None,
         )
         if kind != "movie" and season:
             kwargs["season"] = int(season)
-        res = TransferChain().do_transfer(**kwargs)
+        chain = TransferChain()
+        manual = getattr(chain, "manual_transfer", None)
+        res = (manual(**kwargs) if callable(manual)
+               else chain.do_transfer(**kwargs))
         if isinstance(res, tuple) and res:
             return bool(res[0]), str(res[1] if len(res) > 1 else "")
         return bool(res), ""
@@ -274,8 +279,12 @@ def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
 def reorganize(*, history_id: int | None, src: str = "", tmdb_id: int = 0,
                kind: str = "series", season: int = 0,
                download_hash: str = "", downloader: str = "",
-               state: str = "") -> tuple[bool, str]:
-    """按订阅身份重新整理一次。返回 ``(是否已发起, 说明)``。"""
+               state: str = "", force_reorganize: bool = False) -> tuple[bool, str]:
+    """按订阅身份重新整理一次。返回 ``(是否已发起, 说明)``。
+
+    ``force_reorganize=True`` 时不管记录状态都走清旧记录重建（手动兜底用：
+    记录是「成功」但台账一直没确认入库，也强制重来一次）。
+    """
     if not tmdb_id:
         return False, "订阅没有 TMDB 编号"
     src = _norm(src)
@@ -285,7 +294,7 @@ def reorganize(*, history_id: int | None, src: str = "", tmdb_id: int = 0,
         # 直接回「已整理过，如需重新处理请删除整理记录」——旧文件删了却没重新入库。
         # 所以 wrong 必须走下面 reorganize=True 的手动整理：先清旧记录/旧目标文件，
         # 再按订阅身份重建。
-        if state != "wrong" and history_id:
+        if state != "wrong" and history_id and not force_reorganize:
             ok, msg = _redo_by_history(int(history_id), tmdb_id=tmdb_id, kind=kind)
             if ok:
                 return True, msg or ""
