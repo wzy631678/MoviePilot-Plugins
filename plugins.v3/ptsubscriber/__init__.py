@@ -445,24 +445,42 @@ def _norm_name(s: str) -> str:
 
 
 # 自添种子名里要剥掉的噪音段：发布组方括号、分辨率、编码、集数季词、站点标签等。
+# 原则：
+#  - 短纯字母词（TS/HD/DV/NF 等）必须带 \b 词边界，避免误吃片名里的 ts/hd/dv；
+#  - EP/E 集数原子带 (?<![A-Za-z0-9]) 前导边界，避免把 Love.2160p / Timescape 里的
+#    「e+分辨率数字」误吃成集数（这正是「识别不出」刷屏的根因之一）；
+#  - 音轨编码+声道（AAC2.0 / DDP5.1 / FLAC.2.0 / DD2.0）整体吃掉，不留 2.0/0 残留；
+#  - 发布组白名单尽量收全，避免 HMAX/NF/ADE/Baha/HQ/DV 等污染搜索词。
 _TORRENT_NOISE_ATOMS = (
-    r"(?:19|20)\d{2}", r"S\d{1,2}\s*E?\d{1,3}", r"EP?\s*\d{1,3}",
+    # 年份
+    r"(?:19|20)\d{2}",
+    # 季/集：显式 SxxExx、Sxx+集数、纯季、EPxx / E xx、集数词
+    r"S\d{1,2}\s*E\d{1,3}", r"S\d{1,2}\s+\d{1,3}(?!\d)",
+    r"S\d{1,2}(?!\d)(?=[\s.\-]|$)", r"(?<![A-Za-z0-9])E[Pp]?\s*\d{1,3}(?![0-9])",
     r"(?:全|第)?\d{1,4}\s*(?:集|话|期|季)", r"第\d+季", r"全集|全季",
+    # 分辨率 / 来源
     r"\d{3,4}[pi]", r"2160p|4k|uhd|bluray|blu-ray|bdrip|webdl|webrip|hdrip",
+    # 编码
     r"x26[45]|h\.?26[45]|hevc|avc|hdr|sdr|remux|10bit|8bit", r"\d+bit",
+    # 中文配音/字种/版本
     r"简繁|简中|繁中|国语|粤语|双语|中字|字幕|国粤|内封|内嵌|无水印|无字",
     r"修复|重制|高码|完结|高清|蓝光|原盘|合集|剧场版|完结篇|第?\d+集",
     r"国语中字|简繁中字|双语字幕|中文字幕|特效字幕",
-    r"WEB-DL|WEBRip|BluRay|HDRip|DVDRip|HDTV|TS|HD",
-    r"x[0-9]{3}", r"HEVC|AVC", r"10bit|8bit", r"h265|h264",
-    # 音轨（长词优先，避免 DDP2.0 先被 DDP 剥成 2.0；必须排在通用发布组缩写之前）
-    r"ddp7\.1|ddp5\.1|ddp2\.0|dd5\.1|dd2\.0|"
-    r"truehd|atmos|dolby\s*atmos|dolby|dts[\-\.]?hd",
-    # 发布组 / 站点标签 / 短音轨词：纯字母短词，用词边界精确匹配，避免误伤片名里的英文单词
-    r"\baac\b|\bac3\b|\beac3\b|\bdts\b|\bflac\b|\bddp2\b|\bdd2\b|\bdd5\b|"
+    # 封装格式（带边界，避免误吃片名里的 ts/hd）
+    r"\bWEB-DL\b|\bWEBRip\b|\bBluRay\b|\bHDRip\b|\bDVDRip\b|\bHDTV\b|\bTS\b|\bHD\b",
+    r"\bHMAX\b|\bWEB\b",
+    # 编码缩写（带边界）
+    r"\bx26[45]\b|\bh\.?26[45]\b|\bHEVC\b|\bAVC\b|\b10bit\b|\b8bit\b|\bh265\b|\bh264\b",
+    # 音轨：编码+声道整体（AAC2.0 / DDP5.1 / FLAC.2.0 / DD2.0 / DTS-HD）
+    r"\b(?:aac|ac3|eac3|flac|dts|ddp|dd|truehd|atmos|dolby)[\s._\-]?\d+\.\d\b",
+    r"\btruehd\b|\batmos\b|\bdolby\s*atmos\b|\bdolby\b|\bdts[\-\.]?hd\b|\bdts\b",
+    r"\baac\b|\bac3\b|\beac3\b|\bflac\b",
+    # 发布组 / 站点标签（词边界精确，收全常见站点）
     r"\btx\b|\bhhweb\b|\badweb\b|\bcmct\b|\bhds\b|\bchd\b|\bfrds\b|\bhhd\b|"
-    r"\bweb\b|\bwebdl\b|\bwebrip\b|\bhdrip\b|\bbluray\b|\bdvdrip\b|\bhdtv\b",
-    r"[A-Za-z]{1,3}\d{1,3}(?:[A-Za-z]\d{1,3})?",  # 发布组缩写如 FRDS / CHD
+    r"\bade\b|\bnf\b|\bbaha\b|\bhq\b|\bdv\b|\bhmax\b|\bweb\b|\bwebdl\b|\bwebrip\b|"
+    r"\bhdrip\b|\bbluray\b|\bdvdrip\b|\bhdtv\b|\bts\b|\bhd\b|\buhd\b",
+    # 发布组缩写 字母+数字（如 X264 / H265 / AAC2，带边界避免误伤片名里的英文单词）
+    r"(?<![A-Za-z0-9])[A-Za-z]{1,3}\d{1,3}(?:[A-Za-z]\d{1,3})?(?![0-9])",
 )
 _TORRENT_NOISE_RE = re.compile(
     r"[\s._\-]+".join(r"(?:{})".format(a) for a in _TORRENT_NOISE_ATOMS), re.I)
@@ -477,8 +495,12 @@ def _clean_torrent_name(name: str) -> str:
     s = str(name or "").strip()
     # 去掉文件扩展名
     s = re.sub(r"\.[A-Za-z0-9]{1,4}$", "", s).strip()
-    # 剥掉 [发布组] / (发布组) 方括号内容
+    # 剥掉 [发布组] / (发布组) 方括号内容（不含中文的，如 [FRDS] / (1080p)）
     s = re.sub(r"[\[(【（][^\]\u4e00-\u9fff]{0,40}[\]）】)]", " ", s)
+    # 剥掉中文噪音方括号：[新] / [修复] / [国语中字] / [合集] 等
+    s = re.sub(
+        r"[\[(【（]\s*(?:新|修复|重置|完整|高清|蓝光|国语|粤语|中字|字幕|双语|无字)\s*[\]）】]",
+        " ", s)
     # 逐个剥噪音（年份/分辨率/编码/季集词/字种等），独立原子逐个去掉，
     # 而不是 _TORRENT_NOISE_RE 那种要求整段连续的全串匹配（那种匹配不上零散噪音）。
     for atom in _TORRENT_NOISE_ATOMS:
@@ -590,7 +612,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.135"
+    plugin_version = "1.10.136"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
