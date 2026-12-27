@@ -33,6 +33,121 @@ def _db():
     return ctx()
 
 
+# 递归找真实路径时的目录深度上限：下载目录一般就 2~3 层（complete/种子名/文件），
+# 太深要么不是我们要的、要么是媒体库，别把整理链拖进媒体库死循环。
+_MAX_SRC_DEPTH = 4
+
+
+def _monitor_roots() -> list[str]:
+    """MP 目录监控配置里登记的下载根目录（容器内绝对路径）。
+
+    读 ``SystemConfig`` 的 ``Directories``（MP 设置→目录同步里的条目），
+    取 ``download_path`` 且 ``monitor_type=monitor`` 的那些，按前缀长度降序，
+    长路径优先（``/downloads/complete`` 要在 ``/downloads`` 之前匹配）。
+    """
+    try:
+        import json
+
+        from app.db import models as M
+
+        with _db() as db:
+            row = (db.query(M.SystemConfig)
+                   .filter(M.SystemConfig.key == "Directories").first())
+            dirs = json.loads(row.value) if row and row.value else []
+    except Exception as exc:  # noqa: BLE001 - 取不到就返回空，调用方照常走原路径
+        logger.debug(f"[PtSubscriber] 读取监控目录失败：{type(exc).__name__}: {exc}")
+        return []
+    if not isinstance(dirs, list):
+        return []
+    roots: list[str] = []
+    for d in dirs:
+        if not isinstance(d, dict):
+            continue
+        path = str(d.get("download_path") or "").strip().rstrip("/")
+        if not path.startswith("/") or not path:
+            continue
+        if str(d.get("monitor_type") or "") == "monitor" and path not in roots:
+            roots.append(path)
+    roots.sort(key=len, reverse=True)
+    return roots
+
+
+def _fs_find_real(src: str, roots: list[str], depth: int = 0) -> str:
+    """在监控根目录下递归找真实存在的目录 / 文件。
+
+    ``src`` 可能是：无前缀的纯目录名（下载器没给 save_path 时）、或前缀对不上的
+    路径。策略：取 ``src`` 的最后一段（目录名）作为要匹配的名字，在每个监控根
+    目录下找同名目录 / 同名文件；找不到再退一步用 ``src`` 的最后两段做「路径
+    后缀包含」，覆盖「下载器把种子重命名了 / 目录监控挪了位置」的情况。
+    """
+    from pathlib import Path
+
+    src = str(src or "").strip().rstrip("/")
+    if not src or depth > _MAX_SRC_DEPTH:
+        return ""
+    direct = Path(src)
+    if direct.exists():
+        return str(direct)
+    name = src.rsplit("/", 1)[-1]
+    if not name or name in ("/", "."):
+        return ""
+    for root in roots or []:
+        base = Path(root)
+        if not base.is_dir():
+            continue
+        # 精确同名（目录 / 文件都算）：complete/种子名 这种最常见
+        try:
+            for child in base.iterdir():
+                if child.name == name and child.exists():
+                    return str(child)
+        except OSError:
+            continue
+        # 同名没命中：往下探一层（种子目录下可能还套了一层文件夹）
+        try:
+            for child in base.iterdir():
+                if not child.is_dir():
+                    continue
+                try:
+                    for sub in child.iterdir():
+                        if sub.name == name and sub.exists():
+                            return str(sub)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+        # 路径后缀包含（完整 src 作为后缀）：覆盖被挪走 / 前缀不同的情况
+        try:
+            for child in base.rglob(name):
+                if child.exists():
+                    return str(child)
+        except OSError:
+            continue
+    # 监控根目录都没命中：用 src 的完整路径做「后缀包含」全局兜底已试过，放弃
+    return ""
+
+
+def resolve_real_src(src: str) -> str:
+    """把可能「不存在」的源路径解析成真实存在的路径；解析不到返回原值。
+
+    用户实测：下载完 2 分钟自动触发报「源目录不存在」。根因是台账 / 下载历史里
+    存的 ``path`` 有时是没有前缀的相对目录名（下载器没配 save_path 时
+    ``_bind_download_history`` 写出 ``Path("")/种子名`` 这种纯目录名），在 MP
+    容器里 ``Path(纯目录名).exists()`` 永远为 False。这里兜底：按目录名去 MP 的
+    监控根目录下真实找一遍，找到就返回绝对路径。
+    """
+    from pathlib import Path
+
+    src = str(src or "").strip()
+    if not src:
+        return ""
+    if Path(src).exists():
+        return src
+    found = _fs_find_real(src, _monitor_roots())
+    if found:
+        logger.info(f"[PtSubscriber] 源目录解析兜底：{src!r} → {found}")
+    return found or src
+
+
 def _pick_rows(db, model, *, download_hash: str, src: str, hint: str = "") -> list:
     """按 hash 优先、路径兜底，取最近的若干条整理记录。
 
@@ -242,6 +357,8 @@ def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
         return False, "没有可整理的源目录"
     from pathlib import Path
 
+    # 台账 / 下载历史里存的可能是无前缀的纯目录名，先按监控根目录兜底解析成真实路径
+    src = resolve_real_src(src)
     path = Path(src)
     if not path.exists():
         return False, f"源目录不存在：{src}"
@@ -306,6 +423,8 @@ def reorganize(*, history_id: int | None, src: str = "", tmdb_id: int = 0,
             return False, "没有可整理的源目录"
         from pathlib import Path
 
+        # 同 trigger_ingest：先按监控根目录兜底解析真实路径，再校验存在性
+        src = resolve_real_src(src)
         if not Path(src).exists():
             return False, f"源目录不存在：{src}"
         ok, msg = _redo_by_item(src, tmdb_id=tmdb_id, kind=kind, season=season,

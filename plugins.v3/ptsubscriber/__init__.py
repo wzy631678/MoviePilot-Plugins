@@ -479,7 +479,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.125"
+    plugin_version = "1.10.126"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -503,6 +503,11 @@ class PtSubscriber(_PluginBase):
         self._pending_subs: Dict[str, Dict[str, Any]] = {}
         # 远程「删除订阅」的待确认：{key: 订阅 id}
         self._pending_del: Dict[str, str] = {}
+        # 远程「是否刮削入库」的待确认：{key: {hit_key, name, tmdb_id, hash, path,
+        # kind, season, downloader, src, at}}
+        self._pending_ingest: Dict[str, Dict[str, Any]] = {}
+        # 「刮削入库确认」提醒的限频：{hit_key: 上次发确认消息时间戳}，防刷屏
+        self._ingest_ask_notified: Dict[str, float] = {}
         # 「要不要用 4K 替代」告知的限频：{订阅 id: 上次通知时间戳}
         self._fallback_notified: Dict[str, float] = {}
         # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
@@ -2212,7 +2217,12 @@ class PtSubscriber(_PluginBase):
             logger.warning(f"[{self.plugin_name}] 下载完成触发入库注册失败：{type(exc).__name__}: {exc}")
 
     def _ingest_trigger_scan(self) -> int:
-        """下载器说下完了、目录监控还没扫到（实测要 10~20 分钟）→ 主动触发一次整理刮削。
+        """下载器说下完了、目录监控还没扫到（实测要 10~20 分钟）→ 发「是否刮削入库？」确认。
+
+        v1.10.126 起不再直接触发整理：用户实测发现文件常不在 MP 的目录扫描监控范围内
+        （或没把下载目录配成监控），插件靠路径猜不靠谱，触发就报「源目录不存在」。
+        改为先发确认消息（广播所有通知渠道），用户回「确认入库」才按订阅身份触发——
+        入库地址交给 MP 设置目录，不依赖插件猜路径；不回复 / 回「否」就不动。
 
         准入门槛和自动重整一样保守，但**老数据也要检查**：
         - 只碰 ``status=submitted``、还没入库、有 hash / path / TMDB 身份之一的台账；
@@ -2221,19 +2231,11 @@ class PtSubscriber(_PluginBase):
           查不了都不动，免得把没下完的提前硬整理）；
         - 第一次看到 ready 先记 ``ingest_ready_at``，等 ``INGEST_GRACE_SECONDS``（2 分钟）
           给目录监控抢先整理的机会；
-        - 回读整理记录：
-          · ``pending`` / ``none``（还没轮到整理 / 没整理记录）→ 按订阅 TMDB 身份走
-            manual_transfer（force，跳过历史门禁）触发整理刮削；老台账没 path 的话
-            用 inspect 从下载历史里解出来的源目录；
-          · ``failed`` / ``wrong`` 但自动重整已放弃（``fix_state=gave_up``）→ 老数据
-            兜底，按订阅身份再重整一次；
-          · ``ok`` 但 ``fix_state`` 已是 ok/fixed（整理记录说成功、下载器下完 2 分钟了
-            台账还没确认入库）→ 按订阅身份强制重建一次（reorganize=True，清旧记录再建）；
-          · 其他（成功且还没到确认时间；失败 / 认错正在 5 分钟一轮自动重整；资源对不上
-            已标 mismatch）不插手；
-        - 触发后记 ``ingest_tries`` / ``ingest_at`` / ``ingest_state`` / ``ingest_msg``：
-          同一条最多 ``INGEST_MAX_TRIES`` 次、间隔 ``INGEST_GAP_SECONDS``，不重复也不刷屏。
-        返回本轮触发的条数。
+        - 到点还没入库 → 发确认消息（``_ask_ingest_confirm``），同一条 30 分钟内只提醒一次；
+          不再直接 ``trigger_ingest``（确认与否交给用户）；
+        - 回读整理记录只为决定「要不要提醒」：``failed`` / ``wrong`` 已放弃、``ok`` 但
+          台账没确认入库的也提醒（用户确认后走重整 / 强制重建）；其他不插手。
+        返回本轮发出确认消息的条数。
         """
         try:
             hits = self.store.hits()
@@ -2249,7 +2251,7 @@ class PtSubscriber(_PluginBase):
             return 0
         now_text = self._now_text()
         # 自动重整 / 资源对不上：各有归属，快速触发不抢（ok/fixed 也盯：下完 2 分钟
-        # 台账还没确认入库 = 整理记录说成功但实际没入库，自动触发强制重建一次）
+        # 台账还没确认入库 = 整理记录说成功但实际没入库，提醒用户确认后强制重建一次）
         skip_fix = ("mismatch", "failed", "wrong", "retrying")
         cands: list[tuple[dict, dict, int, str, str]] = []
         for hit in hits:
@@ -2288,16 +2290,12 @@ class PtSubscriber(_PluginBase):
         if not states:
             return 0
         triggered = 0
-        # 次数 / 时间写不回台账的（键对不上）：本次运行不再碰，免得每 30 秒触发一次
-        deny = self.__dict__.get("_ingest_unwritable")
-        if deny is None:
-            deny = self.__dict__["_ingest_unwritable"] = set()
         for hit, sub, tid, h, p in cands:
             live = self._hit_live_state(hit, states)
             if live.get("state") != "ready":
                 continue
             key = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
-            if not key or key in deny:
+            if not key:
                 continue
             ready_at = self._hit_time_dt(hit.get("ingest_ready_at"))
             if ready_at is None:
@@ -2325,62 +2323,18 @@ class PtSubscriber(_PluginBase):
             retry_gave_up = (state in ("failed", "wrong")
                              and str(hit.get("fix_state") or "") == "gave_up")
             fix_state = str(hit.get("fix_state") or "")
-            # 整理记录说成功、下载器下完 2 分钟了还没确认入库：强制重建一次
+            # 整理记录说成功、下载器下完 2 分钟了还没确认入库：确认后强制重建一次
             force_rebuild = (state == "ok" and fix_state in ("ok", "fixed"))
             if (state not in ("pending", "none")
                     and not retry_gave_up and not force_rebuild):
                 continue        # 已经有整理记录（成功 / 正在自动重整 / 资源对不上）就不插手
-            src = str(info.get("src") or p or "").strip()
-            if not src:
-                continue
-            try:
-                season = int(hit.get("season") or sub.get("season") or 0)
-            except (TypeError, ValueError):
-                season = 0
-            tries = int(hit.get("ingest_tries") or 0)
-            dn = str(hit.get("downloader") or sub.get("downloader_id") or "")
-            if retry_gave_up:
-                # 老数据兜底：自动重整放弃的失败 / 认错记录，再按订阅身份重整一次
-                ok, msg = transferfix.reorganize(
-                    history_id=info.get("history_id"), src=src, tmdb_id=tid,
-                    kind="movie" if kind == "movie" else "series", season=season,
-                    download_hash=h, downloader=dn, state=state,
-                )
-            elif force_rebuild:
-                # 整理记录成功但一直没入库（认错目录 / 被删 / 媒体库没同步）：
-                # 按订阅身份强制重建，清旧记录 / 旧目标再来一次
-                ok, msg = transferfix.trigger_ingest(
-                    src=src, tmdb_id=tid,
-                    kind="movie" if kind == "movie" else "series", season=season,
-                    download_hash=h, downloader=dn, reorganize=True,
-                )
-            else:
-                ok, msg = transferfix.trigger_ingest(
-                    src=src, tmdb_id=tid,
-                    kind="movie" if kind == "movie" else "series", season=season,
-                    download_hash=h, downloader=dn,
-                )
-            msg = str(msg or "")[:160]
-            written = self.store.update_hit(
-                key, ingest_tries=tries + 1, ingest_at=self._now_text(),
-                ingest_state="triggered" if ok else "failed", ingest_msg=msg,
-                **(dict(fix_state="", fix_tries=0)
-                   if ok and hit.get("fix_state") == "gave_up" else {}),
-            )
-            if not written:
-                deny.add(key)
-                logger.warning(f"[{self.plugin_name}] 触发入库次数写不回台账（key={key[:40]}），"
-                               "本次运行不再自动触发它")
-            if ok:
+            # 不再直接 trigger_ingest：文件可能在 MP 扫描范围外，插件猜路径不靠谱。
+            # 到点还没入库 → 发「是否刮削入库？」确认，用户回「确认入库」才触发。
+            if self._ask_ingest_confirm(hit, sub):
                 triggered += 1
                 name = str(hit.get("sub") or sub.get("name") or "").strip() or "订阅"
-                action = ("重新整理" if retry_gave_up
-                          else ("强制重建" if force_rebuild else "整理刮削"))
                 logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完 2 分钟还没入库，"
-                            f"已按 TMDB {tid} 主动触发{action}"
-                            f"（第 {tries + 1} 次）")
-            else:
-                logger.warning(f"[{self.plugin_name}] 下载完成触发整理未发起（TMDB {tid}）：{msg}")
+                            f"已发刮削入库确认（TMDB {tid}）")
         return triggered
 
     def _ingest_hit_now(self, hit: dict, sub: Optional[dict] = None) -> tuple[bool, str]:
@@ -2475,6 +2429,162 @@ class PtSubscriber(_PluginBase):
             return True, "已按订阅 TMDB 身份触发整理刮削，跑完自动入库；稍等片刻会从「下载中」消失" + (
                 f"（{msg}）" if msg else "")
         return False, msg or "宿主没有接受这次整理请求"
+
+    # ----------------------------------------------------- 刮削入库确认（QQ 互通兜底）
+    # 用户实测：下载完自动触发整理失败，报「源目录不存在」。根因是文件不在 MP 的
+    # 目录扫描监控范围内（或下载器没把目录配成监控），插件靠路径猜不靠谱。改为
+    # 先发「是否刮削入库？」确认消息，用户回「确认入库」才触发——入库地址交给
+    # MP 设置目录，不依赖插件猜路径；不回复 / 回「否」就不动。
+    INGEST_ASK_TTL = 1800        # 确认消息的有效期（30 分钟）
+    INGEST_ASK_GAP = 1800        # 同一条 30 分钟内只提醒一次，防刷屏
+
+    def _ask_ingest_confirm(self, hit, sub=None) -> bool:
+        """下载完没自动入库 / 手动点刮削：发「是否刮削入库？」确认（广播所有通知渠道）。
+
+        用户回「确认入库」才按订阅 TMDB 身份触发整理；入库地址用 MP 设置目录。
+        不回复 / 回「否」就不动。限频：同一条 30 分钟内只提醒一次。
+        """
+        hit = hit if isinstance(hit, dict) else {}
+        sub = sub if isinstance(sub, dict) else {}
+        name = str(hit.get("sub") or sub.get("name") or "").strip() or "这条资源"
+        try:
+            tid = int(hit.get("tmdb_id") or sub.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        h = str(hit.get("hash") or "").strip()
+        p = str(hit.get("path") or "").strip()
+        key = str(hit.get("dedup_key") or h or p or "")
+        if not key or not (tid or h or p):
+            return False
+        now = self._now_ts()
+        if now - self._ingest_ask_notified.get(key, 0) < self.INGEST_ASK_GAP:
+            return False
+        self._ingest_ask_notified[key] = now
+        self._pending_ingest[key] = {
+            "hit_key": key, "name": name, "tmdb_id": tid, "hash": h, "path": p,
+            "kind": str(hit.get("kind") or sub.get("kind") or "series"),
+            "season": hit.get("season") or sub.get("season") or 0,
+            "downloader": str(hit.get("downloader") or sub.get("downloader_id") or ""),
+            "at": now,
+        }
+        kind_cn = "电影" if str(self._pending_ingest[key]["kind"]) == "movie" else "剧集"
+        text = (f"《{name}》({kind_cn})已下载完成，是否刮削入库？\n"
+                f"回「确认入库」我就按订阅的 TMDB 身份刮削入库（入库目录用 "
+                f"MoviePilot 设置里的目录）；\n不回复或回「否」就不动它。")
+        ok = bool(self._notify("刮削入库确认", text).get("ok"))
+        if ok:
+            logger.info(f"[{self.plugin_name}] 已发刮削入库确认：《{name}》（key={key[:40]}，"
+                        f"TMDB {tid}）")
+        return ok
+
+    def _ingest_confirm_entries(self, raw: str = "") -> list:
+        """当前待确认的刮削入库条目；``raw`` 带片名时按片名过滤。"""
+        self._pending_prune()
+        now = self._now_ts()
+        entries = [e for e in self._pending_ingest.values()
+                   if now - (e.get("at") or 0) <= self.INGEST_ASK_TTL]
+        needle = str(raw or "").strip().lower()
+        if needle:
+            entries = [e for e in entries if needle in str(e.get("name") or "").lower()]
+        # 最新在前
+        entries.sort(key=lambda e: e.get("at") or 0, reverse=True)
+        return entries
+
+    def _do_ingest_confirmed(self, entry: dict) -> tuple[bool, str]:
+        """用户已确认：按订阅 TMDB 身份真正触发整理刮削（入库目录走 MP 设置目录）。
+
+        复用 ``_ingest_hit_now`` 的完整选路（failed/wrong→重整、ok→强制重建、
+        pending/none→手动整理），确认后把确认状态从待确认里清掉。
+        """
+        hit_key = str(entry.get("hit_key") or "")
+        self._pending_ingest.pop(hit_key, None)
+        # 用台账里的原始 hit + sub 重新走触发（_ingest_hit_now 内部会再查一次整理记录）
+        hit = None
+        sub = None
+        try:
+            for one in self.store.hits():
+                if str(one.get("dedup_key") or one.get("hash") or one.get("path") or "") == hit_key:
+                    hit = one
+                    break
+            if hit:
+                sub = self.store.get_sub(str(hit.get("sub_id") or ""))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[{self.plugin_name}] 确认入库读取台账失败：{type(exc).__name__}: {exc}")
+        if not hit:
+            # 台账里已没有（被清理/入库后移除）：直接按确认时保存的信息触发
+            return self._ingest_from_entry(entry)
+        return self._ingest_hit_now(hit, sub)
+
+    def _ingest_from_entry(self, entry: dict) -> tuple[bool, str]:
+        """确认时台账已不在：用确认消息里存的字段直接触发整理。"""
+        try:
+            tid = int(entry.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        h = str(entry.get("hash") or "")
+        p = str(entry.get("path") or "")
+        kind = str(entry.get("kind") or "series")
+        kind = "movie" if kind == "movie" else "series"
+        try:
+            season = int(entry.get("season") or 0)
+        except (TypeError, ValueError):
+            season = 0
+        dn = str(entry.get("downloader") or "")
+        if not tid:
+            return False, "这条下载没记 TMDB 身份，没法按订阅身份整理"
+        # 源目录可能不在扫描范围：先按监控根目录兜底解析，再交给 MP 设置目录入库
+        src = str(entry.get("src") or p or "")
+        ok, msg = transferfix.trigger_ingest(
+            src=src, tmdb_id=tid, kind=kind, season=season,
+            download_hash=h, downloader=dn,
+        )
+        if not ok:
+            ok2, msg2 = transferfix.trigger_ingest(
+                src=src, tmdb_id=tid, kind=kind, season=season,
+                download_hash=h, downloader=dn, reorganize=True,
+            )
+            if ok2:
+                ok, msg = ok2, msg2
+            elif msg2:
+                msg = f"{msg}；强制重整也失败：{msg2}" if msg else msg2
+        return bool(ok), str(msg or "")
+
+    def _ingest_confirm_reply(self, raw: str) -> Optional[str]:
+        """处理「确认入库」的聊天回复；返回要回发的文案，不认识返回 None。
+
+        - 没有待确认 → 提示没有；
+        - 唯一一条 → 直接触发；
+        - 多条 → 列出片名，让用户「确认入库 片名」；
+        - ``确认入库 片名`` → 按片名匹配触发。
+        """
+        body = str(raw or "").strip()
+        # 「确认入库 xxx」：body 里去掉动词后的片名
+        needle = body
+        for verb in ("确认入库", "刮削入库", "确认刮削", "入库"):
+            if body == verb:
+                needle = ""
+                break
+            if body.startswith(verb):
+                needle = body[len(verb):].strip()
+                break
+        entries = self._ingest_confirm_entries(needle)
+        if not entries:
+            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「确认入库」即可。"
+        if len(entries) > 1 and not needle:
+            lines = ["有 " + str(len(entries)) + " 条待确认刮削入库："]
+            for i, e in enumerate(entries, 1):
+                kind_cn = "电影" if str(e.get("kind")) == "movie" else "剧集"
+                lines.append(f"{i}. 《{e.get('name')}》({kind_cn})")
+            lines.append("回「确认入库 片名」挑一条；回「取消」就不动。")
+            return "\n".join(lines)
+        entry = entries[0]
+        ok, msg = self._do_ingest_confirmed(entry)
+        name = str(entry.get("name") or "")
+        if ok:
+            logger.info(f"[{self.plugin_name}] 确认入库：《{name}》已按 TMDB "
+                        f"{entry.get('tmdb_id')} 触发整理刮削")
+            return f"已确认《{name}》刮削入库，跑完自动进媒体库；稍等片刻。"
+        return f"《{name}》刮削入库没发起成功：{msg}。可以在插件页「下载中」手动再点一次。"
 
     def _fix_since(self, hit: dict) -> str:
         """这条提交的前两天：老台账没 hash 时，按 TMDB 编号反查下载历史的起点。"""
@@ -4333,7 +4443,11 @@ class PtSubscriber(_PluginBase):
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
     def api_ingest_now(self, payload: dict = Body(default={})) -> dict:
-        """「下载中」栏的「手动刮削入库」兜底：马上按订阅 TMDB 身份触发一次整理刮削。"""
+        """「下载中」栏的「手动刮削入库」：发「是否刮削入库？」确认（不直接触发）。
+
+        v1.10.126 起不再直接触发整理：文件可能在 MP 扫描范围外，插件猜路径不靠谱。
+        改为发确认消息，用户回「确认入库」才按订阅身份触发，入库地址交给 MP 设置目录。
+        """
         payload = payload if isinstance(payload, dict) else {}
         key = str(payload.get("key") or payload.get("dedup_key") or "").strip()
         hv = str(payload.get("hash") or "").strip().lower()
@@ -4360,12 +4474,20 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 订阅读不到还能靠台账里的身份
             logger.debug(f"[{self.plugin_name}] 手动刮削读取订阅跳过：{type(exc).__name__}: {exc}")
         sub = subs.get(str(hit.get("sub_id") or "")) or {}
+        name = str(hit.get("sub") or sub.get("name") or "").strip() or "这条资源"
+        # 用户主动点了：清掉限频标记，确保这次一定发确认（不被 30 分钟限频挡住）
+        hit_key = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
+        if hit_key:
+            self._ingest_ask_notified.pop(hit_key, None)
         try:
-            ok, msg = self._ingest_hit_now(hit, sub)
-        except Exception as exc:  # noqa: BLE001 - 手动触发失败要回给界面
-            logger.warning(f"[{self.plugin_name}] 手动触发整理失败：{type(exc).__name__}: {exc}")
+            ok = self._ask_ingest_confirm(hit, sub)
+        except Exception as exc:  # noqa: BLE001 - 发确认失败要回给界面
+            logger.warning(f"[{self.plugin_name}] 发刮削确认失败：{type(exc).__name__}: {exc}")
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
-        return {"ok": bool(ok), "message": msg}
+        if not ok:
+            return {"ok": False, "message": "确认消息没发出去（通知渠道没配？）；去「设置→通知」确认有可用渠道"}
+        return {"ok": True,
+                "message": f"已发《{name}》刮削入库确认到通知渠道；回「确认入库」即按设置目录入库，不回复就跳过"}
 
     def api_probe(self) -> dict:
         """部署后自检：确认站点/下载器/调度器都通，便于排障。"""
@@ -5369,6 +5491,12 @@ class PtSubscriber(_PluginBase):
             self._remote_post(channel, source, userid, self.remote_dl_subscribe(key=key), username=username)
             return True
 
+        # 「确认入库 / 刮削入库 / 确认刮削 [片名]」：确认刮削入库确认（QQ 互通兜底）
+        if self._INGEST_CONFIRM_RE.match(raw):
+            reply = self._ingest_confirm_reply(raw)
+            self._remote_post(channel, source, userid, reply, username=username)
+            return True
+
         kind, rest = remote_ui.split_intent(raw)
         # 「订阅列表」以前会被当成片名「列表」去搜 TMDB，现在先认这个
         if kind == "list":
@@ -5432,6 +5560,10 @@ class PtSubscriber(_PluginBase):
     # 「删除 1」「暂停 2」「立即搜 3」——数字是列表里显示的第几条，不是数据库 ID
     _SUB_OP_RE = re.compile(
         r"^(立即搜|马上搜|搜一轮|跑一轮|暂停|恢复|启用|停用|删除|删掉|确认删除)\s*第?\s*(\d{1,2})\s*条?$")
+    # 「确认入库 [片名]」：刮削入库确认的回复。只认明确动词，不认裸「入库」（免得
+    # 用户想搜「入库」被误接管）。片名可带「《》」或空格，都去掉首尾。
+    _INGEST_CONFIRM_RE = re.compile(
+        r"^(确认入库|刮削入库|确认刮削)\s*[《「]?\s*(.*?)\s*[》」]?\s*$")
 
     def _sub_op_text(self, raw: str, key: str) -> Optional[str]:
         """订阅操作：认得出就执行并回详情，认不出返回 None。"""
@@ -7619,9 +7751,10 @@ class PtSubscriber(_PluginBase):
         return "剧集" if str(kind) == "series" else "电影"
 
     def _pending_prune(self) -> None:
-        """清理超过 30 分钟没确认的候选 / 资源 / 订阅列表状态。"""
+        """清理超过 30 分钟没确认的候选 / 资源 / 订阅列表 / 刮削确认状态。"""
         now = self._now_ts()
-        for store in (self._pending, self._pending_dl, self._pending_subs):
+        for store in (self._pending, self._pending_dl, self._pending_subs,
+                      self._pending_ingest):
             for k in [k for k, v in store.items() if now - (v.get("at") or 0) > 1800]:
                 store.pop(k, None)
 

@@ -846,7 +846,13 @@ class MPBridge:
         """
         p = str(download_dir or "").strip().rstrip("/")
         if not p:
-            return ""
+            # 订阅没配保存目录：退回第一个「目录监控」根目录当默认下载根，
+            # 否则 _bind_download_history 会写出无前缀的纯目录名，整理时
+            # Path(纯目录名).exists() 永远 False，触发入库报「源目录不存在」。
+            first = MPBridge._first_monitor_root()
+            if first:
+                logger.info(f"[PtSubscriber] 订阅未配保存目录，下载根回退到监控目录：{first}")
+            return first
         tail = p.rsplit("/", 1)[-1]
         try:
             import json
@@ -875,6 +881,33 @@ class MPBridge:
                     continue
                 if path.rsplit("/", 1)[-1] == tail or path.endswith("/" + p.lstrip("/")):
                     return path
+        return ""
+
+    @staticmethod
+    def _first_monitor_root() -> str:
+        """返回第一个「目录监控」根目录；取不到返回空。"""
+        try:
+            import json
+
+            from app.db import models as M
+
+            from .meta import _db
+
+            with _db() as db:
+                row = (db.query(M.SystemConfig)
+                       .filter(M.SystemConfig.key == "Directories").first())
+                dirs = json.loads(row.value) if row and row.value else []
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[PtSubscriber] 读取监控目录失败：{type(exc).__name__}: {exc}")
+            return ""
+        if not isinstance(dirs, list):
+            return ""
+        for d in dirs:
+            if not isinstance(d, dict):
+                continue
+            path = str(d.get("download_path") or "").strip().rstrip("/")
+            if path.startswith("/") and str(d.get("monitor_type") or "") == "monitor":
+                return path
         return ""
 
     @staticmethod
