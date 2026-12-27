@@ -422,7 +422,7 @@ class MPBridge:
         return out
 
     def _task_states_of(self, inst) -> dict[str, dict] | None:
-        """一个下载器实例当前任务 → ``{hash: {"done": bool|None, "progress": int|None}}``。"""
+        """一个下载器实例当前任务 → ``{hash: {"done", "progress", "seeders", "leechers"}}``。"""
         rows = self._task_rows_of(inst)
         if rows is None:
             return None
@@ -430,15 +430,24 @@ class MPBridge:
         for row in rows:
             h = self._task_row_hash(row)
             if h and h not in out:
-                out[h] = self._task_row_state(row)
+                st = self._task_row_state(row)
+                out[h] = {
+                    "done": st.get("done"), "progress": st.get("progress"),
+                    # 做种 / 下载人数：qB 用 num_seeds / num_leechs，TR 用 seeders / leechers
+                    "seeders": self._task_row_value(
+                        row, ("num_seeds", "num_complete", "seeders", "seed_count")),
+                    "leechers": self._task_row_value(
+                        row, ("num_leechs", "num_incomplete", "leechers", "leech_count", "peers")),
+                }
         return out
 
     def _task_full_rows_of(self, inst) -> dict[str, dict] | None:
-        """一个下载器实例当前任务 → ``{hash: {"done", "progress", "name", "save_path"}}``。
+        """一个下载器实例当前任务 → ``{hash: {"done", "progress", "name", "save_path",
+        "category", "seeders", "leechers"}}``。
 
-        比 :meth:`_task_states_of` 多带种子名 / 保存路径 / 分类，供「自添」识别——
-        任务 hash 不在插件台账里、又是自己往下载器加的种子时，用名字解析身份。
-        读不到返回 ``None``（≠ 空列表）。
+        比 :meth:`_task_states_of` 多带种子名 / 保存路径 / 分类 / 做种与下载人数，
+        供「自添」识别（任务 hash 不在插件台账里、自己往下载器加的种子，用名字解析身份）
+        与「下载中」实时展示做种 / 下载人数。读不到返回 ``None``（≠ 空列表）。
         """
         rows = self._task_rows_of(inst)
         if rows is None:
@@ -454,11 +463,18 @@ class MPBridge:
             save_path = self._task_row_value(
                 row, ("save_path", "content_path", "download_path", "path"))
             category = self._task_row_value(row, ("category", "labels", "tags"))
+            # 做种 / 下载人数：qB 用 num_seeds / num_leechs，Transmission 用 seeders / leechers。
+            # peers 是下载人数（leechers），只归 leechers，不能同时当 seeders。
+            seeders = self._task_row_value(
+                row, ("num_seeds", "num_complete", "seeders", "seed_count"))
+            leechers = self._task_row_value(
+                row, ("num_leechs", "num_incomplete", "leechers", "leech_count", "peers"))
             out[h] = {
                 "done": st.get("done"), "progress": st.get("progress"),
                 "name": str(name or "").strip() if name is not None else "",
                 "save_path": str(save_path or "").strip() if save_path is not None else "",
                 "category": str(category or "").strip() if category is not None else "",
+                "seeders": seeders, "leechers": leechers,
             }
         return out
 

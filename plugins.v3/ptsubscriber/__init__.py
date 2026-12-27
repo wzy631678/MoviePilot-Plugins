@@ -220,11 +220,43 @@ def _hit_extra(row: dict) -> dict:
         "size_gb": data.get("size_gb"),
         "pubdate": str(data.get("pubdate") or ""),
         "seeders": data.get("seeders"),
+        "peers": data.get("peers"),
         "page_url": str(data.get("page_url") or ""),
         "original_title": str(data.get("original_title") or ""),
         "description": str(data.get("description") or "")[:240],
     }
     return {k: v for k, v in out.items() if v not in (None, "", [], {})}
+
+
+def _num_or_none(v) -> Optional[int]:
+    """把任意种子人数转成非负整数；读不出 / 坏值返回 None。"""
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        return None
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def _seed_peer_text(seeders, peers) -> str:
+    """种子做种 / 下载人数文本：``做种 12 · 下载 3``；都没读到返回空串。
+
+    ``peers`` 是站点给的「下载中人数」（leechers）；个别站点把 peers 当总数，
+    扣掉 seeders 才是下载人数（不扣也行，多数站点 peers 就是下载数）。
+    """
+    s = _num_or_none(seeders)
+    p = _num_or_none(peers)
+    if s is None and p is None:
+        return ""
+    bits = []
+    if s is not None:
+        bits.append(f"做种 {s}")
+    if p is not None:
+        bits.append(f"下载 {p}")
+    return " · ".join(bits)
 
 
 def _ep_numbers(eps) -> list[int]:
@@ -520,7 +552,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.128"
+    plugin_version = "1.10.129"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2261,12 +2293,12 @@ class PtSubscriber(_PluginBase):
             logger.warning(f"[{self.plugin_name}] 下载完成触发入库注册失败：{type(exc).__name__}: {exc}")
 
     def _ingest_trigger_scan(self) -> int:
-        """下载器说下完了、目录监控还没扫到（实测要 10~20 分钟）→ 发「是否刮削入库？」确认。
+        """下载器说下完了、目录监控还没扫到（实测要 10~20 分钟）→ 自动触发刮削入库。
 
-        v1.10.126 起不再直接触发整理：用户实测发现文件常不在 MP 的目录扫描监控范围内
-        （或没把下载目录配成监控），插件靠路径猜不靠谱，触发就报「源目录不存在」。
-        改为先发确认消息（广播所有通知渠道），用户回「确认入库」才按订阅身份触发——
-        入库地址交给 MP 设置目录，不依赖插件猜路径；不回复 / 回「否」就不动。
+        v1.10.129 起订阅 / 收资源不再发「是否刮削入库？」确认，**下载完 2 分钟还没入库
+        就直接自动触发**（用户反馈确认流程太啰嗦）：入库地址交给 MP 设置目录，不依赖
+        插件猜路径；触发失败自动重试（3 分钟限频，最多 ``INGEST_MAX_TRIES`` 次），
+        次数用尽留给用户手动。只有**自添**种子（用户直接往下载器加的）仍走 QQ 互通确认。
 
         准入门槛和自动重整一样保守，但**老数据也要检查**：
         - 只碰 ``status=submitted``、还没入库、有 hash / path / TMDB 身份之一的台账；
@@ -2275,13 +2307,11 @@ class PtSubscriber(_PluginBase):
           查不了都不动，免得把没下完的提前硬整理）；
         - 第一次看到 ready 先记 ``ingest_ready_at``，等 ``INGEST_GRACE_SECONDS``（2 分钟）
           给目录监控抢先整理的机会；
-        - 到点还没入库 → 发确认消息（``_ask_ingest_confirm``），**每个种子 / 全集只发一次**，
-          不再 30 分钟重复提醒（发过的记在 ``_ingest_ask_notified``）；多条到点的**合并成一条**
-          消息带编号（1. xxx / 2. xxx）一起发；
-          不再直接 ``trigger_ingest``（确认与否交给用户）；
-        - 回读整理记录只为决定「要不要提醒」：``failed`` / ``wrong`` 已放弃、``ok`` 但
-          台账没确认入库的也提醒（用户确认后走重整 / 强制重建）；其他不插手。
-        返回本轮发出确认消息的条数。
+        - 到点还没入库 → 自动触发（``_ingest_hit_now``，reset_tries=False 累计重试次数），
+          ``pending``（MP 还在整理队列）不重复提交，``ok`` / ``failed`` / ``wrong`` 交给
+          内部选路（强制重建 / 重整）；3 分钟内不连打（``INGEST_GAP_SECONDS``）；
+        - 回读整理记录只为决定「要不要插手」：``failed`` / ``wrong`` 已放弃的也自动重整。
+        返回本轮自动触发成功的条数。
         """
         try:
             hits = self.store.hits()
@@ -2336,7 +2366,7 @@ class PtSubscriber(_PluginBase):
         if not states:
             return 0
         triggered = 0
-        ask_cands: list[tuple[dict, dict]] = []
+        auto_cands: list[tuple[dict, dict]] = []
         for hit, sub, tid, h, p in cands:
             live = self._hit_live_state(hit, states)
             if live.get("state") != "ready":
@@ -2374,27 +2404,33 @@ class PtSubscriber(_PluginBase):
             retry_gave_up = (state in ("failed", "wrong")
                              and str(hit.get("fix_state") or "") == "gave_up")
             fix_state = str(hit.get("fix_state") or "")
-            # 整理记录说成功、下载器下完 2 分钟了还没确认入库：确认后强制重建一次
+            # 整理记录说成功、下载器下完 2 分钟了还没确认入库：强制重建一次
             force_rebuild = (state == "ok" and fix_state in ("ok", "fixed"))
+            # v1.10.129：订阅/收资源不用问，到点自动触发刮削入库。
+            # 门槛和原「发确认」一致：pending/none（没轮到整理）直接触发；
+            # failed/wrong 已放弃的自动重整；ok 但没入库的强制重建。
+            # 其余（成功 / 正在自动重整 / 资源对不上）交给 _auto_fix 或对账，不重复插手。
             if (state not in ("pending", "none")
                     and not retry_gave_up and not force_rebuild):
                 continue        # 已经有整理记录（成功 / 正在自动重整 / 资源对不上）就不插手
-            # 不再直接 trigger_ingest：文件可能在 MP 扫描范围外，插件猜路径不靠谱。
-            # 到点还没入库 → 发「是否刮削入库？」确认，用户回「确认入库」才触发。
-            # 多条到点的攒到一起，一条消息带编号一起发（1. xxx / 2. xxx）。
-            ask_cands.append((hit, sub))
-        # 一次性批量发确认：多条合并成一条消息（带编号），单条直接发；每条只发一次。
-        if ask_cands:
-            asked = self._ask_ingest_confirm(ask_cands)
-            if asked:
-                triggered += asked
-                for hit, sub in ask_cands:
-                    hit_key = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
-                    if hit_key not in self._pending_ingest:
-                        continue        # 这条被限频/身份不够挡掉，没实际发出
-                    name = str(hit.get("sub") or sub.get("name") or "").strip() or "订阅"
-                    logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完 2 分钟还没入库，"
-                                f"已发刮削入库确认")
+            auto_cands.append((hit, sub))
+        # 订阅/收资源下载完 2 分钟还没入库 → 自动触发刮削入库（不用问用户）。
+        # 文件可能在 MP 扫描范围外，靠 _ingest_hit_now 内部源目录解析 + 强制重整兜底；
+        # 入库地址交给 MP 设置目录，不依赖插件猜路径。
+        for hit, sub in auto_cands:
+            name = str(hit.get("sub") or sub.get("name") or "").strip() or "订阅"
+            try:
+                ok, msg = self._ingest_hit_now(hit, sub, reset_tries=False)
+            except Exception as exc:  # noqa: BLE001 - 单条触发失败不拖垮其它候选
+                logger.warning(f"[{self.plugin_name}] 「{name}」自动刮削入库异常："
+                               f"{type(exc).__name__}: {exc}")
+                ok, msg = False, f"{type(exc).__name__}: {exc}"
+            if ok:
+                triggered += 1
+                logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完 2 分钟还没入库，"
+                            f"已自动触发刮削入库")
+            else:
+                logger.warning(f"[{self.plugin_name}] 「{name}」自动刮削入库未成功：{msg}")
         # v1.10.128：自添种子（不在插件台账、用户直接往下载器加的）同样盯是否刮削入库
         try:
             self_added = self._scan_selfadd_tasks()
@@ -2571,15 +2607,19 @@ class PtSubscriber(_PluginBase):
             "downloader": st.get("downloader") or "",
         }
 
-    def _ingest_hit_now(self, hit: dict, sub: Optional[dict] = None) -> tuple[bool, str]:
-        """手动兜底：对一条台账立刻按订阅 TMDB 身份触发整理刮削（不等巡检，也不看下载器状态）。
+    def _ingest_hit_now(self, hit: dict, sub: Optional[dict] = None,
+                        reset_tries: bool = True) -> tuple[bool, str]:
+        """对一条台账按订阅 TMDB 身份触发整理刮削（不等巡检，也不看下载器状态）。
 
         按整理记录现状选路：
         - ``pending`` / ``none``（还没轮到整理 / 没整理记录）→ 手动整理触发（force）；
           失败再用 ``reorganize=True`` 清旧记录强硬重整一次（老记录兜底）；
         - ``failed`` / ``wrong`` → 按记录重整；不行退回按订阅身份强制重建；
         - ``ok``（记录成功但台账一直没确认入库）→ 强制重整一次（先清旧记录 / 旧目标）。
-        结果写回台账（manual_ingest_at / ingest_state / ingest_msg），并把自动巡检次数清零。
+        结果写回台账（manual_ingest_at / ingest_state / ingest_msg）。
+
+        ``reset_tries=True``（默认）→ 清零自动巡检次数（用户手动确认触发的重置）；
+        ``False``（自动触发路径）→ 累计次数，达到 ``INGEST_MAX_TRIES`` 后停止自动重试。
         """
         hit = hit if isinstance(hit, dict) else {}
         sub = sub if isinstance(sub, dict) else {}
@@ -2651,9 +2691,17 @@ class PtSubscriber(_PluginBase):
         msg = str(msg or "").strip()
         key = str(hit.get("dedup_key") or h or p or "")
         if key:
+            try:
+                tries = int(hit.get("ingest_tries") or 0)
+            except (TypeError, ValueError):
+                tries = 0
+            if not reset_tries:
+                tries += 1
+            else:
+                tries = 0
             self.store.update_hit(
                 key, manual_ingest_at=self._now_text(),
-                ingest_tries=0, ingest_at=self._now_text(),
+                ingest_tries=tries, ingest_at=self._now_text(),
                 ingest_state="triggered" if ok else "failed",
                 ingest_msg=msg[:160], fix_tries=0, fix_state="",
             )
@@ -3687,7 +3735,8 @@ class PtSubscriber(_PluginBase):
                                 "episode": pick.get("episode"),
                                 "episodes": pick.get("episodes") or [],
                                 "pack": bool(pick.get("pack")),
-                                "size_gb": pick.get("size_gb"), "pubdate": pub})
+                                "size_gb": pick.get("size_gb"), "pubdate": pub,
+                                "seeders": pick.get("seeders"), "peers": pick.get("peers")})
             done_eps = sorted(set(done_eps))
             # 资源行按集号升序排（整季包按覆盖的最小集算），1、2、3… 一眼看清
             details.sort(key=_notify_item_key)
@@ -4109,6 +4158,7 @@ class PtSubscriber(_PluginBase):
                 item.get("resolution") or "",
                 item.get("site") or "",
                 f"{item['size_gb']} GB" if item.get("size_gb") else "",
+                _seed_peer_text(item.get("seeders"), item.get("peers")),
                 item.get("reason") or "",
             ] if b]
             lines.append(f"资源：{item.get('title') or ''}" + (f"（{' · '.join(bits)}）" if bits else ""))
@@ -6864,6 +6914,8 @@ class PtSubscriber(_PluginBase):
                     "done": done if isinstance(done, bool) else None,
                     "progress": (int(prog) if isinstance(prog, (int, float))
                                  and not isinstance(prog, bool) else None),
+                    "seeders": st.get("seeders"),
+                    "leechers": st.get("leechers"),
                 }
             out[str(key)] = norm
         return out
@@ -6911,6 +6963,8 @@ class PtSubscriber(_PluginBase):
                     "name": str(st.get("name") or "").strip(),
                     "save_path": str(st.get("save_path") or "").strip(),
                     "category": str(st.get("category") or "").strip(),
+                    "seeders": st.get("seeders"),
+                    "leechers": st.get("leechers"),
                 }
             out[str(key)] = norm
         return out
@@ -6919,13 +6973,14 @@ class PtSubscriber(_PluginBase):
     def _hit_live_state(hit: dict, states: Optional[dict]) -> dict:
         """这条提交的种子此刻在下载器里的状态。
 
-        返回 ``{"state", "progress"}``：``downloading`` 下载器明确说还在下；
+        返回 ``{"state", "progress", "seeders", "leechers"}``：``downloading`` 下载器明确说还在下；
         ``ready`` 下载器里已下完（做种 / 待整理），等刮削入库；``gone`` 下载器
         查得到但任务已不在；``unknown`` 没记 hash / 查不了 / 没返回进度。
+        ``seeders`` / ``leechers`` 是实时做种 / 下载人数（读不出 None）。
         """
         h = str(hit.get("hash") or "").strip().lower()
         if not h or not isinstance(states, dict):
-            return {"state": "unknown", "progress": None}
+            return {"state": "unknown", "progress": None, "seeders": None, "leechers": None}
         name = str(hit.get("downloader") or "").strip()
         row = None
         found = False
@@ -6944,17 +6999,20 @@ class PtSubscriber(_PluginBase):
                         row = m[h]
                         break
         if not found:
-            return {"state": "unknown", "progress": None}
+            return {"state": "unknown", "progress": None, "seeders": None, "leechers": None}
         if row is None:
-            return {"state": "gone", "progress": None}
+            return {"state": "gone", "progress": None, "seeders": None, "leechers": None}
         done = row.get("done") if isinstance(row, dict) else None
         prog = row.get("progress") if isinstance(row, dict) else None
         prog = prog if isinstance(prog, int) and not isinstance(prog, bool) else None
+        seeders = row.get("seeders") if isinstance(row, dict) else None
+        leechers = row.get("leechers") if isinstance(row, dict) else None
         if done is True:
-            return {"state": "ready", "progress": prog}
+            return {"state": "ready", "progress": prog, "seeders": seeders, "leechers": leechers}
         if done is False:
-            return {"state": "downloading", "progress": prog}
-        return {"state": "unknown", "progress": prog}
+            return {"state": "downloading", "progress": prog,
+                    "seeders": seeders, "leechers": leechers}
+        return {"state": "unknown", "progress": prog, "seeders": seeders, "leechers": leechers}
 
     @staticmethod
     def _hit_is_landed(hit: dict) -> bool:
@@ -6981,6 +7039,8 @@ class PtSubscriber(_PluginBase):
             row = dict(hit)
             row["live_state"] = live["state"]
             row["live_progress"] = live["progress"]
+            row["live_seeders"] = live.get("seeders")
+            row["live_leechers"] = live.get("leechers")
             row["source"] = "订阅" if str(hit.get("sub_id") or "") else "收资源"
             out.append(row)
         return out
@@ -7026,6 +7086,8 @@ class PtSubscriber(_PluginBase):
                     "downloader": dn,
                     "live_state": "ready" if done is True else "downloading",
                     "live_progress": row.get("progress"),
+                    "live_seeders": row.get("seeders"),
+                    "live_leechers": row.get("leechers"),
                     "ingest_state": "confirmed" if st.get("confirmed") else "",
                 })
         return out

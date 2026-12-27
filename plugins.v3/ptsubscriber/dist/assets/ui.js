@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.58';
+const UI_VERSION = '1.5.59';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -3892,6 +3892,19 @@ export function mountUI(root, api, opts) {
     return Math.max(1, Math.round(g * 1024)) + ' MB';
   }
 
+  // v1.10.129：实时做种 / 下载人数（下载器任务里的 num_seeds / num_leechs），读不到返回 ''
+  function hitSeedPeerText(h) {
+    const has = (v) => v !== undefined && v !== null && v !== '';
+    const sRaw = has(h && h.live_seeders) ? h.live_seeders : (has(h && h.seeders) ? h.seeders : null);
+    const pRaw = has(h && h.live_leechers) ? h.live_leechers : (has(h && h.peers) ? h.peers : null);
+    const bits = [];
+    const s = Number(sRaw);
+    const p = Number(pRaw);
+    if (sRaw !== null && Number.isFinite(s) && s >= 0) bits.push('做种 ' + Math.round(s));
+    if (pRaw !== null && Number.isFinite(p) && p >= 0) bits.push('下载 ' + Math.round(p));
+    return bits.join(' · ');
+  }
+
   function hitSpecText(h) {
     const bits = [];
     const push = (v) => {
@@ -4045,18 +4058,17 @@ export function mountUI(root, api, opts) {
   function renderDownloadingModule(p) {
     const rows = state.downloading || [];
     if (!rows.length) {
-      p.append(el('div', 'pts-empty', '当前没有正在下载 / 等待入库的资源。提交下载后这里会实时读下载器状态：还在下显示进度，下完等待刮削入库显示「已下完」；入库确认后自动进「已下载资源」。'));
+      p.append(el('div', 'pts-empty', '当前没有正在下载 / 等待入库的资源。提交下载后这里会实时读下载器状态：还在下显示进度，下完等待刮削入库显示「已下完」；刮削入库后自动进「已下载资源」。'));
       return;
     }
     const hint = el('div', 'pts-sec-desc',
       '这里读的是下载器里种子的实时状态：下载器还在下 → 显示进度；下载器里已下完（做种 / 等待整理）→「已下完 · 等待刮削入库」；'
       + '刮削完成并入库后才进「已下载资源」永久保存。下载器里把任务删了就两边都不算（不算已下，也不算在下载）。'
-      + '下完 2 分钟还没识别到入库，会发「是否刮削入库？」确认到通知渠道，回「确认入库」才按设置目录入库；'
-      + '几部一起到点会合并成一条带编号（1. / 2.），回「1 确认」挑第 1 条；每个只提醒一次。'
-      + '来源 chip 标出订阅 / 收资源 / 自添——自添是你自己往下载器加的种子，同样盯是否刮削入库，入库完毕为完结，'
-      + '只记录有没有入库并通过 QQ 互通通知。'
-      + '等不及也可以点这条下面的「手动刮削入库」立刻发确认。'
-      + '进度每 5 秒自动刷新，不用手动点刷新。');
+      + '订阅 / 收资源下完 2 分钟还没识别到入库，会自动刮削入库（不用问，失败自动重试）；'
+      + '自添种子（你自己往下载器加的）才发 QQ 互通确认，回「确认入库」才按解析身份入库。'
+      + '来源 chip 标出订阅 / 收资源 / 自添——自添入库完毕为完结，只记录有没有入库并通过 QQ 互通通知。'
+      + '行内实时显示做种 / 下载人数。等不及也可以点这条下面的「手动刮削入库」立刻触发。'
+      + '进度与做种 / 下载人数每 5 秒自动刷新，不用手动点刷新。');
     p.append(hint);
     const list = el('div', 'pts-hit-list');
     for (const h of rows) {
@@ -4093,6 +4105,9 @@ export function mountUI(root, api, opts) {
       if (h.site || h.domain) head.append(el('span', 'pts-hit-meta', h.site || h.domain));
       const sizeText = hitSizeText(h);
       if (sizeText) head.append(el('span', 'pts-hit-meta', sizeText));
+      // v1.10.129：实时做种 / 下载人数（随下载器状态每 5 秒刷新）
+      const seedPeerText = hitSeedPeerText(h);
+      if (seedPeerText) head.append(el('span', 'pts-hit-meta', seedPeerText));
       if (h.downloader) head.append(el('span', 'pts-hit-meta', h.downloader));
       if (h.at) head.append(el('span', 'pts-hit-meta', shortTime(h.at)));
       box.append(head);
@@ -4112,10 +4127,10 @@ export function mountUI(root, api, opts) {
         failNote.style.marginTop = '6px';
         body.append(failNote);
       }
-      // v1.10.125：已确认刮削入库、还在等入库——让用户知道系统在干活
+      // v1.10.125/129：已触发刮削入库、还在等入库——让用户知道系统在干活
       if (h.ingest_state === 'triggered') {
         const okNote = el('div', 'pts-hit-meta',
-          '已确认刮削入库，正在入库…' + (Number(h.ingest_tries) > 0 ? `（第 ${h.ingest_tries} 次）` : ''));
+          '正在刮削入库…' + (Number(h.ingest_tries) > 0 ? `（第 ${h.ingest_tries} 次）` : ''));
         okNote.style.marginTop = '6px';
         body.append(okNote);
       }
@@ -4127,12 +4142,12 @@ export function mountUI(root, api, opts) {
         const ingestBtn = button('手动刮削入库', async () => {
           if (ingestBtn.disabled) return;
           ingestBtn.disabled = true;
-          ingestBtn.textContent = '正在发确认…';
+          ingestBtn.textContent = '正在触发…';
           try {
             const r = await call('POST', 'ingest/now', {
               key: h.dedup_key || h.hash || h.path || '', hash: h.hash || '',
             });
-            alert(r.ok ? (r.message || '已发刮削入库确认') : ('没触发成功：' + (r.message || '未知错误')));
+            alert(r.ok ? (r.message || '已触发刮削入库') : ('没触发成功：' + (r.message || '未知错误')));
             await refreshLogsQuiet(true);
           } catch (e) {
             const raw = String(e && e.message ? e.message : e);
@@ -4145,7 +4160,7 @@ export function mountUI(root, api, opts) {
             ingestBtn.textContent = '手动刮削入库';
           }
         }, '');
-        ingestBtn.title = '兜底：不等自动巡检 / 目录监控，发「是否刮削入库？」确认；回「确认入库」即按订阅 TMDB 身份让 MP 整理刮削入库（原先下载的老记录也能用）';
+        ingestBtn.title = '兜底：不等自动巡检 / 目录监控，立刻按订阅 TMDB 身份让 MP 整理刮削入库（原先下载的老记录也能用）';
         acts.append(ingestBtn);
         body.append(acts);
       }
