@@ -479,7 +479,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.122"
+    plugin_version = "1.10.123"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -598,6 +598,8 @@ class PtSubscriber(_PluginBase):
             self._install_fix_job()
             # 下载满 N 小时自动删除种子任务和视频文件（默认关，固定设置/订阅里开）
             self._install_auto_delete_job()
+            # 下载器下完 1 分钟内还没入库（目录监控要等 10~20 分钟）→ 主动触发整理刮削
+            self._install_ingest_job()
         except Exception as exc:
             logger.error(f"[{self.plugin_name}] 调度器启动失败：{type(exc).__name__}: {exc}")
             self._scheduler = None
@@ -2172,6 +2174,168 @@ class PtSubscriber(_PluginBase):
             logger.info(f"[{self.plugin_name}] 自动删除 {failed_count} 条失败，下轮重试："
                         + "；".join(errors)[:200])
         return deleted_count
+
+    # ------------------------------------- 下载完 1 分钟内还没入库 → 主动触发整理刮削
+    # 用户实测：种子下完了，MP 的目录监控要 10~20 分钟才轮到整理入库。这里自己盯
+    # 下载器任务状态（done=True），下完 25 秒还没入库、也还没有整理记录，就带订阅
+    # 的 TMDB 身份走一次 do_transfer（跟目录监控同入口，不靠种子名猜），30 秒一轮。
+    INGEST_WATCH_SECONDS = 30        # 巡检间隔：只读台账 + 查一次下载器任务状态
+    INGEST_BOOT_SECONDS = 90         # 开机延后：等下载器 / 目录监控就绪
+    INGEST_GRACE_SECONDS = 25        # 看到「下完」后先等这么久，给目录监控抢先的机会
+    INGEST_FRESH_DAYS = 7            # 只盯最近 7 天的提交，老账不翻
+    INGEST_MAX_TRIES = 2             # 同一条最多主动触发 2 次
+    INGEST_GAP_SECONDS = 180         # 两次触发至少隔 3 分钟（等上一次整理跑完）
+
+    def _install_ingest_job(self) -> None:
+        """装「下载完马上触发整理」巡检：开机 90 秒后先跑一遍，之后每 30 秒一次。"""
+        if not self._scheduler:
+            return
+        from datetime import timedelta
+
+        from apscheduler.triggers.interval import IntervalTrigger
+
+        try:
+            self._scheduler.add_job(
+                self._ingest_trigger_scan, "date",
+                run_date=self._now_dt() + timedelta(seconds=self.INGEST_BOOT_SECONDS),
+                id="ingest:boot", name="下载完成触发入库：开机对齐",
+                replace_existing=True, max_instances=1,
+            )
+            self._scheduler.add_job(
+                self._ingest_trigger_scan,
+                IntervalTrigger(seconds=self.INGEST_WATCH_SECONDS, timezone=TZ),
+                id="ingest:watch", name="下载完成触发入库：定时巡检",
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - 装不上只是少了快速触发
+            logger.warning(f"[{self.plugin_name}] 下载完成触发入库注册失败：{type(exc).__name__}: {exc}")
+
+    def _ingest_trigger_scan(self) -> int:
+        """下载器说下完了、目录监控还没扫到（实测要 10~20 分钟）→ 主动触发一次整理刮削。
+
+        准入门槛和自动重整一样保守：
+        - 只碰 ``status=submitted``、还没入库、有 hash / path / TMDB 身份的台账；
+        - 下载器实时状态必须是 ready（done=True 才算「下载好了」；还在下、任务没了、
+          查不了都不动，免得把没下完的提前硬整理）；
+        - 第一次看到 ready 先记 ``ingest_ready_at``，等 ``INGEST_GRACE_SECONDS`` 给目录
+          监控抢先整理的机会；
+        - 已经有整理记录（inspect 不是 pending）就不插手：成功等对账标入库，失败 /
+          认错交给 5 分钟一轮的自动重整；
+        - 触发后记 ``ingest_tries`` / ``ingest_at`` / ``ingest_state``：同一条最多
+          ``INGEST_MAX_TRIES`` 次、间隔 ``INGEST_GAP_SECONDS``，不重复也不刷屏。
+        返回本轮触发的条数。
+        """
+        try:
+            hits = self.store.hits()
+            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
+        except Exception as exc:  # noqa: BLE001 - 台账读不到下轮再来
+            logger.debug(f"[{self.plugin_name}] 触发入库读取台账失败：{type(exc).__name__}: {exc}")
+            return 0
+        if not hits:
+            return 0
+        try:
+            now_dt = self._now_dt().replace(tzinfo=None)
+        except Exception:  # noqa: BLE001
+            return 0
+        now_text = self._now_text()
+        skip_fix = ("ok", "fixed", "gave_up", "mismatch", "failed", "wrong", "retrying")
+        cands: list[tuple[dict, dict, int, str, str]] = []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            if str(hit.get("status") or "submitted") != "submitted":
+                continue
+            if self._hit_is_landed(hit) or hit.get("auto_deleted_at"):
+                continue
+            if hit.get("fix_state") in skip_fix:
+                continue
+            if hit.get("ingest_state") in ("done", "gave_up"):
+                continue
+            h = str(hit.get("hash") or "").strip().lower()
+            p = str(hit.get("path") or "").strip()
+            if not h or not p:
+                continue
+            sub = subs.get(str(hit.get("sub_id") or "")) or {}
+            try:
+                tid = int(hit.get("tmdb_id") or sub.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tid = 0
+            if not tid:
+                continue
+            at = self._hit_time_dt(hit.get("at"))
+            if at is not None and (now_dt - at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
+                continue
+            try:
+                tries = int(hit.get("ingest_tries") or 0)
+            except (TypeError, ValueError):
+                tries = 0
+            if tries >= self.INGEST_MAX_TRIES:
+                continue
+            cands.append((hit, sub, tid, h, p))
+        if not cands:
+            return 0
+        states = self._task_state_map()
+        if not states:
+            return 0
+        triggered = 0
+        # 次数 / 时间写不回台账的（键对不上）：本次运行不再碰，免得每 30 秒触发一次
+        deny = self.__dict__.get("_ingest_unwritable")
+        if deny is None:
+            deny = self.__dict__["_ingest_unwritable"] = set()
+        for hit, sub, tid, h, p in cands:
+            live = self._hit_live_state(hit, states)
+            if live.get("state") != "ready":
+                continue
+            key = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
+            if not key or key in deny:
+                continue
+            ready_at = self._hit_time_dt(hit.get("ingest_ready_at"))
+            if ready_at is None:
+                # 第一次看到「下载器说下完了」：先记时间，下一轮再决定要不要出手
+                self.store.update_hit(key, ingest_ready_at=now_text)
+                continue
+            if (now_dt - ready_at).total_seconds() < self.INGEST_GRACE_SECONDS:
+                continue
+            last = self._hit_time_dt(hit.get("ingest_at"))
+            if last is not None and (now_dt - last).total_seconds() < self.INGEST_GAP_SECONDS:
+                continue
+            kind = str(hit.get("kind") or sub.get("kind") or "series")
+            info = transferfix.inspect(
+                download_hash=h, path=p, tmdb_id=tid, kind=kind,
+                since=self._fix_since(hit), hint=self._hit_episode_hint(hit),
+            )
+            if info.get("state") != "pending":
+                continue        # 已经有整理记录（成功 / 失败 / 认错 / 正在整理）就不插手
+            src = str(info.get("src") or p or "").strip()
+            if not src:
+                continue
+            try:
+                season = int(hit.get("season") or sub.get("season") or 0)
+            except (TypeError, ValueError):
+                season = 0
+            tries = int(hit.get("ingest_tries") or 0)
+            ok, msg = transferfix.trigger_ingest(
+                src=src, tmdb_id=tid,
+                kind="movie" if kind == "movie" else "series", season=season,
+                download_hash=h,
+                downloader=str(hit.get("downloader") or sub.get("downloader_id") or ""),
+            )
+            written = self.store.update_hit(
+                key, ingest_tries=tries + 1, ingest_at=self._now_text(),
+                ingest_state="triggered" if ok else "failed",
+            )
+            if not written:
+                deny.add(key)
+                logger.warning(f"[{self.plugin_name}] 触发入库次数写不回台账（key={key[:40]}），"
+                               "本次运行不再自动触发它")
+            if ok:
+                triggered += 1
+                name = str(hit.get("sub") or sub.get("name") or "").strip() or "订阅"
+                logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完但还没入库，"
+                            f"已按 TMDB {tid} 主动触发整理刮削（第 {tries + 1} 次）")
+            else:
+                logger.warning(f"[{self.plugin_name}] 下载完成触发整理未发起（TMDB {tid}）：{msg}")
+        return triggered
 
     def _fix_since(self, hit: dict) -> str:
         """这条提交的前两天：老台账没 hash 时，按 TMDB 编号反查下载历史的起点。"""

@@ -223,6 +223,54 @@ def _redo_by_item(src: str, *, tmdb_id: int, kind: str, season: int = 0,
     return TransferChain().manual_transfer(**kwargs)
 
 
+def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
+                   season: int = 0, download_hash: str = "",
+                   downloader: str = "") -> tuple[bool, str]:
+    """下载器已下完、目录监控还没扫到时，主动按订阅身份触发一次整理 / 刮削入库。
+
+    跟目录监控走同一个 ``TransferChain.do_transfer`` 入口，区别是**显式带 TMDB
+    身份**（不再按种子名猜）并带上文件项元信息 + 下载器 / hash 让 MP 找得到这条
+    下载历史。调用方只在没有整理记录（inspect 为 pending）时调用；历史门禁照常
+    生效，万一目录监控同时抢到，MP 自己的整理历史去重会拦下，不会整理两遍。
+    """
+    if not tmdb_id:
+        return False, "订阅没有 TMDB 编号"
+    src = _norm(src)
+    if not src:
+        return False, "没有可整理的源目录"
+    from pathlib import Path
+
+    path = Path(src)
+    if not path.exists():
+        return False, f"源目录不存在：{src}"
+    try:
+        from app.chain.transfer import TransferChain
+        from app.schemas.file import FileItem
+        from app.schemas.types import MediaSource, MediaType
+
+        item = FileItem(
+            storage="local", path=str(path),
+            type="dir" if path.is_dir() else "file",
+            name=path.name, basename=path.stem if path.is_file() else path.name,
+        )
+        kwargs = dict(
+            fileitem=item,
+            media_source=MediaSource.TMDB, media_id=str(int(tmdb_id)),
+            mtype=MediaType.MOVIE if kind == "movie" else MediaType.TV,
+            background=True,
+            downloader=downloader or None, download_hash=download_hash or None,
+        )
+        if kind != "movie" and season:
+            kwargs["season"] = int(season)
+        res = TransferChain().do_transfer(**kwargs)
+        if isinstance(res, tuple) and res:
+            return bool(res[0]), str(res[1] if len(res) > 1 else "")
+        return bool(res), ""
+    except Exception as exc:  # noqa: BLE001 - 触发失败只记日志，下一轮再试（有次数上限）
+        logger.warning(f"[PtSubscriber] 触发整理失败：{type(exc).__name__}: {exc}")
+        return False, f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 def reorganize(*, history_id: int | None, src: str = "", tmdb_id: int = 0,
                kind: str = "series", season: int = 0,
                download_hash: str = "", downloader: str = "",
