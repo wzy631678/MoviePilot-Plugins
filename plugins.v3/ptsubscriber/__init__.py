@@ -475,6 +475,10 @@ _TORRENT_NOISE_ATOMS = (
     r"\b(?:aac|ac3|eac3|flac|dts|ddp|dd|truehd|atmos|dolby)[\s._\-]?\d+\.\d\b",
     r"\btruehd\b|\batmos\b|\bdolby\s*atmos\b|\bdolby\b|\bdts[\-\.]?hd\b|\bdts\b",
     r"\baac\b|\bac3\b|\beac3\b|\bflac\b",
+    # v1.10.138：多声道+音轨词（5.1.4Audio / 5.1Audio / 2.0CH / 4Audio）——DTS.5.1.4Audio-ADE
+    # 这类怪编码，普通音轨正则只吃掉 DTS.5.1，剩「4Audio-ADE」残留污染搜索词导致刮不出。
+    r"\d+(?:\.\d+)*(?:Audio|CH|声道)\b",
+    r"(?<![A-Za-z0-9])(?:Audio|声道)(?:[\s._\-]+[A-Za-z]{1,6})?\b",
     # 发布组 / 站点标签（词边界精确，收全常见站点）
     r"\btx\b|\bhhweb\b|\badweb\b|\bcmct\b|\bhds\b|\bchd\b|\bfrds\b|\bhhd\b|"
     r"\bade\b|\bnf\b|\bbaha\b|\bhq\b|\bdv\b|\bhmax\b|\bweb\b|\bwebdl\b|\bwebrip\b|"
@@ -612,7 +616,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.137"
+    plugin_version = "1.10.138"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2605,6 +2609,20 @@ class PtSubscriber(_PluginBase):
                 save_path = str(row.get("save_path") or "").strip()
                 st = self._selfadd_pending.get(hh)
                 if done is True:
+                    # v1.10.138：部署日截止点过滤——本版更新/安装日之前就已下完的
+                    # 老自添（做种中任务永远在下载器里，对账不清）不再进「自添追踪」，
+                    # 也就不会再被发「刮削入库确认」、不再刷屏。与 _selfadd_download_rows
+                    # 的显示过滤保持一致；还在下载中的不受影响（后续还会更新）。
+                    # 优先用下载器真实完成时间（completed_at），拿不到退内存态 ready_at。
+                    ready_at = self._ts_to_dt(row.get("completed_at"))
+                    if ready_at is None:
+                        ready_at = self._hit_time_dt((st or {}).get("ready_at"))
+                    cutoff = self._ingest_cutoff_dt()
+                    if cutoff is not None and ready_at is not None and ready_at < cutoff:
+                        continue
+                    if cutoff is None and ready_at is not None and now_dt is not None and (
+                            now_dt - ready_at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
+                        continue
                     if st is None:
                         st = {"name": name, "downloader": dn, "save_path": save_path,
                               "ready_at": now_dt, "tmdb_id": 0, "kind": "series",
@@ -2683,19 +2701,25 @@ class PtSubscriber(_PluginBase):
     def _selfadd_resolve(name: str, download_hash: str = "") -> tuple[int, str, int, str]:
         """按自添种子名解析 TMDB 身份：返回 ``(tmdb_id, kind, season, ident)``。
 
-        三层识别，从最可信到兜底：
+        四层识别，从最可信到兜底：
         1. 下载历史 ``media_id``（MP 提交/回写时已确认的可信 TMDB 身份）——最可靠，
            这正是 MP 硬链刮削能识别、我们靠种子名猜不出的那类种子名的正解；
         2. MP 内置 ``MetaInfo`` 提取的干净片名（复刻 MP 硬链刮削的识别）去搜 TMDB；
-        3. 自研 ``_clean_torrent_name`` 清理后的骨架去搜 TMDB。
+        3. 自研 ``_clean_torrent_name`` 清理后的骨架去搜 TMDB；
+        4. 站点副标题兜底——下载历史里存的 ``torrent_description``（站点种子列表的
+           中文副标题，比种子名干净得多），种子名刮不出/刮错时用它重新搜 TMDB。
+           实机：Doraemon...x265.10bit.DTS.5.1.4Audio-ADE 清出骨架带残留，TMDB 搜不
+           到；站点副标题「哆啦A梦：新·大雄的海底鬼岩城」一搜就中。
         全失败返回 ``(0, "series", 0, "")``。
         """
-        # 1) 下载历史反查（可信身份）
+        subtitle = ""
+        # 1) 下载历史反查（可信身份 + 站点副标题兜底）
         if str(download_hash or "").strip():
             try:
                 h = meta_resolve_download_history(download_hash)
             except Exception:  # noqa: BLE001 - 反查失败不致命，退回按名搜
                 h = {}
+            subtitle = str(h.get("subtitle") or "").strip()
             if h.get("tmdb_id"):
                 return (int(h["tmdb_id"]), str(h.get("kind") or "series"),
                         int(h.get("season") or 0), str(h.get("title") or ""))
@@ -2712,7 +2736,18 @@ class PtSubscriber(_PluginBase):
             if tid:
                 return tid, str(mi.get("kind") or kind), int(mi.get("season") or season), ident
         # 3) 自研清理兜底
-        return _search_first_meta(_clean_torrent_name(name))
+        tid, kind, season, ident = _search_first_meta(_clean_torrent_name(name))
+        if tid:
+            return tid, kind, season, ident
+        # 4) 站点副标题兜底：种子名刮不出/刮错，用副标题重新刮（副标题里通常是干净中文名）
+        if subtitle:
+            tid, kind, season, ident = _search_first_meta(_clean_torrent_name(subtitle))
+            if tid:
+                return tid, kind, season, ident
+            tid, kind, season, ident = _search_first_meta(subtitle)
+            if tid:
+                return tid, kind, season, ident
+        return 0, "series", 0, ""
 
     @staticmethod
     def _selfadd_hit(hh: str, st: dict) -> dict:

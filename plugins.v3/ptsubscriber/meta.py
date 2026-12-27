@@ -1116,8 +1116,10 @@ def resolve_download_history(download_hash: str) -> dict:
     TMDB 编号（``media_source=themoviedb``），比拿种子名去猜可靠得多——这正是
     MP 硬链刮削能识别而我们靠 ``_clean_torrent_name`` 猜不出的那类种子名的正解。
 
-    返回 ``{"tmdb_id": int, "kind": "series|movie", "season": int, "title": str}``；
-    查不到返回空字典，调用方退回按种子名识别。
+    返回 ``{"tmdb_id": int, "kind": "series|movie", "season": int, "title": str,
+    "subtitle": str}``；``subtitle`` 是站点副标题（``torrent_description``，站点种子
+    列表里的中文副标题，比种子名更干净、更易识别）。查不到返回空字典，调用方退回按
+    种子名识别。
     """
     if not str(download_hash or "").strip():
         return {}
@@ -1150,7 +1152,9 @@ def resolve_download_history(download_hash: str) -> dict:
     except (TypeError, ValueError):
         season = 0
     title = str(getattr(row, "title", "") or getattr(row, "name", "") or "").strip()
-    return {"tmdb_id": tid, "kind": kind, "season": season, "title": title}
+    subtitle = str(getattr(row, "torrent_description", "") or "").strip()
+    return {"tmdb_id": tid, "kind": kind, "season": season, "title": title,
+            "subtitle": subtitle}
 
 
 def metainfo_identity(name: str) -> dict:
