@@ -552,7 +552,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.133"
+    plugin_version = "1.10.134"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2290,6 +2290,22 @@ class PtSubscriber(_PluginBase):
                 id="ingest:watch", name="下载完成触发入库：定时巡检",
                 replace_existing=True, max_instances=1, coalesce=True,
             )
+            # v1.10.134：自添种子追踪独立成 job，不再挂在 _ingest_trigger_scan 末尾。
+            # 之前它被 _ingest_trigger_scan 的提前 return（下载器临时查不了就返回）跳过，
+            # 导致 _selfadd_pending 长期为空，90 条自添「手动刮削入库」找不到记录。
+            # 独立 job 用 task_full_rows 自行查询，不受台账触发流程的提前 return 影响。
+            self._scheduler.add_job(
+                self._scan_selfadd_tasks,
+                IntervalTrigger(seconds=self.INGEST_WATCH_SECONDS, timezone=TZ),
+                id="selfadd:watch", name="自添种子追踪：定时巡检",
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+            self._scheduler.add_job(
+                self._scan_selfadd_tasks, "date",
+                run_date=self._now_dt() + timedelta(seconds=self.INGEST_BOOT_SECONDS),
+                id="selfadd:boot", name="自添种子追踪：开机对齐",
+                replace_existing=True, max_instances=1,
+            )
         except Exception as exc:  # noqa: BLE001 - 装不上只是少了快速触发
             logger.warning(f"[{self.plugin_name}] 下载完成触发入库注册失败：{type(exc).__name__}: {exc}")
 
@@ -2432,18 +2448,17 @@ class PtSubscriber(_PluginBase):
                             f"已自动触发刮削入库")
             else:
                 logger.warning(f"[{self.plugin_name}] 「{name}」自动刮削入库未成功：{msg}")
-        # v1.10.128：自添种子（不在插件台账、用户直接往下载器加的）同样盯是否刮削入库
-        try:
-            self_added = self._scan_selfadd_tasks()
-        except Exception as exc:  # noqa: BLE001 - 自添追踪失败不拖垮主流程
-            logger.warning(f"[{self.plugin_name}] 自添追踪异常：{type(exc).__name__}: {exc}")
-            self_added = 0
-        triggered += self_added
+        # v1.10.134：自添种子追踪已独立成 job（selfadd:watch），不再挂在本流程末尾。
+        # 之前挂在这里会被上面的提前 return（下载器临时查不了就返回）跳过，
+        # 导致 _selfadd_pending 长期为空，90 条自添「手动刮削入库」找不到记录。
         return triggered
 
     # ---------------------------------------------------------------- 自添种子追踪
-    def _scan_selfadd_tasks(self) -> int:
+    def _scan_selfadd_tasks(self, full: Optional[dict] = None) -> int:
         """追踪「自添」种子（用户自己往下载器加的、不在插件台账里）是否刮削入库。
+
+        ``full`` 由调用方传入（``api_logs`` 已查过下载器全量详情时复用，不再重复查），
+        传 ``None`` 时兜底自己查一遍（独立 job ``selfadd:watch`` 走这里）。
 
         从下载器读**全部**任务，任务 hash 不在插件台账任何 hits 的 hash 里 = 自添。
         对每个自添任务：
@@ -2470,7 +2485,8 @@ class PtSubscriber(_PluginBase):
                 v = str(hit.get(f) or "").strip().lower()
                 if v:
                     known.add(v)
-        full = self._task_full_map()
+        if full is None:
+            full = self._task_full_map()
         if not full:
             return 0
         try:
@@ -4766,6 +4782,12 @@ class PtSubscriber(_PluginBase):
             self._reconcile_hits(states=states)
         except Exception as exc:  # noqa: BLE001 - 对账失败不能影响日志加载
             logger.debug(f"[{self.plugin_name}] 已下载记录自动清理跳过：{type(exc).__name__}: {exc}")
+        # v1.10.134：打开页面顺手追踪一遍自添种子（复用刚查的下载器全量），
+        # 让 _selfadd_pending 及时填充——否则「手动刮削入库」对这 90 条自添找不到记录。
+        try:
+            self._scan_selfadd_tasks(full=full)
+        except Exception as exc:  # noqa: BLE001 - 自添追踪失败不能影响日志加载
+            logger.debug(f"[{self.plugin_name}] 自添追踪跳过：{type(exc).__name__}: {exc}")
         hits = self.store.hits()
         try:
             downloading = self._downloading_rows(hits, states or {})
