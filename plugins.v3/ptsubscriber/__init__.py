@@ -37,6 +37,7 @@ from .meta import poster_url as meta_poster_url
 from .meta import thumb as meta_thumb
 from .meta import resolve as resolve_meta
 from .meta import search as search_meta
+from .meta import _match_rank as _meta_match_rank
 from .meta import search_fast as search_meta_fast
 from .meta import card as meta_card
 from .meta import identify as meta_identify
@@ -519,10 +520,12 @@ def _clean_torrent_name(name: str) -> str:
 
 
 def _search_first_meta(title: str) -> tuple[int, str, int, str]:
-    """按干净片名骨架去 TMDB 搜第一个命中：返回 ``(tmdb_id, kind, season, ident)``。
+    """按干净片名骨架去 TMDB 搜第一个**真正同名**的命中：返回 ``(tmdb_id, kind, season, ident)``。
 
-    先搜剧集再搜电影（自添种子以剧集居多），取「完全同名优先」重排后的第一条；
-    骨架为空或搜不到返回 ``(0, "series", 0, "")``。
+    先搜剧集再搜电影（自添种子以剧集居多）；对每个候选用 ``_match_rank`` 做匹配度
+    硬门槛，**只接受与搜索词同名/含同名的候选**（rank ≤ 2），完全无关的（rank=3，
+    即 TMDB 模糊搜出来但根本不是这一部）直接跳过——避免副标题/清理词模糊时误取
+    别的影片导致刮错。骨架为空或搜不到返回 ``(0, "series", 0, "")``。
     """
     if not str(title or "").strip():
         return 0, "series", 0, ""
@@ -539,11 +542,21 @@ def _search_first_meta(title: str) -> tuple[int, str, int, str]:
                 tid = 0
             if not tid:
                 continue
+            # 候选实际片名：真实接口返回 meta_title，测试桩用 title/name，两者兼容
+            cand = str(row.get("meta_title") or row.get("title") or row.get("name") or "").strip()
+            if not cand:
+                continue
+            # 匹配度硬门槛：拒绝完全无关的候选（rank=3），防误认别的影片
+            try:
+                if _meta_match_rank(cand, title) > 2:
+                    continue
+            except Exception:  # noqa: BLE001 - 匹配度算不出来就保守放行（靠排序兜底）
+                pass
             try:
                 season = int(row.get("season") or 0)
             except (TypeError, ValueError):
                 season = 0
-            return tid, kind, season, str(row.get("title") or row.get("name") or "")
+            return tid, kind, season, cand
     return 0, "series", 0, ""
 
 
@@ -616,7 +629,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.138"
+    plugin_version = "1.10.139"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
