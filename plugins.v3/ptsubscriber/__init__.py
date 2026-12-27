@@ -552,7 +552,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.131"
+    plugin_version = "1.10.132"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1247,6 +1247,7 @@ class PtSubscriber(_PluginBase):
             {"path": "/subs", "endpoint": self.api_subs, "methods": ["GET"], "summary": "订阅列表"},
             {"path": "/logs", "endpoint": self.api_logs, "methods": ["GET"], "summary": "运行日志与命中"},
             {"path": "/ingest/now", "endpoint": self.api_ingest_now, "methods": ["POST"], "summary": "手动刮削入库（兜底：按订阅 TMDB 身份立即触发整理）"},
+            {"path": "/ingest/batch", "endpoint": self.api_ingest_batch, "methods": ["POST"], "summary": "待入库批量手动刮削入库（发确认消息，回「确认入库」按身份入库）"},
             {"path": "/probe", "endpoint": self.api_probe, "methods": ["GET"], "summary": "自检"},
             {"path": "/meta/refresh", "endpoint": self.api_meta_refresh, "methods": ["POST"], "summary": "同步海报与总集数"},
             {"path": "/meta/search", "endpoint": self.api_meta_search, "methods": ["GET"], "summary": "按名字查 TMDB 候选"},
@@ -4852,6 +4853,84 @@ class PtSubscriber(_PluginBase):
         return {"ok": True,
                 "message": f"已发《{name}》刮削入库确认到通知渠道；回「确认入库」即按设置目录入库，不回复就跳过"}
 
+    def api_ingest_batch(self, payload: dict = Body(default={})) -> dict:
+        """「待入库」顶部「手动刮削入库」：批量发「是否刮削入库？」确认（不直接触发）。
+
+        接收 ``items``（``[{key, hash}]``，或 ``keys`` 数组兼容），逐条找台账 / 自添，
+        聚合成**一条**带编号的确认消息一起发（用户回「1 确认」/「2 确认」挑条入库，
+        或「确认入库 片名」）。返回成功 / 跳过计数。单条也能用（等同 api_ingest_now）。
+        """
+        payload = payload if isinstance(payload, dict) else {}
+        items = payload.get("items") or payload.get("keys") or []
+        if not isinstance(items, list):
+            items = [items]
+        cands: list[tuple[dict, dict]] = []
+        skipped: list[str] = []
+        try:
+            hits = self.store.hits()
+        except Exception as exc:  # noqa: BLE001 - 台账读不到直接回错误
+            return {"ok": False, "message": f"读取台账失败：{type(exc).__name__}: {str(exc)[:120]}"}
+        try:
+            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
+        except Exception:  # noqa: BLE001 - 订阅读不到还能靠台账里的身份
+            subs = {}
+        by_key: dict[str, dict] = {}
+        for row in hits or []:
+            if not isinstance(row, dict):
+                continue
+            rkey = str(row.get("dedup_key") or row.get("hash") or row.get("path") or "")
+            if rkey:
+                by_key[rkey] = row
+            rh = str(row.get("hash") or "").strip().lower()
+            if rh:
+                by_key.setdefault(rh, row)
+        seen: set[str] = set()
+        for it in items or []:
+            if isinstance(it, dict):
+                key = str(it.get("key") or it.get("dedup_key") or "").strip()
+                hv = str(it.get("hash") or "").strip().lower()
+            else:
+                key = str(it or "").strip()
+                hv = ""
+            if not key and not hv:
+                continue
+            hit = by_key.get(key) or by_key.get(hv)
+            if hit is not None:
+                sub = subs.get(str(hit.get("sub_id") or "")) or {}
+                hk = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
+                if hk and hk in seen:
+                    continue
+                seen.add(hk)
+                cands.append((hit, sub))
+                continue
+            # 自添种子：能解析出身份的才发确认，解析不出跳过
+            sa = self._selfadd_pending.get(hv) if hv else None
+            if sa is not None and sa.get("tmdb_id"):
+                hk = str(sa.get("hash") or hv or "").strip().lower()
+                if hk and hk in seen:
+                    continue
+                seen.add(hk)
+                self._ingest_ask_notified.pop(hk, None)
+                cands.append((self._selfadd_hit(hk, sa), {}))
+            else:
+                skipped.append(key or hv)
+        if not cands:
+            return {"ok": False,
+                    "message": "没找到可处理的记录（可能已入库 / 被对账清掉 / 自添还没识别出片名）"}
+        try:
+            asked = self._ask_ingest_confirm(cands)
+        except Exception as exc:  # noqa: BLE001 - 发确认失败要回给界面
+            logger.warning(f"[{self.plugin_name}] 批量刮削确认失败：{type(exc).__name__}: {exc}")
+            return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        if asked <= 0:
+            return {"ok": False,
+                    "message": "确认消息没发出去（通知渠道没配？）；去「设置→通知」确认有可用渠道"}
+        msg = (f"已发 {asked} 条刮削入库确认到通知渠道；回「确认入库」或「1 确认」等即按设置目录入库，"
+               f"不回复就跳过")
+        if skipped:
+            msg += f"；{len(skipped)} 条没找到可用身份被跳过"
+        return {"ok": True, "message": msg, "asked": asked, "skipped": len(skipped)}
+
     def api_probe(self) -> dict:
         """部署后自检：确认站点/下载器/调度器都通，便于排障。"""
         out: dict[str, Any] = {"ok": True, "enabled": self._enabled, "timezone": TZ}
@@ -7055,6 +7134,23 @@ class PtSubscriber(_PluginBase):
         """这条台账是否已经确认入库过（电影 landed / 剧集 landed_eps 有集号）。"""
         return hit.get("landed") is True or bool(_ep_numbers(hit.get("landed_eps") or []))
 
+    def _ingest_fresh(self, hit: dict) -> bool:
+        """这条「待入库」种子还在新鲜窗口里吗（超过 INGEST_FRESH_DAYS 天的老种子不再刮削）。
+
+        历史上早已下完、却一直没确认入库的老记录（做种中任务永远在下载器里，
+        对账不清）不该反复进「待入库」被刮削。以提交时间 ``at`` 为准，超过
+        ``INGEST_FRESH_DAYS``（默认 30 天）的算老种子：不显示、也不再自动刮削
+        （_ingest_trigger_scan 同样跳过）。读不到时间保守算新鲜（不误伤新种子）。
+        """
+        at = self._hit_time_dt(hit.get("at"))
+        if at is None:
+            return True
+        try:
+            now_dt = self._now_dt().replace(tzinfo=None)
+        except Exception:  # noqa: BLE001 - 时间算不出当新鲜处理
+            return True
+        return (now_dt - at).total_seconds() <= self.INGEST_FRESH_DAYS * 86400
+
     def _downloading_rows(self, hits: list, states: Optional[dict]) -> list[dict]:
         """「下载中」栏数据：已提交未入库的记录 + 下载器实时状态。
 
@@ -7062,6 +7158,11 @@ class PtSubscriber(_PluginBase):
         的也不进（下载中删了 = 既不算已下也不算在下载，下一轮对账会清掉台账）。
         每行带 ``stage``：``downloading``（下载器还在下）/ ``ingest``（已下完等待
         刮削入库 / 状态未知）——前端用它在「下载中」与「待入库」两处分配。
+
+        v1.10.132：**待入库只留新鲜种子**。已下完 / 状态未知的记录超过
+        ``INGEST_FRESH_DAYS``（30 天）的不进「待入库」也不再刮削——原先早就下完、
+        一直没入库成功的老记录（做种中任务永远在，对账不清）不反复冒出来烦人；
+        还在下的（stage=downloading）不受影响，始终显示。
         """
         out: list[dict] = []
         for hit in hits or []:
@@ -7074,12 +7175,16 @@ class PtSubscriber(_PluginBase):
             live = self._hit_live_state(hit, states or {})
             if live["state"] == "gone":
                 continue
+            stage = "downloading" if live["state"] == "downloading" else "ingest"
+            # 待入库（已下完 / 状态未知）但超过老数据窗口：不再刮削，也不显示
+            if stage == "ingest" and not self._ingest_fresh(hit):
+                continue
             row = dict(hit)
             row["live_state"] = live["state"]
             row["live_progress"] = live["progress"]
             row["live_seeders"] = live.get("seeders")
             row["live_leechers"] = live.get("leechers")
-            row["stage"] = "downloading" if live["state"] == "downloading" else "ingest"
+            row["stage"] = stage
             row["source"] = "订阅" if str(hit.get("sub_id") or "") else "收资源"
             out.append(row)
         return out

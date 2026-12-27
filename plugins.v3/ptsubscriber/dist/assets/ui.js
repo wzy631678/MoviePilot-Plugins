@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.60';
+const UI_VERSION = '1.5.61';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -4057,9 +4057,16 @@ export function mountUI(root, api, opts) {
   // ---- 下载中：读下载器实时状态（真正还在下的种子），已下完的挪「待入库」，入库后自动进「已下载资源」 ----
   // v1.10.130：按来源分栏（订阅 / 收资源 / 自添）+ 只留真正下载中的种子。
   let dlSourceFilter = 'all';   // all / 订阅 / 收资源 / 自添
+  // v1.10.132：待入库「全选 + 批量手动刮削入库」——记录被勾选的待入库卡片 key
+  let dlIngestSel = new Set();
+  let dlIngestAll = false;      // 全选开关（全选后新刷新仍保持全选）
 
   // 一张「下载中 / 待入库」卡片：head 徽标 + 标题 + 来源 chip + 做种/下载人数 + 主体 + 手动按钮 + 进度条
-  function renderDlCard(h) {
+  function dlIngestKey(h) {
+    return String(h.dedup_key || h.hash || h.path || '');
+  }
+  function renderDlCard(h, opts) {
+    opts = opts || {};
     const st = String(h.live_state || 'unknown');
     const progRaw = Number(h.live_progress);
     const prog = (h.live_progress === null || h.live_progress === undefined || !Number.isFinite(progRaw))
@@ -4078,6 +4085,22 @@ export function mountUI(root, api, opts) {
       badge.title = '下载器没返回这个种子的进度（查不了 / 没记 hash / 状态未知）；入库后会自动进「已下载资源」';
     }
     head.append(badge, el('b', 'pts-hit-name', hitShowOf(h)));
+    // v1.10.132：待入库勾选框（批量手动刮削入库用）——加在标题右侧，仅待入库场景显示
+    if (opts.selectable) {
+      const k = dlIngestKey(h);
+      const cbox = document.createElement('input');
+      cbox.type = 'checkbox';
+      cbox.style.marginRight = '10px';
+      cbox.style.cursor = 'pointer';
+      cbox.style.transform = 'scale(1.15)';
+      cbox.title = '勾选后可从待入库顶部「手动刮削入库」一起入库';
+      cbox.checked = dlIngestAll || dlIngestSel.has(k);
+      cbox.addEventListener('change', () => {
+        if (cbox.checked) dlIngestSel.add(k); else dlIngestSel.delete(k);
+        renderLogs();
+      });
+      head.append(cbox);
+    }
     // v1.10.128：来源分类（订阅 / 收资源 / 自添）——自添是用户直接往下载器加的种子
     if (h.source) {
       const srcChip = el('span', 'pts-log-chip', h.source);
@@ -4181,7 +4204,8 @@ export function mountUI(root, api, opts) {
   }
 
   // 来源分栏（订阅 / 收资源 / 自添）+ 渲染行列表
-  function renderDlSubTabs(p, rows, emptyText) {
+  function renderDlSubTabs(p, rows, emptyText, opts) {
+    opts = opts || {};
     const all = rows.length;
     const sub = rows.filter((r) => (r.source || '') === '订阅').length;
     const collect = rows.filter((r) => (r.source || '') === '收资源').length;
@@ -4203,7 +4227,7 @@ export function mountUI(root, api, opts) {
       return;
     }
     const list = el('div', 'pts-hit-list');
-    for (const h of shown) list.append(renderDlCard(h));
+    for (const h of shown) list.append(renderDlCard(h, { selectable: !!opts.selectable }));
     p.append(list);
   }
 
@@ -4224,9 +4248,13 @@ export function mountUI(root, api, opts) {
   }
 
   // 「待入库」：已下完（做种 / 等待整理）还没刮削入库 + 状态待确认的种子
+  // v1.10.132：只显示新鲜（30 天内提交）的，老种子不进待入库也不再刮削；
+  // 顶部加「全选 + 手动刮削入库（选中 N）」批量，单种子仍可单独点。
   function renderIngestModule(p) {
     const rows = (state.downloading || []).filter((r) => r.stage === 'ingest');
     if (!rows.length) {
+      dlIngestSel.clear();
+      dlIngestAll = false;
       p.append(el('div', 'pts-empty', '当前没有待入库的种子。已下完的种子会在这里等刮削入库：'
         + '订阅 / 收资源下完 2 分钟自动刮削入库（不用问，失败自动重试）；'
         + '自添种子才发 QQ 互通确认，回「确认入库」才按解析身份入库。'));
@@ -4235,9 +4263,69 @@ export function mountUI(root, api, opts) {
     const hint = el('div', 'pts-sec-desc',
       '已下完（做种 / 等待整理）但还没刮削入库的种子在这里等。订阅 / 收资源下完 2 分钟还没识别到入库，会自动刮削入库'
       + '（不用问，失败自动重试）；自添种子（你自己往下载器加的）才发 QQ 互通确认。'
-      + '等不及可以点「手动刮削入库」立刻触发。');
+      + '等不及可以点「手动刮削入库」立刻触发。超过 30 天的老记录不再显示、也不再刮削。');
     p.append(hint);
-    renderDlSubTabs(p, rows, '当前没有待入库的种子。');
+    // 顶部工具栏：全选 + 批量手动刮削入库
+    const bar = el('div', 'pts-bar');
+    bar.style.marginTop = '10px';
+    bar.style.gap = '10px';
+    const selAll = document.createElement('input');
+    selAll.type = 'checkbox';
+    selAll.style.cursor = 'pointer';
+    selAll.style.transform = 'scale(1.15)';
+    selAll.checked = dlIngestAll;
+    selAll.title = '全选当前「待入库」里的种子（含各来源）';
+    selAll.addEventListener('change', () => {
+      dlIngestAll = selAll.checked;
+      if (dlIngestAll) {
+        for (const r of rows) dlIngestSel.add(dlIngestKey(r));
+      } else {
+        dlIngestSel.clear();
+      }
+      renderLogs();
+    });
+    const selLabel = el('span', '', '全选');
+    selLabel.style.cursor = 'pointer';
+    selLabel.addEventListener('click', () => { selAll.checked = !selAll.checked; selAll.dispatchEvent(new Event('change')); });
+    const selCount = rows.length;
+    const batchBtn = button(`手动刮削入库（选中 ${dlIngestSel.size}）`, async () => {
+      if (batchBtn.disabled) return;
+      // 勾选为空时提示先选
+      if (!dlIngestSel.size) {
+        alert('请先勾选要入库的种子（点卡片标题右侧的勾选框，或用「全选」）。');
+        return;
+      }
+      batchBtn.disabled = true;
+      batchBtn.textContent = '正在发确认…';
+      try {
+        const items = [];
+        for (const r of rows) {
+          if (dlIngestSel.has(dlIngestKey(r))) {
+            items.push({ key: dlIngestKey(r), hash: r.hash || '' });
+          }
+        }
+        const r = await call('POST', 'ingest/batch', { items });
+        alert(r.ok ? (r.message || '已触发刮削入库') : ('没触发成功：' + (r.message || '未知错误')));
+        dlIngestSel.clear();
+        dlIngestAll = false;
+        await refreshLogsQuiet(true);
+      } catch (e) {
+        const raw = String(e && e.message ? e.message : e);
+        const msg = /\b404\b/.test(raw)
+          ? '插件后端还没加载「批量刮削入库」接口：刚升级的话去 MoviePilot 插件页重载一次本插件，再刷新本页重试'
+          : raw;
+        alert('触发失败：' + msg);
+      } finally {
+        batchBtn.disabled = false;
+        batchBtn.textContent = `手动刮削入库（选中 ${dlIngestSel.size}）`;
+      }
+    }, 'primary');
+    batchBtn.title = '对勾选的待入库种子批量发「是否刮削入库？」确认；回「确认入库」/「1 确认」即按身份入库';
+    batchBtn.style.whiteSpace = 'nowrap';
+    bar.append(selAll, selLabel, batchBtn,
+      el('span', 'pts-muted', `共 ${selCount} 条待入库`));
+    p.append(bar);
+    renderDlSubTabs(p, rows, '当前没有待入库的种子。', { selectable: true });
   }
 
   // v1.10.88 固定设置独立标签页：新建订阅默认用的常用站点 / 默认自带 / 资源规则。
