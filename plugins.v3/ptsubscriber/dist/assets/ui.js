@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.54';
+const UI_VERSION = '1.5.55';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -4051,6 +4051,7 @@ export function mountUI(root, api, opts) {
     const hint = el('div', 'pts-sec-desc',
       '这里读的是下载器里种子的实时状态：下载器还在下 → 显示进度；下载器里已下完（做种 / 等待整理）→「已下完 · 等待刮削入库」；'
       + '刮削完成并入库后才进「已下载资源」永久保存。下载器里把任务删了就两边都不算（不算已下，也不算在下载）。'
+      + '下完 2 分钟还没识别到入库会自动按订阅 TMDB 身份触发整理刮削；等不及也可以点这条下面的「手动刮削入库」立刻兜底。'
       + '进度每 5 秒自动刷新，不用手动点刷新。');
     p.append(hint);
     const list = el('div', 'pts-hit-list');
@@ -4099,6 +4100,13 @@ export function mountUI(root, api, opts) {
         failNote.style.marginTop = '6px';
         body.append(failNote);
       }
+      // v1.10.125：已自动 / 手动触发过整理刮削、还在等入库——让用户知道系统在干活
+      if (h.ingest_state === 'triggered') {
+        const okNote = el('div', 'pts-hit-meta',
+          '已触发整理刮削，正在入库…' + (Number(h.ingest_tries) > 0 ? `（第 ${h.ingest_tries} 次）` : ''));
+        okNote.style.marginTop = '6px';
+        body.append(okNote);
+      }
       // v1.10.124：手动刮削入库兜底——不等自动巡检，立刻按订阅 TMDB 身份让 MP 整理刮削
       // （还在下载中不打扰；已下完待入库 / 状态待确认的老记录都能点）
       if (st !== 'downloading') {
@@ -4115,7 +4123,11 @@ export function mountUI(root, api, opts) {
             alert(r.ok ? (r.message || '已触发整理刮削') : ('没触发成功：' + (r.message || '未知错误')));
             await refreshLogsQuiet(true);
           } catch (e) {
-            alert('触发失败：' + String(e && e.message ? e.message : e));
+            const raw = String(e && e.message ? e.message : e);
+            const msg = /\b404\b/.test(raw)
+              ? '插件后端还没加载「手动刮削入库」接口：刚升级的话去 MoviePilot 插件页重载一次本插件，再刷新本页重试'
+              : raw;
+            alert('触发失败：' + msg);
           } finally {
             ingestBtn.disabled = false;
             ingestBtn.textContent = '手动刮削入库';

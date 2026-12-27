@@ -479,7 +479,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.124"
+    plugin_version = "1.10.125"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1165,6 +1165,7 @@ class PtSubscriber(_PluginBase):
             {"path": "/options", "endpoint": self.api_options, "methods": ["GET"], "summary": "站点/下载器/规则选项"},
             {"path": "/subs", "endpoint": self.api_subs, "methods": ["GET"], "summary": "订阅列表"},
             {"path": "/logs", "endpoint": self.api_logs, "methods": ["GET"], "summary": "运行日志与命中"},
+            {"path": "/ingest/now", "endpoint": self.api_ingest_now, "methods": ["POST"], "summary": "手动刮削入库（兜底：按订阅 TMDB 身份立即触发整理）"},
             {"path": "/probe", "endpoint": self.api_probe, "methods": ["GET"], "summary": "自检"},
             {"path": "/meta/refresh", "endpoint": self.api_meta_refresh, "methods": ["POST"], "summary": "同步海报与总集数"},
             {"path": "/meta/search", "endpoint": self.api_meta_search, "methods": ["GET"], "summary": "按名字查 TMDB 候选"},
@@ -2175,13 +2176,13 @@ class PtSubscriber(_PluginBase):
                         + "；".join(errors)[:200])
         return deleted_count
 
-    # ------------------------------------- 下载完 1 分钟内还没入库 → 主动触发整理刮削
+    # ---------------------------------- 下载完 2 分钟内还没入库 → 主动触发整理刮削
     # 用户实测：种子下完了，MP 的目录监控要 10~20 分钟才轮到整理入库。这里自己盯
-    # 下载器任务状态（done=True），下完 25 秒还没入库、也还没有整理记录，就带订阅
-    # 的 TMDB 身份走一次 do_transfer（跟目录监控同入口，不靠种子名猜），30 秒一轮。
+    # 下载器任务状态（done=True），下完 2 分钟还没入库就带订阅的 TMDB 身份走一次
+    # 整理（manual_transfer，force，不靠种子名猜），30 秒一轮。
     INGEST_WATCH_SECONDS = 30        # 巡检间隔：只读台账 + 查一次下载器任务状态
     INGEST_BOOT_SECONDS = 90         # 开机延后：等下载器 / 目录监控就绪
-    INGEST_GRACE_SECONDS = 25        # 看到「下完」后先等这么久，给目录监控抢先的机会
+    INGEST_GRACE_SECONDS = 120       # 下载器说下完后再等 2 分钟：还没入库才主动触发
     INGEST_FRESH_DAYS = 30           # 老数据也检查：30 天内提交过、还卡着没入库的都盯
     INGEST_MAX_TRIES = 4             # 同一条最多主动触发 4 次（间隔内不重复）
     INGEST_GAP_SECONDS = 180         # 两次触发至少隔 3 分钟（等上一次整理跑完）
@@ -2218,15 +2219,17 @@ class PtSubscriber(_PluginBase):
           30 天内提交过的都算（含旧版本留下的、以前触发失败 / 自动重整放弃的）；
         - 下载器实时状态必须是 ready（done=True 才算「下载好了」；还在下、任务没了、
           查不了都不动，免得把没下完的提前硬整理）；
-        - 第一次看到 ready 先记 ``ingest_ready_at``，等 ``INGEST_GRACE_SECONDS`` 给目录
-          监控抢先整理的机会；
+        - 第一次看到 ready 先记 ``ingest_ready_at``，等 ``INGEST_GRACE_SECONDS``（2 分钟）
+          给目录监控抢先整理的机会；
         - 回读整理记录：
           · ``pending`` / ``none``（还没轮到整理 / 没整理记录）→ 按订阅 TMDB 身份走
             manual_transfer（force，跳过历史门禁）触发整理刮削；老台账没 path 的话
             用 inspect 从下载历史里解出来的源目录；
           · ``failed`` / ``wrong`` 但自动重整已放弃（``fix_state=gave_up``）→ 老数据
             兜底，按订阅身份再重整一次；
-          · 其他（成功等对账标入库；失败 / 认错正在 5 分钟一轮自动重整；资源对不上
+          · ``ok`` 但 ``fix_state`` 已是 ok/fixed（整理记录说成功、下载器下完 2 分钟了
+            台账还没确认入库）→ 按订阅身份强制重建一次（reorganize=True，清旧记录再建）；
+          · 其他（成功且还没到确认时间；失败 / 认错正在 5 分钟一轮自动重整；资源对不上
             已标 mismatch）不插手；
         - 触发后记 ``ingest_tries`` / ``ingest_at`` / ``ingest_state`` / ``ingest_msg``：
           同一条最多 ``INGEST_MAX_TRIES`` 次、间隔 ``INGEST_GAP_SECONDS``，不重复也不刷屏。
@@ -2245,8 +2248,9 @@ class PtSubscriber(_PluginBase):
         except Exception:  # noqa: BLE001
             return 0
         now_text = self._now_text()
-        # 自动重整 / 已确认对 / 资源对不上：各有归属，快速触发不抢
-        skip_fix = ("ok", "fixed", "mismatch", "failed", "wrong", "retrying")
+        # 自动重整 / 资源对不上：各有归属，快速触发不抢（ok/fixed 也盯：下完 2 分钟
+        # 台账还没确认入库 = 整理记录说成功但实际没入库，自动触发强制重建一次）
+        skip_fix = ("mismatch", "failed", "wrong", "retrying")
         cands: list[tuple[dict, dict, int, str, str]] = []
         for hit in hits:
             if not isinstance(hit, dict):
@@ -2320,7 +2324,11 @@ class PtSubscriber(_PluginBase):
                 continue        # 认不出是哪部片：绝不按种子名猜
             retry_gave_up = (state in ("failed", "wrong")
                              and str(hit.get("fix_state") or "") == "gave_up")
-            if state not in ("pending", "none") and not retry_gave_up:
+            fix_state = str(hit.get("fix_state") or "")
+            # 整理记录说成功、下载器下完 2 分钟了还没确认入库：强制重建一次
+            force_rebuild = (state == "ok" and fix_state in ("ok", "fixed"))
+            if (state not in ("pending", "none")
+                    and not retry_gave_up and not force_rebuild):
                 continue        # 已经有整理记录（成功 / 正在自动重整 / 资源对不上）就不插手
             src = str(info.get("src") or p or "").strip()
             if not src:
@@ -2337,6 +2345,14 @@ class PtSubscriber(_PluginBase):
                     history_id=info.get("history_id"), src=src, tmdb_id=tid,
                     kind="movie" if kind == "movie" else "series", season=season,
                     download_hash=h, downloader=dn, state=state,
+                )
+            elif force_rebuild:
+                # 整理记录成功但一直没入库（认错目录 / 被删 / 媒体库没同步）：
+                # 按订阅身份强制重建，清旧记录 / 旧目标再来一次
+                ok, msg = transferfix.trigger_ingest(
+                    src=src, tmdb_id=tid,
+                    kind="movie" if kind == "movie" else "series", season=season,
+                    download_hash=h, downloader=dn, reorganize=True,
                 )
             else:
                 ok, msg = transferfix.trigger_ingest(
@@ -2358,8 +2374,10 @@ class PtSubscriber(_PluginBase):
             if ok:
                 triggered += 1
                 name = str(hit.get("sub") or sub.get("name") or "").strip() or "订阅"
-                logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完但还没入库，"
-                            f"已按 TMDB {tid} 主动触发{'重新整理' if retry_gave_up else '整理刮削'}"
+                action = ("重新整理" if retry_gave_up
+                          else ("强制重建" if force_rebuild else "整理刮削"))
+                logger.info(f"[{self.plugin_name}] 「{name}」下载器已下完 2 分钟还没入库，"
+                            f"已按 TMDB {tid} 主动触发{action}"
                             f"（第 {tries + 1} 次）")
             else:
                 logger.warning(f"[{self.plugin_name}] 下载完成触发整理未发起（TMDB {tid}）：{msg}")
