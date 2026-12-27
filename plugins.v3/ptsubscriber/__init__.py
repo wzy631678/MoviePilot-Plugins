@@ -552,7 +552,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.132"
+    plugin_version = "1.10.133"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -4793,10 +4793,12 @@ class PtSubscriber(_PluginBase):
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
     def api_ingest_now(self, payload: dict = Body(default={})) -> dict:
-        """「下载中」栏的「手动刮削入库」：发「是否刮削入库？」确认（不直接触发）。
+        """「下载中 / 待入库」栏的「手动刮削入库」：**直接触发**整理刮削。
 
-        v1.10.126 起不再直接触发整理：文件可能在 MP 扫描范围外，插件猜路径不靠谱。
-        改为发确认消息，用户回「确认入库」才按订阅身份触发，入库地址交给 MP 设置目录。
+        v1.10.133 起手动路径不再发「是否刮削入库？」确认——用户已经在界面上点了
+        「手动刮削入库」，这就是明确意图，直接按 TMDB 身份触发整理（``_ingest_hit_now``
+        内部会 ``inspect`` 自动解析身份 / 源目录，入库地址交给 MP 设置目录）。
+        自添种子 tmdb_id 没解析出来也能由 ``inspect`` 兜底补上，不再被挡。
         """
         payload = payload if isinstance(payload, dict) else {}
         key = str(payload.get("key") or payload.get("dedup_key") or "").strip()
@@ -4816,49 +4818,46 @@ class PtSubscriber(_PluginBase):
             if (key and rkey == key) or (hv and rh == hv):
                 hit = row
                 break
-        if hit is None:
-            # 自添种子（不在插件台账）：用户手动点「手动刮削入库」→ 按自添追踪/下载器名
-            # 解析身份后发确认；解析不出就回错误，让用户知道要先去「自添入库」确认。
-            sa = self._selfadd_pending.get(hv) if hv else None
-            if sa is not None and sa.get("tmdb_id"):
-                name = str(sa.get("name") or "这条自添")
-                self._ingest_ask_notified.pop(hv, None)
-                asked = self._ask_ingest_confirm([(self._selfadd_hit(hv, sa), {})])
-                if not asked:
-                    return {"ok": False,
-                            "message": "确认消息没发出去（通知渠道没配？）；去「设置→通知」确认有可用渠道"}
-                return {"ok": True,
-                        "message": f"已发《{name}》刮削入库确认到通知渠道；回「确认入库」即按设置目录入库，不回复就跳过"}
-            return {"ok": False,
-                    "message": "台账里找不到这条下载记录（可能已被对账清掉）；自添种子还没识别出片名，"
-                               "请先等自动识别或手动指定"}
-        subs: dict = {}
-        try:
-            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
-        except Exception as exc:  # noqa: BLE001 - 订阅读不到还能靠台账里的身份
-            logger.debug(f"[{self.plugin_name}] 手动刮削读取订阅跳过：{type(exc).__name__}: {exc}")
-        sub = subs.get(str(hit.get("sub_id") or "")) or {}
-        name = str(hit.get("sub") or sub.get("name") or "").strip() or "这条资源"
-        # 用户主动点了：清掉限频标记，确保这次一定发确认（不被 30 分钟限频挡住）
-        hit_key = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
-        if hit_key:
-            self._ingest_ask_notified.pop(hit_key, None)
-        try:
-            asked = self._ask_ingest_confirm([(hit, sub)])
-        except Exception as exc:  # noqa: BLE001 - 发确认失败要回给界面
-            logger.warning(f"[{self.plugin_name}] 发刮削确认失败：{type(exc).__name__}: {exc}")
-            return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
-        if not asked:
-            return {"ok": False, "message": "确认消息没发出去（通知渠道没配？）；去「设置→通知」确认有可用渠道"}
-        return {"ok": True,
-                "message": f"已发《{name}》刮削入库确认到通知渠道；回「确认入库」即按设置目录入库，不回复就跳过"}
+        if hit is not None:
+            try:
+                sub = self.store.get_sub(str(hit.get("sub_id") or ""))
+            except Exception:  # noqa: BLE001 - 订阅读不到还能靠台账里的身份
+                sub = {}
+            # 用户主动点了：清掉限频标记，确保这次一定触发
+            hit_key = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
+            if hit_key:
+                self._ingest_ask_notified.pop(hit_key, None)
+            try:
+                ok, msg = self._ingest_hit_now(hit, sub)
+            except Exception as exc:  # noqa: BLE001 - 触发失败要回给界面
+                logger.warning(f"[{self.plugin_name}] 手动刮削触发失败：{type(exc).__name__}: {exc}")
+                return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            return {"ok": ok, "message": msg if ok else f"没触发成功：{msg}"}
+        # 自添种子（不在插件台账）：直接按自添追踪 / 下载器名解析身份后触发，
+        # tmdb_id 没解析出来交给 _ingest_hit_now 里的 inspect 兜底，不再挡。
+        sa = self._selfadd_pending.get(hv) if hv else None
+        if sa is not None:
+            self._ingest_ask_notified.pop(hv, None)
+            try:
+                ok, msg = self._ingest_hit_now(self._selfadd_hit(hv, sa), {})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[{self.plugin_name}] 自添手动刮削触发失败：{type(exc).__name__}: {exc}")
+                return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            name = str(sa.get("name") or "这条自添")
+            if ok:
+                return {"ok": True, "message": f"已触发《{name}》刮削入库；跑完自动入库，稍等会从「下载中」消失"}
+            return {"ok": False, "message": f"《{name}》没触发成功：{msg}"}
+        return {"ok": False,
+                "message": "台账里找不到这条下载记录（可能已被对账清掉），下载器里也没这个自添任务"}
 
     def api_ingest_batch(self, payload: dict = Body(default={})) -> dict:
-        """「待入库」顶部「手动刮削入库」：批量发「是否刮削入库？」确认（不直接触发）。
+        """「待入库」顶部「手动刮削入库」：批量**直接触发**刮削入库（不逐条问）。
 
+        v1.10.133 起手动路径不再发「是否刮削入库？」确认——用户已经在界面上点了
+        「手动刮削入库」，这就是明确意图，逐条按 TMDB 身份触发整理（``_ingest_hit_now``
+        内部 ``inspect`` 自动解析身份 / 源目录，入库地址交给 MP 设置目录）。
         接收 ``items``（``[{key, hash}]``，或 ``keys`` 数组兼容），逐条找台账 / 自添，
-        聚合成**一条**带编号的确认消息一起发（用户回「1 确认」/「2 确认」挑条入库，
-        或「确认入库 片名」）。返回成功 / 跳过计数。单条也能用（等同 api_ingest_now）。
+        找不到的跳过（可能已入库 / 被对账清掉）。返回成功 / 失败计数。单条也能用。
         """
         payload = payload if isinstance(payload, dict) else {}
         items = payload.get("items") or payload.get("keys") or []
@@ -4903,9 +4902,9 @@ class PtSubscriber(_PluginBase):
                 seen.add(hk)
                 cands.append((hit, sub))
                 continue
-            # 自添种子：能解析出身份的才发确认，解析不出跳过
+            # 自添种子：直接按自添追踪触发，tmdb_id 没解析出来交给 inspect 兜底
             sa = self._selfadd_pending.get(hv) if hv else None
-            if sa is not None and sa.get("tmdb_id"):
+            if sa is not None:
                 hk = str(sa.get("hash") or hv or "").strip().lower()
                 if hk and hk in seen:
                     continue
@@ -4916,20 +4915,31 @@ class PtSubscriber(_PluginBase):
                 skipped.append(key or hv)
         if not cands:
             return {"ok": False,
-                    "message": "没找到可处理的记录（可能已入库 / 被对账清掉 / 自添还没识别出片名）"}
-        try:
-            asked = self._ask_ingest_confirm(cands)
-        except Exception as exc:  # noqa: BLE001 - 发确认失败要回给界面
-            logger.warning(f"[{self.plugin_name}] 批量刮削确认失败：{type(exc).__name__}: {exc}")
-            return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
-        if asked <= 0:
-            return {"ok": False,
-                    "message": "确认消息没发出去（通知渠道没配？）；去「设置→通知」确认有可用渠道"}
-        msg = (f"已发 {asked} 条刮削入库确认到通知渠道；回「确认入库」或「1 确认」等即按设置目录入库，"
-               f"不回复就跳过")
+                    "message": "没找到可处理的记录（可能已入库 / 被对账清掉 / 下载器里已没有这个任务）"}
+        ok_cnt = 0
+        fail_cnt = 0
+        fails: list[str] = []
+        for hit, sub in cands:
+            try:
+                ok, msg = self._ingest_hit_now(hit, sub)
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其它
+                logger.warning(f"[{self.plugin_name}] 批量刮削单条失败：{type(exc).__name__}: {exc}")
+                ok, msg = False, f"{type(exc).__name__}: {str(exc)[:80]}"
+            if ok:
+                ok_cnt += 1
+            else:
+                fail_cnt += 1
+                name = str(hit.get("sub") or "这条资源")
+                fails.append(f"《{name}》：{msg[:60]}")
+        msg = f"已触发 {ok_cnt} 条刮削入库；跑完自动入库，稍等会从「下载中」消失"
+        if fail_cnt:
+            msg += f"；{fail_cnt} 条没触发成功"
+            if fails:
+                msg += "（" + "；".join(fails[:3]) + ("…" if len(fails) > 3 else "") + "）"
         if skipped:
-            msg += f"；{len(skipped)} 条没找到可用身份被跳过"
-        return {"ok": True, "message": msg, "asked": asked, "skipped": len(skipped)}
+            msg += f"；{len(skipped)} 条没找到可处理记录被跳过"
+        return {"ok": ok_cnt > 0, "message": msg, "asked": ok_cnt,
+                "skipped": len(skipped), "failed": fail_cnt}
 
     def api_probe(self) -> dict:
         """部署后自检：确认站点/下载器/调度器都通，便于排障。"""
@@ -7215,6 +7225,11 @@ class PtSubscriber(_PluginBase):
             full = self._task_full_map()
         if not full:
             return []
+        now_dt = None
+        try:
+            now_dt = self._now_dt().replace(tzinfo=None)
+        except Exception:  # noqa: BLE001 - 时间算不出不拦（保守全显示）
+            now_dt = None
         out: list[dict] = []
         for dn, tasks in full.items():
             if not isinstance(tasks, dict):
@@ -7226,6 +7241,14 @@ class PtSubscriber(_PluginBase):
                 done = row.get("done")
                 st = self._selfadd_pending.get(hh) or {}
                 live_state = "ready" if done is True else "downloading"
+                # v1.10.133：自添已下完的也按老数据窗口过滤——做种中任务永远在
+                # 下载器里，原先下完却一直没入库的老自添不再反复进「待入库」；
+                # 还在下的（downloading）不受影响，始终显示。
+                if live_state == "ready":
+                    ready_at = self._hit_time_dt(st.get("ready_at"))
+                    if ready_at is not None and now_dt is not None and (
+                            now_dt - ready_at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
+                        continue
                 out.append({
                     "dedup_key": hh, "hash": hh, "source": "自添",
                     "name": str(row.get("name") or "").strip(),
