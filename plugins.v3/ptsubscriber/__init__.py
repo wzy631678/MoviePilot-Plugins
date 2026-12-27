@@ -468,7 +468,7 @@ _TORRENT_NOISE_ATOMS = (
     r"国语中字|简繁中字|双语字幕|中文字幕|特效字幕",
     # 封装格式（带边界，避免误吃片名里的 ts/hd）
     r"\bWEB-DL\b|\bWEBRip\b|\bBluRay\b|\bHDRip\b|\bDVDRip\b|\bHDTV\b|\bTS\b|\bHD\b",
-    r"\bHMAX\b|\bWEB\b",
+    r"\bHMAX\b|\bWEB\b|\bIMAX\b",
     # 编码缩写（带边界）
     r"\bx26[45]\b|\bh\.?26[45]\b|\bHEVC\b|\bAVC\b|\b10bit\b|\b8bit\b|\bh265\b|\bh264\b",
     # 音轨：编码+声道整体（AAC2.0 / DDP5.1 / FLAC.2.0 / DD2.0 / DTS-HD）
@@ -612,7 +612,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.136"
+    plugin_version = "1.10.137"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -683,6 +683,12 @@ class PtSubscriber(_PluginBase):
         self._migrate_capture_defaults(cfg)
         self.store = Store(PluginDataBackend(self))
         self.bridge = MPBridge(logger)
+        # v1.10.137：待入库 / 下载中「部署日截止点」。
+        # 下载中和待入库只关注「本版插件更新/安装当天起」的数据；部署日之前就已
+        # 下完 / 一直没入库的老数据（做种中任务永远在下载器里，对账不清）不再显示、
+        # 也不再自动刮削。仍在下载中的不受影响（后续还会更新，不能取消变没）。
+        # 用 backend 持久化「本版本部署日」，插件重启 / 版本更新都不会重置回退。
+        self._init_ingest_cutoff()
         # 老订阅里插件早/上一版默认的 03:00、20:00 统一搬到晚上 19:00（自己定过时间的模式不动）
         try:
             fixed = self.store.migrate_evening_default()
@@ -2135,6 +2141,27 @@ class PtSubscriber(_PluginBase):
             return None
 
     @staticmethod
+    def _ts_to_dt(raw):
+        """下载器完成时间（Unix 秒 / 毫秒）→ naive datetime（东八区）；认不出返回 None。"""
+        try:
+            from datetime import datetime, timezone, timedelta
+        except Exception:  # noqa: BLE001 - 导入失败返回 None
+            return None
+        try:
+            ts = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if ts <= 0:
+            return None
+        # 毫秒级时间戳（13 位）转成秒
+        if ts > 1e12:
+            ts = ts / 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone(timedelta(hours=8))).replace(tzinfo=None)
+        except (TypeError, ValueError, OSError):
+            return None
+
+    @staticmethod
     def _hit_ident(hit: dict) -> tuple[str, str, str]:
         """网络操作后把结果对回台账记录用的身份键。"""
         return (str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or ""),
@@ -2428,8 +2455,15 @@ class PtSubscriber(_PluginBase):
             if not (h or p or tid):
                 continue        # 什么身份都没有，认不出是哪条下载
             at = self._hit_time_dt(hit.get("at"))
-            if at is not None and (now_dt - at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
-                continue        # 超过老数据窗口：交给台账对账按宽限期清理
+            # v1.10.137：部署日之前提交的算老数据，不自动刮削（对账按宽限期清理）
+            if at is not None:
+                cutoff = self._ingest_cutoff_dt()
+                if cutoff is not None and at < cutoff:
+                    continue
+                # 读不到部署日（旧插件升级前）：退回 30 天窗口兜底
+                if cutoff is None and (
+                        now_dt - at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
+                    continue
             try:
                 tries = int(hit.get("ingest_tries") or 0)
             except (TypeError, ValueError):
@@ -7137,6 +7171,8 @@ class PtSubscriber(_PluginBase):
                     "progress": st.get("progress"),
                     "seeders": st.get("seeders"),
                     "leechers": st.get("leechers"),
+                    # v1.10.137：老数据按下载器真实完成时间判断（部署日截止点）
+                    "completed_at": st.get("completed_at"),
                 }
             out[str(key)] = norm
         return out
@@ -7194,7 +7230,8 @@ class PtSubscriber(_PluginBase):
         """
         h = str(hit.get("hash") or "").strip().lower()
         if not h or not isinstance(states, dict):
-            return {"state": "unknown", "progress": None, "seeders": None, "leechers": None}
+            return {"state": "unknown", "progress": None, "seeders": None,
+                    "leechers": None, "completed_at": None}
         name = str(hit.get("downloader") or "").strip()
         row = None
         found = False
@@ -7213,42 +7250,100 @@ class PtSubscriber(_PluginBase):
                         row = m[h]
                         break
         if not found:
-            return {"state": "unknown", "progress": None, "seeders": None, "leechers": None}
+            return {"state": "unknown", "progress": None, "seeders": None,
+                    "leechers": None, "completed_at": None}
         if row is None:
-            return {"state": "gone", "progress": None, "seeders": None, "leechers": None}
+            return {"state": "gone", "progress": None, "seeders": None,
+                    "leechers": None, "completed_at": None}
         done = row.get("done") if isinstance(row, dict) else None
         prog = row.get("progress") if isinstance(row, dict) else None
         prog = prog if isinstance(prog, int) and not isinstance(prog, bool) else None
         seeders = row.get("seeders") if isinstance(row, dict) else None
         leechers = row.get("leechers") if isinstance(row, dict) else None
+        completed_at = row.get("completed_at") if isinstance(row, dict) else None
         if done is True:
-            return {"state": "ready", "progress": prog, "seeders": seeders, "leechers": leechers}
+            return {"state": "ready", "progress": prog, "seeders": seeders,
+                    "leechers": leechers, "completed_at": completed_at}
         if done is False:
             return {"state": "downloading", "progress": prog,
-                    "seeders": seeders, "leechers": leechers}
-        return {"state": "unknown", "progress": prog, "seeders": seeders, "leechers": leechers}
+                    "seeders": seeders, "leechers": leechers, "completed_at": completed_at}
+        return {"state": "unknown", "progress": prog, "seeders": seeders,
+                "leechers": leechers, "completed_at": completed_at}
 
     @staticmethod
     def _hit_is_landed(hit: dict) -> bool:
         """这条台账是否已经确认入库过（电影 landed / 剧集 landed_eps 有集号）。"""
         return hit.get("landed") is True or bool(_ep_numbers(hit.get("landed_eps") or []))
 
-    def _ingest_fresh(self, hit: dict) -> bool:
-        """这条「待入库」种子还在新鲜窗口里吗（超过 INGEST_FRESH_DAYS 天的老种子不再刮削）。
+    # ------------------------------------------------ 待入库「部署日截止点」过滤
+    # v1.10.137：不再用「30 天滚动窗口」（_INGEST_FRESH_DAYS），改为「本版插件更新/
+    # 安装当天」为截止点。部署日之前就已下完 / 一直没入库的老数据（做种中任务永远
+    # 在下载器里，对账不清）不再反复进「待入库」被刮削；仍在下载中的不受影响。
+    _INGEST_CUTOFF_KEY = "ingest_cutoff"   # backend 持久化键：本版本部署日（YYYY-MM-DD）
 
-        历史上早已下完、却一直没确认入库的老记录（做种中任务永远在下载器里，
-        对账不清）不该反复进「待入库」被刮削。以提交时间 ``at`` 为准，超过
-        ``INGEST_FRESH_DAYS``（默认 30 天）的算老种子：不显示、也不再自动刮削
-        （_ingest_trigger_scan 同样跳过）。读不到时间保守算新鲜（不误伤新种子）。
+    def _init_ingest_cutoff(self) -> None:
+        """记录「本版本部署日」：首次以某版本启动时把当天写进 backend，持久化保存。
+
+        之后插件重启 / 再次更新都不会回退（只有版本变化才推进到新的一天）。
+        写失败不影响启动——读不到时退回旧的 30 天窗口兜底。
         """
-        at = self._hit_time_dt(hit.get("at"))
+        try:
+            today = self._now_text()[:10]   # YYYY-MM-DD（东八区）
+            old = str(self.store.backend.load(self._INGEST_CUTOFF_KEY, "") or "").strip()[:10]
+            # 旧值无效 / 比今天还晚（异常）→ 重写为今天；否则保持原部署日不动。
+            if not old or old > today:
+                self.store.backend.save(self._INGEST_CUTOFF_KEY, today)
+        except Exception as exc:  # noqa: BLE001 - 部署日写不进就退回旧窗口
+            logger.debug(f"[{self.plugin_name}] 部署日记录跳过：{type(exc).__name__}: {exc}")
+
+    def _ingest_cutoff_dt(self):
+        """「本版本部署日」的 00:00:00（naive datetime）；读不到返回 None。
+
+        部署日之前已完成 / 已提交的数据算「老数据」：不显示、不再自动刮削。
+        读不到（backend 异常 / 格式不对）返回 None，调用方退回旧逻辑保守处理。
+        """
+        try:
+            text = str(self.store.backend.load(self._INGEST_CUTOFF_KEY, "") or "").strip()[:10]
+        except Exception:  # noqa: BLE001 - 读不到就退回旧逻辑
+            return None
+        if not text:
+            return None
+        try:
+            from datetime import datetime
+            return datetime.strptime(text, "%Y-%m-%d")
+        except (TypeError, ValueError):
+            return None
+
+    def _ingest_fresh(self, hit: dict, done_at=None) -> bool:
+        """这条「待入库」种子还该显示 / 刮削吗（部署日之前的老数据不再刮削）。
+
+        v1.10.137：以「本版插件更新/安装日」为截止点。**下载完成时间**（``done_at``，
+        下载器真实 ``completed_at``）早于部署日的算老数据：不显示、也不再自动刮削；
+        拿不到完成时间就退用提交时间 ``at`` 判断（更保守）。仍在下载中的不受影响
+        （调用方只在 stage=ingest 时调这里）。
+
+        ``done_at`` 由调用方从下载器 ``completed_at`` 解析后传入；没传就退用
+        ``hit.at``。读不到时间保守算新鲜（不误伤新种子）。
+        """
+        at = None
+        if done_at is not None:
+            at = done_at
+        else:
+            at = self._hit_time_dt(hit.get("at"))
+        cutoff = self._ingest_cutoff_dt()
+        if cutoff is None:
+            # 读不到部署日（旧插件升级前没有）：退回 30 天窗口，别误伤新种子
+            if at is None:
+                return True
+            try:
+                now_dt = self._now_dt().replace(tzinfo=None)
+            except Exception:  # noqa: BLE001 - 时间算不出当新鲜处理
+                return True
+            return (now_dt - at).total_seconds() <= self.INGEST_FRESH_DAYS * 86400
         if at is None:
             return True
-        try:
-            now_dt = self._now_dt().replace(tzinfo=None)
-        except Exception:  # noqa: BLE001 - 时间算不出当新鲜处理
-            return True
-        return (now_dt - at).total_seconds() <= self.INGEST_FRESH_DAYS * 86400
+        # 部署日 00:00:00 之后完成的才算「新数据」；之前的下完老数据不显示
+        return at >= cutoff
 
     def _downloading_rows(self, hits: list, states: Optional[dict]) -> list[dict]:
         """「下载中」栏数据：已提交未入库的记录 + 下载器实时状态。
@@ -7275,9 +7370,12 @@ class PtSubscriber(_PluginBase):
             if live["state"] == "gone":
                 continue
             stage = "downloading" if live["state"] == "downloading" else "ingest"
-            # 待入库（已下完 / 状态未知）但超过老数据窗口：不再刮削，也不显示
-            if stage == "ingest" and not self._ingest_fresh(hit):
-                continue
+            # 待入库（已下完 / 状态未知）但早于「本版部署日」：不再刮削，也不显示。
+            # 下载器真实完成时间优先（completed_at），拿不到退用提交时间 at。
+            if stage == "ingest":
+                done_dt = self._ts_to_dt(live.get("completed_at"))
+                if not self._ingest_fresh(hit, done_at=done_dt):
+                    continue
             row = dict(hit)
             row["live_state"] = live["state"]
             row["live_progress"] = live["progress"]
@@ -7314,10 +7412,6 @@ class PtSubscriber(_PluginBase):
             full = self._task_full_map()
         if not full:
             return []
-        try:
-            from datetime import datetime
-        except Exception:  # noqa: BLE001 - 时间转换兜底：用 _now_dt 的日期
-            datetime = None
         now_dt = None
         try:
             now_dt = self._now_dt().replace(tzinfo=None)
@@ -7340,18 +7434,18 @@ class PtSubscriber(_PluginBase):
                 # v1.10.135：老数据判断改**优先用下载器任务的真实完成时间**
                 # （completed_at，qB completed_on / TR doneDate）——内存态 ready_at
                 # 在插件重启后会重置为当前时间，导致老自添永远「新鲜」、过滤失效。
-                # 下载器完成时间才是不变的真实依据，超过 INGEST_FRESH_DAYS 就不显示。
+                # v1.10.137：改用「本版部署日」为截止点——下载器完成时间早于
+                # 部署日的不显示、不刮削；部署日当天起下载完成的新数据才进待入库。
                 if live_state == "ready":
                     done_ts = row.get("completed_at")
-                    ready_at = None
-                    if datetime is not None and isinstance(done_ts, (int, float)) and done_ts > 0:
-                        try:
-                            ready_at = datetime.fromtimestamp(float(done_ts))
-                        except (TypeError, ValueError, OSError):
-                            ready_at = None
+                    ready_at = self._ts_to_dt(done_ts)
                     if ready_at is None:
                         ready_at = self._hit_time_dt(st.get("ready_at"))
-                    if ready_at is not None and now_dt is not None and (
+                    cutoff = self._ingest_cutoff_dt()
+                    if cutoff is not None and ready_at is not None and ready_at < cutoff:
+                        continue
+                    # 读不到部署日：退回 30 天窗口兜底（不误伤新种子）
+                    if cutoff is None and ready_at is not None and now_dt is not None and (
                             now_dt - ready_at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
                         continue
                 out.append({

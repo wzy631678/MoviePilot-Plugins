@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.63';
+const UI_VERSION = '1.5.64';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -4094,9 +4094,16 @@ export function mountUI(root, api, opts) {
       cbox.style.cursor = 'pointer';
       cbox.style.transform = 'scale(1.15)';
       cbox.title = '勾选后可从待入库顶部「手动刮削入库」一起入库';
-      cbox.checked = dlIngestAll || dlIngestSel.has(k);
+      // v1.10.137：行勾选只由 dlIngestSel 驱动，不再被 dlIngestAll 强制勾上——
+      // 否则全选开着时单行永远取消不掉，用户「想只刮 1 个」实际全刮。
+      cbox.checked = dlIngestSel.has(k);
       cbox.addEventListener('change', () => {
-        if (cbox.checked) dlIngestSel.add(k); else dlIngestSel.delete(k);
+        if (cbox.checked) dlIngestSel.add(k);
+        else {
+          dlIngestSel.delete(k);
+          // 取消单行 → 全选状态同步解除（不再强制所有行勾选）
+          dlIngestAll = false;
+        }
         renderLogs();
       });
       head.append(cbox);
@@ -4222,10 +4229,17 @@ export function mountUI(root, api, opts) {
         + '自添种子才发 QQ 互通确认，回「确认入库」才按解析身份入库。'));
       return;
     }
+    // v1.10.137：自愈——勾选集合里已不在待入库的 key（入库了 / 被过滤了）清掉，
+    // 全选状态只在这些行真被全选时才保持，避免残留状态导致「单选刮全部」。
+    const rowKeys = new Set(rows.map((r) => dlIngestKey(r)));
+    for (const k of Array.from(dlIngestSel)) {
+      if (!rowKeys.has(k)) dlIngestSel.delete(k);
+    }
+    dlIngestAll = dlIngestAll && dlIngestSel.size === rowKeys.size;
     const hint = el('div', 'pts-sec-desc',
       '已下完（做种 / 等待整理）但还没刮削入库的种子在这里等。订阅 / 收资源下完 2 分钟还没识别到入库，会自动刮削入库'
       + '（不用问，失败自动重试）；自添种子（你自己往下载器加的）才发 QQ 互通确认。'
-      + '等不及可以勾选后点上方「手动刮削入库」立刻触发。超过 30 天的老记录不再显示、也不再刮削。');
+      + '等不及可以勾选后点上方「手动刮削入库」立刻触发。本版更新安装日之前的老记录不再显示、也不再刮削。');
     p.append(hint);
     // 顶部工具栏：全选 + 批量手动刮削入库（合并成一条，卡片级按钮已移除）
     const bar = el('div', 'pts-bar');
