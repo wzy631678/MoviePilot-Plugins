@@ -72,6 +72,43 @@ def _monitor_roots() -> list[str]:
     return roots
 
 
+def _match_root_by_last_seg(src: str, roots: list[str]) -> str:
+    """src 的最后一个目录名段匹配到某个监控根（或其祖先）的目录名 → 返回该祖先路径。
+
+    下载器返回的 ``save_path`` 前缀可能和 MP 监控根前缀**不同**（qB 容器 / NAS
+    宿主机视角 vs MP 容器视角），但末尾的「分类目录」段一致、且指向**同一物理
+    目录**。例如 qB 返回 ``/volume1/qb-gy/media/downloads/complete/观影``，MP 监控
+    根是 ``/media/complete/观影`` —— 最后一段都是「观影」，其实是同一个目录的
+    两种挂载路径。这时按目录名匹配到监控根本身（或其祖先），直接返回真实存在的
+    MP 路径，解决「源目录不存在」的误报。
+
+    只处理绝对路径（``src`` 以 ``/`` 开头）；相对路径（如 ``观影/仙逆``）交给
+    调用方的目录名匹配逻辑，这里不动。最长（最深）匹配优先——能定位到监控根就
+    不返回它的父级。
+    """
+    src = str(src or "").strip()
+    if not src.startswith("/"):
+        return ""
+    src_parts = [p for p in src.rstrip("/").split("/") if p]
+    if not src_parts:
+        return ""
+    last = src_parts[-1]
+    best_parts: list[str] = []
+    for root in roots or []:
+        root = str(root or "").strip().rstrip("/")
+        if not root or not root.startswith("/"):
+            continue
+        root_parts = [p for p in root.split("/") if p]
+        if not root_parts:
+            continue
+        # 枚举 root 及其所有祖先（从最深到最浅），目录名（最后一段）相同就候选
+        for n in range(len(root_parts), 0, -1):
+            anc_parts = root_parts[:n]
+            if anc_parts[-1] == last and len(anc_parts) > len(best_parts):
+                best_parts = anc_parts
+    return "/" + "/".join(best_parts) if best_parts else ""
+
+
 def _fs_find_real(src: str, roots: list[str], depth: int = 0) -> str:
     """在监控根目录下递归找真实存在的目录 / 文件。
 
@@ -79,6 +116,11 @@ def _fs_find_real(src: str, roots: list[str], depth: int = 0) -> str:
     路径。策略：取 ``src`` 的最后一段（目录名）作为要匹配的名字，在每个监控根
     目录下找同名目录 / 同名文件；找不到再退一步用 ``src`` 的最后两段做「路径
     后缀包含」，覆盖「下载器把种子重命名了 / 目录监控挪了位置」的情况。
+
+    v1.10.135：先在监控根本身（或其祖先）上按目录名匹配一次——覆盖「下载器
+    save_path 前缀与 MP 监控根前缀不同、但末尾分类目录段一致」的常见挂载差异
+    （qB ``.../complete/观影`` vs MP ``/media/complete/观影``），这类 src 在监控
+    根下按子目录名找是找不到的（「观影」本身就是监控根，其下没有再套一层）。
     """
     from pathlib import Path
 
@@ -91,6 +133,12 @@ def _fs_find_real(src: str, roots: list[str], depth: int = 0) -> str:
     name = src.rsplit("/", 1)[-1]
     if not name or name in ("/", "."):
         return ""
+    # v1.10.135：下载器 save_path 最后一段 == 监控根（或其祖先）目录名 → 直接返回
+    # 该 MP 路径（同一物理目录的另一种挂载视角），不必再进监控根里找子目录。
+    if src.startswith("/"):
+        root_match = _match_root_by_last_seg(src, roots)
+        if root_match and Path(root_match).exists():
+            return root_match
     for root in roots or []:
         base = Path(root)
         if not base.is_dir():

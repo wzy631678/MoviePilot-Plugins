@@ -40,6 +40,8 @@ from .meta import search as search_meta
 from .meta import search_fast as search_meta_fast
 from .meta import card as meta_card
 from .meta import identify as meta_identify
+from .meta import resolve_download_history as meta_resolve_download_history
+from .meta import metainfo_identity as meta_metainfo_identity
 from .meta import air_dates as meta_air_dates
 from .meta import library_eps as meta_library_eps
 from .meta import library_eps_checked as meta_library_eps_checked
@@ -453,6 +455,13 @@ _TORRENT_NOISE_ATOMS = (
     r"国语中字|简繁中字|双语字幕|中文字幕|特效字幕",
     r"WEB-DL|WEBRip|BluRay|HDRip|DVDRip|HDTV|TS|HD",
     r"x[0-9]{3}", r"HEVC|AVC", r"10bit|8bit", r"h265|h264",
+    # 音轨（长词优先，避免 DDP2.0 先被 DDP 剥成 2.0；必须排在通用发布组缩写之前）
+    r"ddp7\.1|ddp5\.1|ddp2\.0|dd5\.1|dd2\.0|"
+    r"truehd|atmos|dolby\s*atmos|dolby|dts[\-\.]?hd",
+    # 发布组 / 站点标签 / 短音轨词：纯字母短词，用词边界精确匹配，避免误伤片名里的英文单词
+    r"\baac\b|\bac3\b|\beac3\b|\bdts\b|\bflac\b|\bddp2\b|\bdd2\b|\bdd5\b|"
+    r"\btx\b|\bhhweb\b|\badweb\b|\bcmct\b|\bhds\b|\bchd\b|\bfrds\b|\bhhd\b|"
+    r"\bweb\b|\bwebdl\b|\bwebrip\b|\bhdrip\b|\bbluray\b|\bdvdrip\b|\bhdtv\b",
     r"[A-Za-z]{1,3}\d{1,3}(?:[A-Za-z]\d{1,3})?",  # 发布组缩写如 FRDS / CHD
 )
 _TORRENT_NOISE_RE = re.compile(
@@ -481,6 +490,35 @@ def _clean_torrent_name(name: str) -> str:
     # 去掉纯符号与多余空白
     s = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", " ", s).strip()
     return re.sub(r"\s+", " ", s).strip()
+
+
+def _search_first_meta(title: str) -> tuple[int, str, int, str]:
+    """按干净片名骨架去 TMDB 搜第一个命中：返回 ``(tmdb_id, kind, season, ident)``。
+
+    先搜剧集再搜电影（自添种子以剧集居多），取「完全同名优先」重排后的第一条；
+    骨架为空或搜不到返回 ``(0, "series", 0, "")``。
+    """
+    if not str(title or "").strip():
+        return 0, "series", 0, ""
+    for kind in ("series", "movie"):
+        try:
+            rows = search_meta(title, kind, limit=3) or []
+        except Exception:  # noqa: BLE001 - 宿主 TMDB 不可用就换下一类
+            rows = []
+        for row in rows:
+            tid = 0
+            try:
+                tid = int(row.get("tmdb_id") or row.get("id") or 0)
+            except (TypeError, ValueError):
+                tid = 0
+            if not tid:
+                continue
+            try:
+                season = int(row.get("season") or 0)
+            except (TypeError, ValueError):
+                season = 0
+            return tid, kind, season, str(row.get("title") or row.get("name") or "")
+    return 0, "series", 0, ""
 
 
 def _is_pure_suffix(rest: str) -> bool:
@@ -552,7 +590,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.134"
+    plugin_version = "1.10.135"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2532,7 +2570,7 @@ class PtSubscriber(_PluginBase):
                         continue        # 2 分钟宽限还没到，给目录监控机会
                     # 解析 TMDB 身份（只解析一次，成功或失败都记下来）
                     if not st.get("resolved"):
-                        tid, kind, season, ident = self._selfadd_resolve(name)
+                        tid, kind, season, ident = self._selfadd_resolve(name, hh)
                         st["tmdb_id"] = tid
                         st["kind"] = kind
                         st["season"] = season
@@ -2586,33 +2624,39 @@ class PtSubscriber(_PluginBase):
         return len(ask_cands)
 
     @staticmethod
-    def _selfadd_resolve(name: str) -> tuple[int, str, int, str]:
+    def _selfadd_resolve(name: str, download_hash: str = "") -> tuple[int, str, int, str]:
         """按自添种子名解析 TMDB 身份：返回 ``(tmdb_id, kind, season, ident)``。
 
-        先用清理后的片名骨架搜电影 + 剧集，取完全同名优先的第一个；找不到返回 ``(0, "series", 0, "")``。
+        三层识别，从最可信到兜底：
+        1. 下载历史 ``media_id``（MP 提交/回写时已确认的可信 TMDB 身份）——最可靠，
+           这正是 MP 硬链刮削能识别、我们靠种子名猜不出的那类种子名的正解；
+        2. MP 内置 ``MetaInfo`` 提取的干净片名（复刻 MP 硬链刮削的识别）去搜 TMDB；
+        3. 自研 ``_clean_torrent_name`` 清理后的骨架去搜 TMDB。
+        全失败返回 ``(0, "series", 0, "")``。
         """
-        title = _clean_torrent_name(name)
-        if not title:
-            return 0, "series", 0, ""
-        for kind in ("series", "movie"):
+        # 1) 下载历史反查（可信身份）
+        if str(download_hash or "").strip():
             try:
-                rows = search_meta(title, kind, limit=3) or []
-            except Exception:  # noqa: BLE001
-                rows = []
-            for row in rows:
-                tid = 0
-                try:
-                    tid = int(row.get("tmdb_id") or row.get("id") or 0)
-                except (TypeError, ValueError):
-                    tid = 0
-                if not tid:
-                    continue
-                try:
-                    season = int(row.get("season") or 0)
-                except (TypeError, ValueError):
-                    season = 0
-                return tid, kind, season, str(row.get("title") or row.get("name") or "")
-        return 0, "series", 0, ""
+                h = meta_resolve_download_history(download_hash)
+            except Exception:  # noqa: BLE001 - 反查失败不致命，退回按名搜
+                h = {}
+            if h.get("tmdb_id"):
+                return (int(h["tmdb_id"]), str(h.get("kind") or "series"),
+                        int(h.get("season") or 0), str(h.get("title") or ""))
+        # 2) MP MetaInfo 识别（复刻 MP 硬链）
+        try:
+            mi = meta_metainfo_identity(name)
+        except Exception:  # noqa: BLE001 - 宿主不可用就退回自研清理
+            mi = {}
+        for t in (mi.get("titles") or []):
+            t = str(t or "").strip()
+            if not t:
+                continue
+            tid, kind, season, ident = _search_first_meta(t)
+            if tid:
+                return tid, str(mi.get("kind") or kind), int(mi.get("season") or season), ident
+        # 3) 自研清理兜底
+        return _search_first_meta(_clean_torrent_name(name))
 
     @staticmethod
     def _selfadd_hit(hh: str, st: dict) -> dict:
@@ -7112,6 +7156,7 @@ class PtSubscriber(_PluginBase):
                     "category": str(st.get("category") or "").strip(),
                     "seeders": st.get("seeders"),
                     "leechers": st.get("leechers"),
+                    "completed_at": st.get("completed_at"),
                 }
             out[str(key)] = norm
         return out
@@ -7247,6 +7292,10 @@ class PtSubscriber(_PluginBase):
             full = self._task_full_map()
         if not full:
             return []
+        try:
+            from datetime import datetime
+        except Exception:  # noqa: BLE001 - 时间转换兜底：用 _now_dt 的日期
+            datetime = None
         now_dt = None
         try:
             now_dt = self._now_dt().replace(tzinfo=None)
@@ -7266,8 +7315,20 @@ class PtSubscriber(_PluginBase):
                 # v1.10.133：自添已下完的也按老数据窗口过滤——做种中任务永远在
                 # 下载器里，原先下完却一直没入库的老自添不再反复进「待入库」；
                 # 还在下的（downloading）不受影响，始终显示。
+                # v1.10.135：老数据判断改**优先用下载器任务的真实完成时间**
+                # （completed_at，qB completed_on / TR doneDate）——内存态 ready_at
+                # 在插件重启后会重置为当前时间，导致老自添永远「新鲜」、过滤失效。
+                # 下载器完成时间才是不变的真实依据，超过 INGEST_FRESH_DAYS 就不显示。
                 if live_state == "ready":
-                    ready_at = self._hit_time_dt(st.get("ready_at"))
+                    done_ts = row.get("completed_at")
+                    ready_at = None
+                    if datetime is not None and isinstance(done_ts, (int, float)) and done_ts > 0:
+                        try:
+                            ready_at = datetime.fromtimestamp(float(done_ts))
+                        except (TypeError, ValueError, OSError):
+                            ready_at = None
+                    if ready_at is None:
+                        ready_at = self._hit_time_dt(st.get("ready_at"))
                     if ready_at is not None and now_dt is not None and (
                             now_dt - ready_at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
                         continue

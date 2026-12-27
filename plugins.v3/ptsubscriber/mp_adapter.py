@@ -417,6 +417,34 @@ class MPBridge:
                     done = False
         return {"done": done, "progress": progress}
 
+    @classmethod
+    def _task_row_completed_at(cls, row) -> float | None:
+        """一条下载器任务的「完成时间」（Unix 秒，浮点）；读不到返回 None。
+
+        qBittorrent 的 ``completed_on`` / ``completion_time``、Transmission 的
+        ``doneDate`` 是种子下完的 Unix 时间戳；下完做种中的任务靠它判断「老数据」
+        （早已下完的种子不再反复进待入库）。读不到时退回 ``added_on``（添加时间，
+        至少知道这任务有多老）。都读不到返回 None。
+        """
+        for field in ("completed_on", "completion_time", "completedDate",
+                      "doneDate", "finished_time"):
+            val = cls._task_row_value(row, (field,))
+            try:
+                n = float(val)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                return n
+        for field in ("added_on", "added_date", "addedDate", "create_time"):
+            val = cls._task_row_value(row, (field,))
+            try:
+                n = float(val)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                return n
+        return None
+
     def _task_rows_of(self, inst):
         """一个下载器实例当前全部任务行；读不到返回 None（≠ 空列表）。"""
         if inst is None or not hasattr(inst, "get_torrents"):
@@ -472,6 +500,7 @@ class MPBridge:
                     "leechers": self._task_peer_count(
                         row, ("num_incomplete", "leechers", "leech_count"),
                         ("num_leechs", "peers")),
+                    "completed_at": self._task_row_completed_at(row),
                 }
         return out
 
@@ -510,6 +539,7 @@ class MPBridge:
                 "save_path": str(save_path or "").strip() if save_path is not None else "",
                 "category": str(category or "").strip() if category is not None else "",
                 "seeders": seeders, "leechers": leechers,
+                "completed_at": self._task_row_completed_at(row),
             }
         return out
 

@@ -1107,3 +1107,92 @@ def downloaded_eps(tmdb_id: int, season: int | None = None) -> list[int]:
     DownloadHistory 记着「下载器确实收完过这一集」，一并算作已下。
     """
     return _history_eps("DownloadHistory", tmdb_id, season)
+
+
+def resolve_download_history(download_hash: str) -> dict:
+    """按下载 hash 从 DownloadHistory 反查 MP 已确认的媒体身份。
+
+    下载历史在提交下载/下载器回写时就落了库，``media_id`` 是 MP 当时识别到的
+    TMDB 编号（``media_source=themoviedb``），比拿种子名去猜可靠得多——这正是
+    MP 硬链刮削能识别而我们靠 ``_clean_torrent_name`` 猜不出的那类种子名的正解。
+
+    返回 ``{"tmdb_id": int, "kind": "series|movie", "season": int, "title": str}``；
+    查不到返回空字典，调用方退回按种子名识别。
+    """
+    if not str(download_hash or "").strip():
+        return {}
+    try:
+        from app.db import models as M
+
+        with _db() as db:
+            row = (db.query(M.DownloadHistory)
+                   .filter(M.DownloadHistory.download_hash == str(download_hash).strip())
+                   .order_by(M.DownloadHistory.id.desc()).first())
+    except Exception as exc:  # noqa: BLE001 - 宿主缺模型/接口变更就退回按名猜
+        logger.debug(f"[PtSubscriber] 下载历史反查失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return {}
+    if row is None:
+        return {}
+    try:
+        tid = int(str(getattr(row, "media_id", "") or "").strip())
+    except (TypeError, ValueError):
+        tid = 0
+    if not tid:
+        return {}
+    if str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
+        return {}
+    typ = str(getattr(row, "type", "") or "")
+    kind = "movie" if typ == "电影" else "series"
+    season = 0
+    s_raw = str(getattr(row, "seasons", "") or "").lower().replace("s", "").strip()
+    try:
+        season = int(s_raw) if s_raw else 0
+    except (TypeError, ValueError):
+        season = 0
+    title = str(getattr(row, "title", "") or getattr(row, "name", "") or "").strip()
+    return {"tmdb_id": tid, "kind": kind, "season": season, "title": title}
+
+
+def metainfo_identity(name: str) -> dict:
+    """用 MP 内置的 ``MetaInfo`` 从种子名提取干净标题（复刻 MP 硬链刮削的识别）。
+
+    MP 硬链刮削靠 ``app.core.metainfo.MetaInfo`` 从资源名提取片名（内部用完整
+    正则剥离发布组/分辨率/编码/季集词），再用它去 TMDB 搜——我们之前自己拼的
+    ``_clean_torrent_name`` 剥不干净（漏了 TX/HHWEB/ADWeb/AAC 这类纯字母发布组
+    和音轨词），才导致「手动点击识别却识别不出」。这里直接借 MP 的引擎。
+
+    返回 ``{"titles": [候选干净片名...], "kind": "series|movie", "season": int}``；
+    MP 宿主不可用时返回空字典，调用方退回 ``_clean_torrent_name``。
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return {}
+    try:
+        from app.core.metainfo import MetaInfo
+        from app.schemas.types import MediaType
+    except Exception as exc:  # noqa: BLE001 - 宿主版本没这接口就退回自研清理
+        logger.debug(f"[PtSubscriber] MetaInfo 不可用：{type(exc).__name__}: {str(exc)[:120]}")
+        return {}
+    try:
+        meta = MetaInfo(raw)
+    except Exception as exc:  # noqa: BLE001 - 解析失败不致命
+        logger.debug(f"[PtSubscriber] MetaInfo 解析失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return {}
+    titles: list[str] = []
+    for f in ("cn_name", "en_name", "name"):
+        v = str(getattr(meta, f, "") or "").strip()
+        if v and v not in titles and v.lower() != raw.lower():
+            titles.append(v)
+    mtype = getattr(meta, "type", None)
+    kind = "movie" if mtype == MediaType.MOVIE else "series"
+    season = 0
+    try:
+        season = int(getattr(meta, "begin_season", 0) or 0)
+    except (TypeError, ValueError):
+        season = 0
+    if not season:
+        try:
+            season = int(getattr(meta, "season", 0) or 0)
+        except (TypeError, ValueError):
+            season = 0
+    return {"titles": titles, "kind": kind, "season": season}
