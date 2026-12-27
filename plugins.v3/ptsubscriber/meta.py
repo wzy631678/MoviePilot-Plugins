@@ -967,6 +967,86 @@ def movie_transfer_record(tmdb_id: int) -> dict:
     return out
 
 
+VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".mov", ".ts", ".m4v", ".rmvb",
+              ".flv", ".webm", ".wmv", ".mpg", ".mpeg", ".m2ts", ".iso")
+
+
+def transfer_dest_files(*, download_hash: str = "", path: str = "",
+                        tmdb_id: int = 0, kind: str = "series",
+                        season: int | None = None,
+                        episodes: list[int] | None = None) -> list[str]:
+    """这条下载整理入库后落到的视频文件（TransferHistory.dest，只认视频后缀）。
+
+    「下载满 N 小时自动删除种子和视频文件」用它找入库后的视频副本：只返回
+    简单文件路径（目录不返回，免得删掉整季/整部目录），并且只认与这条下载
+    （hash / 源路径 / TMDB 身份）对得上的成功整理记录。查不到返回 []。
+    """
+    try:
+        tid = int(tmdb_id or 0)
+    except (TypeError, ValueError):
+        tid = 0
+    try:
+        from app.db import models as M
+    except Exception:
+        return []
+    want_eps = {int(x) for x in (episodes or []) if str(x).strip().isdigit()}
+    rows: list = []
+    try:
+        from sqlalchemy import or_
+
+        with _db() as db:
+            if download_hash:
+                rows = (db.query(M.TransferHistory)
+                        .filter(M.TransferHistory.download_hash == str(download_hash))
+                        .all() or [])
+            if not rows and path:
+                s = str(path).strip().rstrip("/")
+                if s:
+                    rows = (db.query(M.TransferHistory)
+                            .filter(or_(M.TransferHistory.src == s,
+                                        M.TransferHistory.src.like(f"%{s}/%"),
+                                        M.TransferHistory.src.like(f"%{s}")))
+                            .all() or [])
+            # 只在同一条下载查不到时，才退回按 TMDB 身份 + 季/集匹配
+            if not rows and tid:
+                rows = (db.query(M.TransferHistory)
+                        .filter(M.TransferHistory.media_id == str(tid))
+                        .all() or [])
+    except Exception as exc:  # noqa: BLE001 - 读不到库就不删文件
+        logger.debug(f"[PtSubscriber] 读取整理目标失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return []
+    out: list[str] = []
+    for row in rows or []:
+        if getattr(row, "status", True) is False:
+            continue
+        if str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
+            continue
+        typ = str(getattr(row, "type", "") or "")
+        if kind == "movie":
+            if typ and typ != "电影":
+                continue
+        else:
+            if typ and typ != "电视剧":
+                continue
+            s_raw = str(getattr(row, "seasons", "") or "").lower().replace("s", "").strip()
+            if season not in (None, "") and s_raw:
+                try:
+                    if int(s_raw) != int(season):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if want_eps:
+                row_eps = {int(m) for m in re.findall(r"E(\d+)", str(getattr(row, "episodes", "") or ""))}
+                if row_eps and not (row_eps & want_eps):
+                    continue
+        dest = str(getattr(row, "dest", "") or "").strip()
+        if not dest or not dest.lower().endswith(VIDEO_EXTS):
+            continue
+        if dest not in out:
+            out.append(dest)
+    return out
+
+
 def _history_eps(model_name: str, tmdb_id: int, season: int | None = None) -> list[int]:
     """从 MP 的历史表里解析「某部剧下到过哪几集」。
 

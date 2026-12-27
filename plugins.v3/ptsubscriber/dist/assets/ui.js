@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.52';
+const UI_VERSION = '1.5.53';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -2466,7 +2466,10 @@ export function mountUI(root, api, opts) {
     // 完结规格变通总开关，默认开；不需要的人关掉就严格按订阅规则
     const tglSeason = toggle('完结规格变通', sub ? sub.season_switch !== false : true, sync);
     tglSeason.node.title = '默认开启：我订阅的集数区间全部播完（TMDB 显示已全部播完）且站点里订阅规则的种子不全时，自动切到集数更全的 1080p / 4K 下载并通知原因；主站点实在没种时，去别的站点按已下载的规格补齐缺集，不用苦苦等待。关掉则严格按规则；还没播完 / 追更中不变通。';
-    tglWrap.append(tglEnabled.node, tglNotify.node, tglPack.node, tglSeason.node);
+    // 单条订阅的「到点自动删除」：默认关；全局开关打开时全部订阅都删，不看这里
+    const tglAutoDel = toggle('到点自动删除', sub ? !!sub.auto_delete : false, sync);
+    tglAutoDel.node.title = '只对这一条订阅生效（默认关闭）：下载满固定设置里的小时数（默认 48 小时）后，自动删除下载器里的种子任务和视频文件（含已入库的同名视频文件）；「已下载资源」台账保留，看后删了不会重复下载。固定设置里打开全局开关时全部订阅都删，不看这里。';
+    tglWrap.append(tglEnabled.node, tglNotify.node, tglPack.node, tglSeason.node, tglAutoDel.node);
     sec1.append(tglWrap);
     // 说明默认收起，点一下才展开：不占版面，想看规则的人自己点
     const help = document.createElement('details');
@@ -2826,6 +2829,7 @@ export function mountUI(root, api, opts) {
         rules: collectRules(),
         pack_first: tglPack.get(),
         season_switch: tglSeason.get(),
+        auto_delete: tglAutoDel.get(),
         downloader_id: fDownloader.value,
         qb_category: '',
         save_path: fSavePath.input.value.trim(),
@@ -4009,6 +4013,12 @@ export function mountUI(root, api, opts) {
           const sizeText = hitSizeText(h);
           if (sizeText) line.append(el('span', 'pts-hit-meta', sizeText));
           if (h.downloader) line.append(el('span', 'pts-hit-meta', h.downloader));
+          if (h.auto_deleted_at) {
+            const gone = el('span', 'pts-hit-meta', '已自动删除 ' + shortTime(h.auto_deleted_at));
+            gone.title = '下载满 ' + (h.auto_delete_hours || 48)
+              + ' 小时后自动删除了下载器种子任务和视频文件（永久台账保留，不会重新下载）';
+            line.append(gone);
+          }
           item.append(line);
           const tTitle = el('span', 'pts-hit-item-title', h.title || '');
           const tips = [h.title || ''];
@@ -4122,10 +4132,35 @@ export function mountUI(root, api, opts) {
     card.append(defRuleH);
     const defRuleCtl = ruleControls(state.options.rule_options || {}, def.rules || {}, null);
     card.append(defRuleCtl.node);
+    // v1.10.122：下载满 N 小时自动删除种子任务和视频文件（全局开关，默认关闭 / 默认 48 小时）
+    const defAutoH = el('div', 'pts-sec-h');
+    defAutoH.style.marginTop = '18px';
+    defAutoH.append(el('h4', '', '下载满时长自动删除（全局）'));
+    card.append(defAutoH);
+    card.append(el('div', 'pts-sec-desc',
+      '默认关闭、默认 48 小时，可自己填。开启后：不管订阅、找资源还是 QQ 收资源，有没有单开「到点自动删除」，全部按下载时间起算，下载满设定小时数后自动删除下载器里的种子任务和视频文件（含已整理入库的同名视频文件）。「已下载资源」永久台账会保留（标「已自动删除」），看后删了也不会重复下载。'));
+    const defAutoToggle = toggle('全局自动删除（默认关闭）', !!def.auto_delete, null);
+    defAutoToggle.node.title = '打开后全部订阅 / 找资源 / QQ 收资源都按下载时间自动删除；关着时只有订阅里单开了「到点自动删除」的才删';
+    const defAutoHours = textInput(def.auto_delete_hours || 48, 'number', '48');
+    defAutoHours.min = '1';
+    defAutoHours.max = '8760';
+    defAutoHours.style.width = '96px';
+    defAutoHours.title = '下载满多少小时后自动删除，默认 48，可填 1 ~ 8760';
+    const defAutoRow = el('div', 'pts-bar');
+    defAutoRow.style.marginTop = '10px';
+    defAutoRow.style.gap = '10px';
+    defAutoRow.append(defAutoToggle.node, el('span', '', '下载满'), defAutoHours, el('span', '', '小时后自动删除种子和视频文件'));
+    card.append(defAutoRow);
     const defBar = el('div', 'pts-bar');
     const defStatus = el('span', 'pts-muted', '');
     const btnDef = button('保存固定设置', async () => {
       btnDef.disabled = true;
+      const rawHours = Number(String(defAutoHours.value).trim());
+      if (!Number.isFinite(rawHours) || rawHours < 1 || rawHours > 8760) {
+        defStatus.textContent = '自动删除小时数需为 1 ~ 8760 的整数';
+        btnDef.disabled = false;
+        return;
+      }
       defStatus.textContent = '保存中…';
       try {
         const r = await call('POST', 'defaults', {
@@ -4133,6 +4168,8 @@ export function mountUI(root, api, opts) {
           fav_site_ids: defPicker.get(),
           site_ids: defPicker.getDefaults(),
           rules: effectiveRules(defRuleCtl.collect()),
+          auto_delete: defAutoToggle.get(),
+          auto_delete_hours: Math.round(rawHours),
         });
         defStatus.textContent = r.ok ? (r.message || '已保存') : (r.message || '保存失败');
         if (r.ok && r.defaults && state.options) state.options.defaults = r.defaults;

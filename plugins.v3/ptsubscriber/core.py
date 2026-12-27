@@ -24,6 +24,21 @@ from .models import (
 )
 from .rules import GROUP_RE, RuleSet, extract_attributes, match_rules, parse_rules
 
+# 下载到点自动删除：默认 48 小时，可自填（1 小时 ~ 一年）
+AUTO_DELETE_DEFAULT_HOURS = 48
+AUTO_DELETE_MAX_HOURS = 8760
+
+
+def normalize_auto_delete_hours(value: Any, default: int = AUTO_DELETE_DEFAULT_HOURS) -> int:
+    """把「自动删除小时数」规范成 1 ~ 8760 的整数；空值 / 非法值给默认 48。"""
+    if value in (None, ""):
+        return int(default)
+    try:
+        hours = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return int(default)
+    return max(1, min(AUTO_DELETE_MAX_HOURS, hours))
+
 
 class MemoryBackend:
     """单测用存储；MP 运行时由插件注入 save_data/get_data 后端。"""
@@ -87,6 +102,9 @@ class Store:
                                             old.get("auto_fill", True))
         if old and "auto_fill" not in payload:
             body["auto_fill"] = old.get("auto_fill", True)
+        # 单条订阅的「到点自动删除」开关：前端没传时沿用旧值，别一编辑就被关掉
+        if old and "auto_delete" not in payload:
+            body["auto_delete"] = bool(old.get("auto_delete"))
         # 旧前端 / 老数据仍提交 auto_fill：写库时同步到新字段，语义平滑升级
         if "season_switch" not in payload and "auto_fill" in payload:
             body["season_switch"] = bool(payload.get("auto_fill"))
@@ -393,6 +411,9 @@ class Store:
         data = dict(raw)
         if not data.get("fav_site_ids"):
             data["fav_site_ids"] = list(data.get("site_ids") or [])
+        # v1.10.122：下载满 N 小时自动删除种子和视频文件（默认关 / 48 小时）
+        data["auto_delete"] = bool(data.get("auto_delete"))
+        data["auto_delete_hours"] = normalize_auto_delete_hours(data.get("auto_delete_hours"))
         return data
 
     def save_defaults(self, payload: dict) -> dict:
@@ -406,9 +427,30 @@ class Store:
             fav_site_ids = list(site_ids)
         # 用 parse_rules 规范化：非法字段/值直接丢掉，前端拿到的永远是一份干净规则
         rules = parse_rules(payload.get("rules") or {}).model_dump(mode="json")
+        # 自动删除开关 / 小时数：旧前端不传就沿用已存的，别一次保存把用户开好的开关冲掉
+        old_raw = self.backend.load("defaults", {}) or {}
+        old = old_raw if isinstance(old_raw, dict) else {}
+        if "auto_delete" in payload:
+            auto_delete = bool(payload.get("auto_delete"))
+        else:
+            auto_delete = bool(old.get("auto_delete"))
+        if "auto_delete_hours" in payload and payload.get("auto_delete_hours") not in (None, ""):
+            raw_hours = payload.get("auto_delete_hours")
+            try:
+                if isinstance(raw_hours, bool):
+                    raise ValueError("bool")
+                hours = int(float(str(raw_hours).strip()))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("自动删除小时数需为 1 ~ 8760 的整数") from exc
+        else:
+            hours = normalize_auto_delete_hours(old.get("auto_delete_hours"))
+        hours = max(1, min(AUTO_DELETE_MAX_HOURS, hours))
         data = {"site_ids": list(dict.fromkeys(site_ids)),
                 "fav_site_ids": list(dict.fromkeys(fav_site_ids)),
-                "rules": rules, "updated_at": _now()}
+                "rules": rules,
+                "auto_delete": auto_delete,
+                "auto_delete_hours": hours,
+                "updated_at": _now()}
         self.backend.save("defaults", data)
         return data
 

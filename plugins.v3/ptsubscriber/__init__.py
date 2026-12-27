@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import threading
 import time
@@ -49,6 +50,7 @@ from .meta import transferred_eps as meta_transferred_eps
 # 只保留导入给仍在 patch 它的旧测试/排障脚本用，业务口径一律只认媒体库 + 转移历史。
 from .meta import downloaded_eps as meta_downloaded_eps
 from .meta import transfer_files as meta_transfer_files
+from .meta import transfer_dest_files as meta_transfer_dest_files
 from .meta import movie_transfer_record as meta_movie_transfer
 from .models import (
     AIR_SCOPE_VERSION,
@@ -477,7 +479,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.121"
+    plugin_version = "1.10.122"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -594,6 +596,8 @@ class PtSubscriber(_PluginBase):
             # 整理不对（失败 / 认成别的片）也要自己回头：MP 只自动重试「失败」，
             # 认错片的记录在它那儿是「成功」，不盯就永远停在下载中
             self._install_fix_job()
+            # 下载满 N 小时自动删除种子任务和视频文件（默认关，固定设置/订阅里开）
+            self._install_auto_delete_job()
         except Exception as exc:
             logger.error(f"[{self.plugin_name}] 调度器启动失败：{type(exc).__name__}: {exc}")
             self._scheduler = None
@@ -1925,6 +1929,249 @@ class PtSubscriber(_PluginBase):
             )
         except Exception as exc:  # noqa: BLE001 - 装不上只是少了自动重整
             logger.warning(f"[{self.plugin_name}] 整理自检注册失败：{type(exc).__name__}: {exc}")
+
+    # ----------------------------------------------- 下载满 N 小时自动删除种子和视频文件
+    AUTO_DELETE_MINUTES = 15        # 巡检间隔：只查台账 + 下载器，不动站点
+    AUTO_DELETE_BOOT_SECONDS = 150  # 开机延后跑：等下载器/媒体库就绪
+    AUTO_DELETE_DEFAULT_HOURS = 48
+    AUTO_DELETE_MIN_HOURS = 1
+    AUTO_DELETE_MAX_HOURS = 8760    # 最长一年，避免填错成天文数字
+
+    def _install_auto_delete_job(self) -> None:
+        """装自动删除巡检：开机 150 秒后先跑一遍，之后每 15 分钟一次。"""
+        if not self._scheduler:
+            return
+        from datetime import timedelta
+
+        from apscheduler.triggers.interval import IntervalTrigger
+
+        try:
+            self._scheduler.add_job(
+                self._auto_delete_scan, "date",
+                run_date=self._now_dt() + timedelta(seconds=self.AUTO_DELETE_BOOT_SECONDS),
+                id="autodel:boot", name="自动删除：开机对齐",
+                replace_existing=True, max_instances=1,
+            )
+            self._scheduler.add_job(
+                self._auto_delete_scan, IntervalTrigger(minutes=self.AUTO_DELETE_MINUTES, timezone=TZ),
+                id="autodel:watch", name="自动删除：定时巡检",
+                replace_existing=True, max_instances=1, coalesce=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - 装不上不影响其它巡检
+            logger.warning(f"[{self.plugin_name}] 自动删除巡检注册失败：{type(exc).__name__}: {exc}")
+
+    def _auto_delete_conf(self):
+        """读固定设置里的「全局自动删除」开关和小时数 → (是否开启, 小时数)。"""
+        try:
+            d = self.store.defaults() or {}
+        except Exception:  # noqa: BLE001 - 读不到按默认（关 / 48 小时）
+            d = {}
+        hours = d.get("auto_delete_hours", self.AUTO_DELETE_DEFAULT_HOURS)
+        try:
+            if isinstance(hours, bool):
+                raise ValueError("bool")
+            h = int(float(str(hours).strip()))
+        except (TypeError, ValueError):
+            h = self.AUTO_DELETE_DEFAULT_HOURS
+        h = max(self.AUTO_DELETE_MIN_HOURS, min(self.AUTO_DELETE_MAX_HOURS, h))
+        return bool(d.get("auto_delete")), h
+
+    @staticmethod
+    def _hit_time_dt(raw):
+        """台账里的时间（YYYY-MM-DD HH:MM:SS，东八区）→ naive datetime；认不出返回 None。"""
+        text = str(raw or "").strip().replace("T", " ")[:19]
+        if not text:
+            return None
+        try:
+            from datetime import datetime
+
+            return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _hit_ident(hit: dict) -> tuple[str, str, str]:
+        """网络操作后把结果对回台账记录用的身份键。"""
+        return (str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or ""),
+                str(hit.get("hash") or ""),
+                str(hit.get("at") or ""))
+
+    def _auto_delete_library_files(self, hit: dict) -> list[str]:
+        """删掉这条已入库下载在媒体库里的视频文件（整理记录 dest）。
+
+        只删视频后缀的**文件**（目录不删，免得误删整季/整部）；下载目录那份
+        由下载器的 delete_files=True 一起删。硬链时两份都删才能真正释放空间；
+        删除失败只记日志，不影响台账清理标记。
+        """
+        try:
+            tid = int(hit.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        eps = _ep_numbers(hit.get("landed_eps") or []) or _ep_numbers(hit.get("all_eps") or [])
+        kind = "movie" if str(hit.get("kind") or "") == "movie" else "series"
+        season = hit.get("season")
+        if season not in (None, ""):
+            try:
+                season = int(season)
+            except (TypeError, ValueError):
+                season = None
+        else:
+            season = None
+        try:
+            paths = meta_transfer_dest_files(
+                download_hash=str(hit.get("hash") or ""),
+                path=str(hit.get("path") or ""),
+                tmdb_id=tid, kind=kind, season=season, episodes=eps or None)
+        except Exception as exc:  # noqa: BLE001 - 查不到就不删媒体库文件
+            logger.debug(f"[{self.plugin_name}] 查整理目标文件失败：{type(exc).__name__}: {exc}")
+            return []
+        removed: list[str] = []
+        for p in paths or []:
+            p = str(p or "").strip()
+            if not p:
+                continue
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed.append(p)
+            except OSError as exc:
+                logger.info(f"[{self.plugin_name}] 自动删除视频文件失败 {p}：{exc}")
+        return removed
+
+    def _auto_delete_scan(self) -> int:
+        """下载满 N 小时自动删除：删下载器种子任务（连同文件）+ 入库后的视频文件。
+
+        - 全局开关打开：订阅 / 找资源 / QQ 远程直下全部按下载时间（台账 at）起算；
+        - 全局关闭：只删「订阅里单开了自动删除」的那几条订阅的记录；
+        - 只动「已下载并确认入库」的记录：还在下载 / 等待刮削入库的不删；
+        - 删完在台账上记 auto_deleted_at，永久台账（landed_eps / landed）一条不删，
+          看后删了也不会重复下载。
+        """
+        global_on, hours = self._auto_delete_conf()
+        try:
+            hits = self.store.hits()
+            subs = {str(s.get("id") or ""): s for s in self.store.subs()}
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 自动删除读取台账失败：{type(exc).__name__}: {exc}")
+            return 0
+        if not hits:
+            return 0
+        if not global_on and not any(bool(s.get("auto_delete")) for s in subs.values()):
+            return 0
+        if not callable(getattr(self.bridge, "delete_torrents", None)):
+            return 0
+        try:
+            now_dt = self._now_dt().replace(tzinfo=None)
+        except Exception:  # noqa: BLE001
+            return 0
+        cands: list[dict] = []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            if str(hit.get("status") or "submitted") != "submitted":
+                continue
+            if hit.get("auto_deleted_at"):
+                continue
+            if not self._hit_is_landed(hit):
+                continue
+            sid = str(hit.get("sub_id") or "")
+            sub = subs.get(sid) or {}
+            if not global_on and not bool(sub.get("auto_delete")):
+                continue
+            at = self._hit_time_dt(hit.get("at"))
+            if at is None:
+                continue
+            if (now_dt - at).total_seconds() < hours * 3600:
+                continue
+            cands.append(hit)
+        if not cands:
+            return 0
+        # 按下载器分组：一次把多个 hash 交给同一个下载器删，少打几次接口
+        groups: dict[str, list[tuple[dict, str]]] = {}
+        no_hash: list[dict] = []
+        for hit in cands:
+            h = str(hit.get("hash") or "").strip().lower()
+            if not h:
+                no_hash.append(hit)
+                continue
+            groups.setdefault(str(hit.get("downloader") or "").strip(), []).append((hit, h))
+        resolved: dict[tuple[str, str, str], dict] = {}
+        errors: list[str] = []
+        for name, pairs in groups.items():
+            hashes = list(dict.fromkeys(h for _, h in pairs))
+            try:
+                res = self.bridge.delete_torrents(hashes, downloader=name, delete_files=True)
+            except Exception as exc:  # noqa: BLE001 - 删除失败下轮再试，不影响台账
+                res = {"ok": False, "deleted": [], "absent": [],
+                       "errors": [f"{type(exc).__name__}: {exc}"]}
+            if not isinstance(res, dict):
+                res = {"ok": False, "deleted": [], "absent": [],
+                       "errors": ["下载器返回异常"]}
+            done = {str(x or "").strip().lower() for x in (res.get("deleted") or [])}
+            done |= {str(x or "").strip().lower() for x in (res.get("absent") or [])}
+            msg = ("；".join(str(x) for x in (res.get("errors") or []))
+                   or str(res.get("message") or "删除失败"))[:200]
+            for hit, h in pairs:
+                if h in done:
+                    resolved[self._hit_ident(hit)] = {"ok": True}
+                else:
+                    resolved[self._hit_ident(hit)] = {"ok": False, "message": msg}
+            if res.get("errors") and not done:
+                errors.extend(str(x) for x in (res.get("errors") or [])[:2])
+        for hit in no_hash:
+            # 没有 hash 删不了下载器任务（多半早就没了），只清媒体库里的视频文件
+            resolved[self._hit_ident(hit)] = {"ok": True,
+                                              "note": "台账没有种子 hash，仅清理视频文件"}
+        if not resolved:
+            return 0
+        try:
+            fresh = self.store.hits()
+        except Exception:  # noqa: BLE001
+            return 0
+        now_text = self._now_text()
+        changed = 0
+        deleted_count = 0
+        failed_count = 0
+        for hit in fresh:
+            if not isinstance(hit, dict):
+                continue
+            res = resolved.get(self._hit_ident(hit))
+            if not res:
+                continue
+            if not res.get("ok"):
+                msg = str(res.get("message") or "删除失败")
+                if (hit.get("auto_delete_state") != "failed"
+                        or hit.get("auto_delete_message") != msg):
+                    hit["auto_delete_state"] = "failed"
+                    hit["auto_delete_tried_at"] = now_text
+                    hit["auto_delete_message"] = msg
+                    changed += 1
+                failed_count += 1
+                continue
+            removed = self._auto_delete_library_files(hit)
+            hit["auto_deleted_at"] = now_text
+            hit["auto_delete_hours"] = hours
+            hit["auto_delete_scope"] = "global" if global_on else "sub"
+            hit["auto_delete_state"] = "done"
+            hit["auto_delete_message"] = res.get("note") or (
+                f"已删下载器任务并清理 {len(removed)} 个视频文件" if removed else "已删下载器任务")
+            if removed:
+                hit["auto_delete_files"] = len(removed)
+            changed += 1
+            deleted_count += 1
+        if changed:
+            try:
+                self.store.save_hits(fresh)
+            except Exception as exc:  # noqa: BLE001
+                logger.info(f"[{self.plugin_name}] 自动删除结果写回失败：{type(exc).__name__}: {exc}")
+                return 0
+        if deleted_count:
+            logger.info(f"[{self.plugin_name}] 自动删除完成 {deleted_count} 条"
+                        f"（全局{'开' if global_on else '关'} · 满 {hours} 小时 · 永久台账保留）")
+        if failed_count:
+            logger.info(f"[{self.plugin_name}] 自动删除 {failed_count} 条失败，下轮重试："
+                        + "；".join(errors)[:200])
+        return deleted_count
 
     def _fix_since(self, hit: dict) -> str:
         """这条提交的前两天：老台账没 hash 时，按 TMDB 编号反查下载历史的起点。"""
@@ -4546,9 +4793,12 @@ class PtSubscriber(_PluginBase):
         """
         try:
             data = self.store.save_defaults(payload or {})
+            auto_text = (f" · 下载满 {data.get('auto_delete_hours')} 小时自动删除：开"
+                         if data.get("auto_delete") else " · 下载超时自动删除：关")
             return {"ok": True, "defaults": data,
                     "message": f"已保存常用站点 {len(data.get('fav_site_ids') or [])} 个"
-                               f" · 默认自带 {len(data.get('site_ids') or [])} 个"}
+                               f" · 默认自带 {len(data.get('site_ids') or [])} 个"
+                               + auto_text}
         except Exception as exc:
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
 

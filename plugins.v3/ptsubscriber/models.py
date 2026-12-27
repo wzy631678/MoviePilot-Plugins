@@ -45,6 +45,9 @@ class SubscriptionIn(BaseModel):
     season_switch: bool = True
     # 兼容老订阅数据里的旧字段名（语义已升级为「完结规格变通」）
     auto_fill: bool = True
+    # 下载完到点自动删除：单条订阅开关（默认关）。到点后删下载器里的种子任务
+    # 和视频文件；全局开关（固定设置）打开时所有订阅 / 资源都删，不看这个开关。
+    auto_delete: bool = False
     downloader_id: str = ""
     qb_category: str = ""
     save_path: str = ""

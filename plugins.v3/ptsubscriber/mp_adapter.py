@@ -424,6 +424,126 @@ class MPBridge:
                 out[h] = self._task_row_state(row)
         return out
 
+    # ---------------------------------------------------------------- 删除任务（自动清理用）
+    def delete_torrents(self, ids, downloader: str = "",
+                        delete_files: bool = True) -> dict:
+        """删除下载器里的种子任务；``delete_files=True`` 时连同已下载的视频文件一起删。
+
+        返回 ``{"ok": bool, "deleted": [hash], "absent": [hash], "errors": [...], "message": str}``。
+        ``absent`` 表示下载器里本来就没有这个任务（用户手动删过 / 之前已删），
+        对调用方来说同样算「已清理干净」，不该无限重试。``deleted`` 只代表
+        「删除请求已被下载器接受」——qB / TR 的删除接口都是异步 RPC，返回 True
+        不代表磁盘文件已即刻消失，下一轮巡检看不到了才算真正没了。
+        不传 ``downloader`` 时只删「任务确实在」的那个下载器，不会误删别的下载器。
+        """
+        raw = ids if isinstance(ids, (list, tuple, set)) else [ids]
+        hashes: list[str] = []
+        for x in raw:
+            h = str(x or "").strip().lower()
+            if h and h not in hashes:
+                hashes.append(h)
+        out: dict[str, Any] = {"ok": False, "deleted": [], "absent": [],
+                               "errors": [], "downloader": str(downloader or ""),
+                               "message": ""}
+        if not hashes:
+            out["message"] = "没有种子 hash，无法删除"
+            return out
+        try:
+            from app.sdk.services import DownloaderHelper
+        except Exception as exc:  # pragma: no cover - 非 MP 环境
+            out["errors"].append(f"宿主 API 不可用：{type(exc).__name__}: {exc}")
+            out["message"] = out["errors"][0]
+            return out
+        try:
+            helper = DownloaderHelper()
+            configs = helper.get_configs() or {}
+        except Exception as exc:  # noqa: BLE001
+            out["errors"].append(f"读取下载器配置失败：{type(exc).__name__}: {exc}")
+            out["message"] = out["errors"][0]
+            return out
+        name = str(downloader or "").strip()
+        names = [name] if name else [str(k) for k in configs.keys()]
+        if name and name not in [str(k) for k in configs.keys()]:
+            out["errors"].append(f"下载器「{name}」不存在或未启用")
+            out["message"] = out["errors"][0]
+            return out
+        for n in names:
+            inst = None
+            try:
+                service = helper.get_service(name=n)
+                inst = getattr(service, "instance", None) if service else None
+            except Exception as exc:  # noqa: BLE001 - 实例取不到按失败记
+                out["errors"].append(f"下载器「{n}」连接失败：{type(exc).__name__}: {exc}")
+                continue
+            if inst is None:
+                out["errors"].append(f"下载器「{n}」未启用或无法连接")
+                continue
+            target = list(hashes)
+            # 先看任务还在不在：已经不在的都是「已清理」，不在的不要硬删
+            rows = self._task_rows_of(inst)
+            if rows is not None:
+                present = {self._task_row_hash(r) for r in rows}
+                target = [h for h in hashes if h in present]
+                for h in hashes:
+                    if h not in present and h not in out["absent"]:
+                        out["absent"].append(h)
+                if not target:
+                    continue
+            ok, msg = self._delete_in(inst, target, bool(delete_files))
+            if ok:
+                out["deleted"].extend(target)
+                out["ok"] = True
+            elif msg:
+                out["errors"].append(f"下载器「{n}」：{msg}")
+        out["deleted"] = list(dict.fromkeys(out["deleted"]))
+        if out["deleted"] or out["absent"]:
+            out["ok"] = True
+        if out["ok"]:
+            n_del = len(out["deleted"])
+            n_gone = len(out["absent"])
+            bits = []
+            if n_del:
+                bits.append(f"已删除 {n_del} 个任务" + ("（含视频文件）" if delete_files else ""))
+            if n_gone:
+                bits.append(f"{n_gone} 个任务已不在下载器")
+            out["message"] = " · ".join(bits)
+        else:
+            out["message"] = "；".join(out["errors"])[:300] or "删除失败"
+        return out
+
+    def _delete_in(self, inst, ids: list[str], delete_files: bool) -> tuple[bool, str]:
+        """在单个下载器实例里调 ``delete_torrents``（qB / TR 均支持）。
+
+        v3 的签名是 ``delete_torrents(delete_file=..., ids=...)``，个别老客户端
+        只认位置参数，这里两种都试；返回值可能是 bool，也可能是 (bool, msg)。
+        """
+        fn = getattr(inst, "delete_torrents", None)
+        if not callable(fn):
+            return False, "下载器不支持删除种子"
+        arg = ids[0] if len(ids) == 1 else list(ids)
+        calls = (
+            lambda: fn(delete_file=delete_files, ids=arg),
+            lambda: fn(delete_files, arg),
+        )
+        last = ""
+        for call in calls:
+            try:
+                ret = self._run_with_timeout(call, 12.0, "删除下载器任务")
+            except TypeError as exc:
+                last = f"传参不兼容：{type(exc).__name__}: {exc}"
+                continue
+            except Exception as exc:  # noqa: BLE001 - 网络/接口失败交给下轮重试
+                return False, f"{type(exc).__name__}: {exc}"
+            err = ""
+            if isinstance(ret, tuple) and len(ret) == 2:
+                ret, err = ret
+            if err:
+                return False, str(err)
+            if ret is False:
+                return False, "下载器返回删除失败"
+            return True, ""
+        return False, last or "删除调用失败"
+
     # ---------------------------------------------------------------- 异步桥
     def _run_with_timeout(self, func, timeout: float, label: str):
         """跑一个可能永不返回的同步调用，超时抛 TimeoutError。
