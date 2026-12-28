@@ -5222,6 +5222,34 @@ class PtSubscriber(_PluginBase):
                             else:
                                 per_dl[name]["row_type"] = type(r0).__name__
                                 per_dl[name]["row_attrs"] = sorted([a for a in dir(r0) if not a.startswith("_")])[:25]
+                            # 逐 helper 测第一个 row，找抛异常的
+                            helper_tests = {}
+                            for hname, fn in [
+                                ("_task_row_hash", self.bridge._task_row_hash),
+                                ("_task_row_state", self.bridge._task_row_state),
+                                ("_task_row_value_name", lambda r: self.bridge._task_row_value(r, ("name","title","torrent_name","name_string","display_name"))),
+                                ("_task_row_value_save", lambda r: self.bridge._task_row_value(r, ("save_path","content_path","download_path","path"))),
+                                ("_task_row_value_cat", lambda r: self.bridge._task_row_value(r, ("category","labels","tags"))),
+                                ("_task_peer_count", lambda r: self.bridge._task_peer_count(r, ("num_complete","seeders","seed_count"), ("num_seeds",))),
+                                ("_task_row_completed_at", self.bridge._task_row_completed_at),
+                            ]:
+                                try:
+                                    v = fn(r0)
+                                    helper_tests[hname] = {"ok": True, "val": str(v)[:30]}
+                                except Exception as exc:
+                                    helper_tests[hname] = {"ok": False, "err": f"{type(exc).__name__}: {str(exc)[:120]}"}
+                            per_dl[name]["helper_tests"] = helper_tests
+                            # 完整跑一遍 _task_full_rows_of，抓异常
+                            try:
+                                full = self.bridge._task_full_rows_of(inst)
+                                per_dl[name]["task_full_rows_of"] = (None if full is None else len(full))
+                            except Exception as exc:
+                                per_dl[name]["task_full_rows_of_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                            try:
+                                states = self.bridge._task_states_of(inst)
+                                per_dl[name]["task_states_of"] = (None if states is None else len(states))
+                            except Exception as exc:
+                                per_dl[name]["task_states_of_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
                     except Exception as exc:
                         per_dl[name] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
                 except Exception as exc:
