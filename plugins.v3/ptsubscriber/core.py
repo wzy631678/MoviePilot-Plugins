@@ -414,6 +414,11 @@ class Store:
         # v1.10.122：下载满 N 小时自动删除种子和视频文件（默认关 / 48 小时）
         data["auto_delete"] = bool(data.get("auto_delete"))
         data["auto_delete_hours"] = normalize_auto_delete_hours(data.get("auto_delete_hours"))
+        # v1.10.151：关注下载器（下载中 / 待入库 只看这些；自动刮削入库也只针对这些）
+        raw_w = data.get("watch_downloaders") or []
+        if isinstance(raw_w, str):
+            raw_w = [raw_w]
+        data["watch_downloaders"] = [str(x).strip() for x in raw_w if str(x or "").strip()]
         return data
 
     def save_defaults(self, payload: dict) -> dict:
@@ -445,11 +450,23 @@ class Store:
         else:
             hours = normalize_auto_delete_hours(old.get("auto_delete_hours"))
         hours = max(1, min(AUTO_DELETE_MAX_HOURS, hours))
+        # v1.10.151：关注下载器。旧前端不传就沿用已存的（别把用户选的冲掉）
+        if "watch_downloaders" in payload:
+            raw_w = payload.get("watch_downloaders") or []
+            if isinstance(raw_w, str):
+                raw_w = [raw_w]
+            watch = [str(x).strip() for x in raw_w if str(x or "").strip()]
+        else:
+            raw_w = old.get("watch_downloaders") or []
+            if isinstance(raw_w, str):
+                raw_w = [raw_w]
+            watch = [str(x).strip() for x in raw_w if str(x or "").strip()]
         data = {"site_ids": list(dict.fromkeys(site_ids)),
                 "fav_site_ids": list(dict.fromkeys(fav_site_ids)),
                 "rules": rules,
                 "auto_delete": auto_delete,
                 "auto_delete_hours": hours,
+                "watch_downloaders": list(dict.fromkeys(watch)),
                 "updated_at": _now()}
         self.backend.save("defaults", data)
         return data

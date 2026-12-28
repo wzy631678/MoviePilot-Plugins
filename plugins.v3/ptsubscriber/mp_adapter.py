@@ -322,6 +322,7 @@ class MPBridge:
         if not wanted:
             wanted = list(configs.keys())
         out: dict = {}
+        insts: dict = {}
         for name in wanted:
             if name not in configs:
                 out[name] = None
@@ -332,7 +333,34 @@ class MPBridge:
                 inst = getattr(service, "instance", None) if service else None
             except Exception as exc:  # noqa: BLE001 - 实例取不到按查不了算
                 self._log("debug", f"读取下载器「{name}」失败：{type(exc).__name__}: {exc}")
-            out[name] = fn(inst) if inst is not None else None
+            if inst is None:
+                out[name] = None
+            else:
+                insts[name] = inst
+        if not insts:
+            return out
+        # v1.10.150：各下载器并行查询。以前串行查：一个下载器连不上就要等到 8 秒超时，
+        # 3 个下载器里坏 2 个就把打开插件页拖到 16~24 秒（用户反馈 20 秒才出水）。
+        # 并行后总耗时只取决于最慢的那一个（上限仍是单次 8 秒超时），互不叠加。
+        results: dict = {}
+
+        def _query(_name: str, _inst) -> None:
+            try:
+                results[_name] = fn(_inst)
+            except Exception:  # noqa: BLE001 - 单个下载器查询失败不能影响其它
+                results[_name] = None
+
+        threads: list[threading.Thread] = []
+        for name, inst in insts.items():
+            t = threading.Thread(target=_query, args=(name, inst), daemon=True,
+                                 name=f"dl-query-{name}")
+            t.start()
+            threads.append(t)
+        # fn 内部已有 8 秒兜底超时；这里再多等一点防止极端卡死
+        for t in threads:
+            t.join(timeout=12.0)
+        for name in insts:
+            out[name] = results.get(name)
         return out
 
     @staticmethod

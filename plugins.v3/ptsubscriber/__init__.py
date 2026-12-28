@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.149"
+    plugin_version = "1.10.151"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -2517,6 +2517,8 @@ class PtSubscriber(_PluginBase):
         # 台账还没确认入库 = 整理记录说成功但实际没入库，提醒用户确认后强制重建一次）
         skip_fix = ("mismatch", "failed", "wrong", "retrying")
         cands: list[tuple[dict, dict, int, str, str]] = []
+        # v1.10.151：固定设置里的「关注下载器」优先于插件设置（只刮削关注下载器）
+        watch_dls = self._watch_downloaders()
         for hit in hits:
             if not isinstance(hit, dict):
                 continue
@@ -2533,9 +2535,9 @@ class PtSubscriber(_PluginBase):
             sub = subs.get(str(hit.get("sub_id") or "")) or {}
             # v1.10.146：只自动刮削用户勾选「启用自动入库」的下载器；
             # 保种用 / 路径不同的下载器（如只做种）不自动刮削。下载器名取不到时保守放行。
-            if self._ingest_downloaders:
+            if watch_dls:
                 _dn = str(hit.get("downloader") or sub.get("downloader_id") or "").strip()
-                if _dn and _dn not in self._ingest_downloaders:
+                if _dn and _dn not in watch_dls:
                     continue
             try:
                 tid = int(hit.get("tmdb_id") or sub.get("tmdb_id") or 0)
@@ -2679,11 +2681,13 @@ class PtSubscriber(_PluginBase):
         # 本轮下载器里还能看到的 hash 集合（跨下载器并集）
         live_hashes: set[str] = set()
         ask_cands: list[tuple[dict, dict]] = []
+        watch_dls = self._watch_downloaders()
         for dn, tasks in full.items():
             if not isinstance(tasks, dict):
                 continue
             # v1.10.146：只追踪用户勾选「启用自动入库」的下载器；保种用下载器不刮削。
-            if self._ingest_downloaders and dn not in self._ingest_downloaders:
+            # v1.10.151：固定设置里的「关注下载器」优先。
+            if watch_dls and dn not in watch_dls:
                 continue
             for h, row in tasks.items():
                 hh = str(h or "").strip().lower()
@@ -5006,58 +5010,82 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
-    def api_logs(self) -> dict:
-        # 打开「运行记录 / 已下载资源 / 下载中」时顺手做两件事：
-        # 1) 问下载器当前任务的实时状态（下载中 / 已下完 / 已不在）；
-        # 2) 对一次账：只留下媒体库里真存着的集，下载器删了 / 没入库的旧记录自动清掉。
-        # v1.10.131：只查**一次**下载器（task_full_rows 全量详情），「待入库 / 下载中」
-        # 全部从这一份已读好的数据派生（_states_from_full），已下完的种子不再重复挂载。
+    def api_logs(self, live: int = 1) -> dict:
+        # v1.10.150：给打开页面加了「快速路径」live=0。
+        # 原先首屏 loading 要等 logs 里问下载器当前任务（每个下载器最多等 8 秒超时，
+        # 且串行查 + 对账时还可能再查一遍）；某个下载器连不上时打开页面要等 20 秒才出水。
+        # live=0 只读本地台账/日志（毫秒级），下载器实时状态复用最近一次查询缓存；
+        # 前端首屏画完后再单独发 live=1 请求补「下载中」的实时进度，不卡首屏。
+        try:
+            live_on = bool(int(live))
+        except (TypeError, ValueError):
+            live_on = str(live if live is not None else "").strip().lower() not in (
+                "", "0", "false", "no", "off")
         states: Optional[dict] = None
         full: Optional[dict] = None
-        if callable(getattr(self.bridge, "task_full_rows", None)):
-            try:
-                full = self._task_full_map()
-            except Exception as exc:  # noqa: BLE001 - 状态拿不到不能影响日志加载
-                logger.debug(f"[{self.plugin_name}] 下载器任务详情读取跳过：{type(exc).__name__}: {exc}")
-                full = {}
-            if full:
-                states = self._states_from_full(full)
-            else:
-                states = None   # 回退到 hash 探测 / 全部按未知处理
-        try:
-            self._reconcile_hits(states=states)
-        except Exception as exc:  # noqa: BLE001 - 对账失败不能影响日志加载
-            logger.debug(f"[{self.plugin_name}] 已下载记录自动清理跳过：{type(exc).__name__}: {exc}")
-        # v1.10.134：打开页面顺手追踪一遍自添种子（复用刚查的下载器全量），
-        # 让 _selfadd_pending 及时填充——否则「手动刮削入库」对这 90 条自添找不到记录。
-        try:
-            self._scan_selfadd_tasks(full=full)
-        except Exception as exc:  # noqa: BLE001 - 自添追踪失败不能影响日志加载
-            logger.debug(f"[{self.plugin_name}] 自添追踪跳过：{type(exc).__name__}: {exc}")
-        hits = self.store.hits()
-        try:
-            downloading = self._downloading_rows(hits, states or {})
-            # 自添种子（不在插件台账、用户直接往下载器加的）也列进来，按来源分类；
-            # 复用同一份 full（不再单独查一次下载器）
-            try:
-                downloading += self._selfadd_download_rows(states, full)
-            except Exception as exc:  # noqa: BLE001 - 自添列表算不出不能影响下载中加载
-                logger.debug(f"[{self.plugin_name}] 自添下载列表计算跳过：{type(exc).__name__}: {exc}")
-            # 下载器里已经下完、只等刮削整理的：立刻再对一次账，入库确认了就本轮
-            # 直接从「下载中」挪进「已下载资源」（不等 5 分钟节流）
-            if any(r.get("live_state") == "ready" for r in downloading):
-                self._reconcile_hits(force=True, states=states)
-                hits = self.store.hits()
-                downloading = self._downloading_rows(hits, states or {})
+        if live_on:
+            # 1) 问下载器当前任务的实时状态（下载中 / 已下完 / 已不在）；
+            # 2) 对一次账：只留下媒体库里真存着的集，下载器删了 / 没入库的旧记录自动清掉。
+            # v1.10.131：只查**一次**下载器（task_full_rows 全量详情），「待入库 / 下载中」
+            # 全部从这一份已读好的数据派生（_states_from_full），已下完的种子不再重复挂载。
+            if callable(getattr(self.bridge, "task_full_rows", None)):
                 try:
-                    downloading += self._selfadd_download_rows(states, full)
-                except Exception as exc:  # noqa: BLE001 - 同上
-                    logger.debug(f"[{self.plugin_name}] 自添下载列表重算跳过：{type(exc).__name__}: {exc}")
+                    full = self._task_full_map()
+                except Exception as exc:  # noqa: BLE001 - 状态拿不到不能影响日志加载
+                    logger.debug(f"[{self.plugin_name}] 下载器任务详情读取跳过：{type(exc).__name__}: {exc}")
+                    full = {}
+                # 给 live=0 快速路径留一份最近结果（30 秒内复用，过期宁可先不显示）
+                self._live_full_cache = (time.time(), full) if isinstance(full, dict) and full else (time.time(), None)
+                if full:
+                    states = self._states_from_full(full)
+                else:
+                    states = None   # 回退到 hash 探测 / 全部按未知处理
+            try:
+                self._reconcile_hits(states=states)
+            except Exception as exc:  # noqa: BLE001 - 对账失败不能影响日志加载
+                logger.debug(f"[{self.plugin_name}] 已下载记录自动清理跳过：{type(exc).__name__}: {exc}")
+            # v1.10.134：打开页面顺手追踪一遍自添种子（复用刚查的下载器全量），
+            # 让 _selfadd_pending 及时填充——否则「手动刮削入库」对这 90 条自添找不到记录。
+            try:
+                self._scan_selfadd_tasks(full=full)
+            except Exception as exc:  # noqa: BLE001 - 自添追踪失败不能影响日志加载
+                logger.debug(f"[{self.plugin_name}] 自添追踪跳过：{type(exc).__name__}: {exc}")
+        else:
+            # 快速路径：只用最近 30 秒内的下载器查询缓存算「下载中」，绝不碰下载器
+            cache = getattr(self, "_live_full_cache", None)
+            if cache:
+                ts, cached_full = cache
+                if cached_full and (time.time() - ts) < 30:
+                    full = cached_full
+                    states = self._states_from_full(full)
+        hits = self.store.hits()
+        downloading: list[dict] = []
+        try:
+            if live_on or states is not None:
+                downloading = self._downloading_rows(hits, states or {})
+                # 自添种子（不在插件台账、用户直接往下载器加的）也列进来，按来源分类；
+                # 复用同一份 full（不再单独查一次下载器）；快速路径没缓存 full 就不算自添
+                if full is not None:
+                    try:
+                        downloading += self._selfadd_download_rows(states, full)
+                    except Exception as exc:  # noqa: BLE001 - 自添列表算不出不能影响下载中加载
+                        logger.debug(f"[{self.plugin_name}] 自添下载列表计算跳过：{type(exc).__name__}: {exc}")
+                # 下载器里已经下完、只等刮削整理的：立刻再对一次账，入库确认了就本轮
+                # 直接从「下载中」挪进「已下载资源」（不等 5 分钟节流）
+                if live_on and any(r.get("live_state") == "ready" for r in downloading):
+                    self._reconcile_hits(force=True, states=states)
+                    hits = self.store.hits()
+                    downloading = self._downloading_rows(hits, states or {})
+                    if full is not None:
+                        try:
+                            downloading += self._selfadd_download_rows(states, full)
+                        except Exception as exc:  # noqa: BLE001 - 同上
+                            logger.debug(f"[{self.plugin_name}] 自添下载列表重算跳过：{type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001 - 下载中列表算不出不能影响日志加载
             logger.debug(f"[{self.plugin_name}] 下载中列表计算跳过：{type(exc).__name__}: {exc}")
             downloading = []
         return {"ok": True, "logs": self.store.logs(), "hits": hits,
-                "downloading": downloading,
+                "downloading": downloading, "live": live_on,
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
     def api_ingest_now(self, payload: dict = Body(default={})) -> dict:
@@ -6098,10 +6126,12 @@ class PtSubscriber(_PluginBase):
             data = self.store.save_defaults(payload or {})
             auto_text = (f" · 下载满 {data.get('auto_delete_hours')} 小时自动删除：开"
                          if data.get("auto_delete") else " · 下载超时自动删除：关")
+            watch = data.get("watch_downloaders") or []
+            watch_text = (" · 关注下载器：" + "、".join(watch)) if watch else " · 关注下载器：不限"
             return {"ok": True, "defaults": data,
                     "message": f"已保存常用站点 {len(data.get('fav_site_ids') or [])} 个"
                                f" · 默认自带 {len(data.get('site_ids') or [])} 个"
-                               + auto_text}
+                               + auto_text + watch_text}
         except Exception as exc:
             return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
@@ -7614,6 +7644,23 @@ class PtSubscriber(_PluginBase):
         # 部署日 00:00:00 之后完成的才算「新数据」；之前的下完老数据不显示
         return at >= cutoff
 
+    def _watch_downloaders(self) -> set[str]:
+        """「关注下载器」生效集合（v1.10.151）。
+
+        「固定设置」里勾的优先——下载中 / 待入库只显示这些下载器里的种子，自动
+        刮削入库也只针对它们；没勾时回退到插件设置「启用自动入库的下载器」；
+        两处都没勾 = 所有下载器（老行为）。
+        """
+        raw: object = []
+        try:
+            raw = (self.store.defaults() or {}).get("watch_downloaders") or []
+        except Exception:  # noqa: BLE001 - 读不到固定设置就按插件设置来
+            raw = []
+        if isinstance(raw, str):
+            raw = [raw]
+        picked = {str(x).strip() for x in raw if str(x or "").strip()}
+        return picked or set(self._ingest_downloaders)
+
     def _downloading_rows(self, hits: list, states: Optional[dict]) -> list[dict]:
         """「下载中」栏数据：已提交未入库的记录 + 下载器实时状态。
 
@@ -7628,6 +7675,8 @@ class PtSubscriber(_PluginBase):
         还在下的（stage=downloading）不受影响，始终显示。
         """
         out: list[dict] = []
+        watch = self._watch_downloaders()
+        subs_idx: Optional[dict] = None
         for hit in hits or []:
             if not isinstance(hit, dict):
                 continue
@@ -7635,6 +7684,20 @@ class PtSubscriber(_PluginBase):
                 continue
             if self._hit_is_landed(hit):
                 continue
+            # v1.10.151：下载中 / 待入库只关注勾选的下载器（固定设置·关注下载器）
+            if watch:
+                dn = str(hit.get("downloader") or "").strip()
+                if not dn:
+                    if subs_idx is None:
+                        try:
+                            subs_idx = {str(s.get("id") or ""): s for s in self.store.subs()
+                                        if isinstance(s, dict)}
+                        except Exception:  # noqa: BLE001 - 拿不到订阅就当没记下载器
+                            subs_idx = {}
+                    dn = str((subs_idx.get(str(hit.get("sub_id") or "")) or {})
+                             .get("downloader_id") or "").strip()
+                if dn and dn not in watch:
+                    continue
             live = self._hit_live_state(hit, states or {})
             if live["state"] == "gone":
                 continue
@@ -7687,11 +7750,13 @@ class PtSubscriber(_PluginBase):
         except Exception:  # noqa: BLE001 - 时间算不出不拦（保守全显示）
             now_dt = None
         out: list[dict] = []
+        watch_dls = self._watch_downloaders()
         for dn, tasks in full.items():
             if not isinstance(tasks, dict):
                 continue
             # v1.10.146：未勾选「启用自动入库」的下载器（保种用）不显示在下载中/待入库。
-            if self._ingest_downloaders and dn not in self._ingest_downloaders:
+            # v1.10.151：固定设置里的「关注下载器」优先。
+            if watch_dls and dn not in watch_dls:
                 continue
             for h, row in tasks.items():
                 hh = str(h or "").strip().lower()

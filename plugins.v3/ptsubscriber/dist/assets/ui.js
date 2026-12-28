@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.64';
+const UI_VERSION = '1.5.66';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1318,8 +1318,11 @@ export function mountUI(root, api, opts) {
       if (searchOnly) {
         state.options = await call('GET', 'options');
       } else {
+        // v1.10.150：首屏用 logs?live=0 只读本地台账（毫秒级），不等下载器实时查询。
+        // 下载器连不上时实时查询一次要等 8 秒超时，以前首屏要 20 秒才出水。
+        // 首屏画完后再后台补一次带实时进度的 logs，拿到「下载中」进度再静默重画。
         const [options, subs, logs] = await Promise.all([
-          call('GET', 'options'), call('GET', 'subs'), call('GET', 'logs'),
+          call('GET', 'options'), call('GET', 'subs'), call('GET', 'logs?live=0'),
         ]);
         state.options = options;
         state.subs = subs.items || [];
@@ -1329,6 +1332,8 @@ export function mountUI(root, api, opts) {
         state.logDays = Number(logs.log_days) || 3;
       }
       renderAll();
+      // 首屏已出水，下载器实时状态放后台补（不挡渲染，也不会让首屏转圈）
+      if (!searchOnly) setTimeout(() => { refreshLogsQuiet(true); }, 0);
     } catch (err) {
       homePanel().innerHTML = '';
       banner(homePanel(), '加载失败：' + (err && err.message ? err.message : String(err)), 'bad');
@@ -1354,7 +1359,7 @@ export function mountUI(root, api, opts) {
     // renderLogs()，会去写 undefined.innerHTML —— 下载明明成功了，前端却弹「执行失败」。
     const [subs, logs] = await Promise.all([
       call('GET', 'subs'),
-      wallOnly ? Promise.resolve(null) : call('GET', 'logs'),
+      wallOnly ? Promise.resolve(null) : call('GET', 'logs?live=0'),
     ]);
     state.subs = subs.items || [];
     if (logs) {
@@ -1365,6 +1370,8 @@ export function mountUI(root, api, opts) {
     }
     renderSubs();
     if (!wallOnly) { renderLogs(); renderDefs(); }
+    // 同样后台补实时下载状态，不阻塞操作后的界面更新
+    if (!wallOnly) setTimeout(() => { refreshLogsQuiet(true); }, 0);
   }
 
   // 后台自动刷新：下载完 → 做种 → 转移 → 媒体库同步，插件里一直在变，
@@ -4330,6 +4337,27 @@ export function mountUI(root, api, opts) {
     card.append(defRuleH);
     const defRuleCtl = ruleControls(state.options.rule_options || {}, def.rules || {}, null);
     card.append(defRuleCtl.node);
+    // v1.10.151：关注下载器——下载中 / 待入库 只看勾选的下载器，自动刮削入库也只针对它
+    const defWatchH = el('div', 'pts-sec-h');
+    defWatchH.style.marginTop = '18px';
+    defWatchH.append(el('h4', '', '关注下载器'));
+    card.append(defWatchH);
+    card.append(el('div', 'pts-sec-desc',
+      '勾哪个下载器就只关注哪个：「下载中」「待入库」只显示这个下载器里的种子，自动刮削入库也只针对它（不是所有下载器都关注，也不是所有下完的都刮削推送）。一个都不勾 = 不限制（关注所有下载器）。'));
+    const defDls = state.options.downloaders || [];
+    const defWatchSet = new Set((def.watch_downloaders || []).map(String));
+    const defWatchToggles = [];
+    const defWatchRow = el('div', 'pts-bar');
+    defWatchRow.style.flexWrap = 'wrap';
+    defWatchRow.style.gap = '14px';
+    if (!defDls.length) defWatchRow.append(el('span', 'pts-muted', '没读到下载器（检查 MP 下载器设置）'));
+    defDls.forEach((d) => {
+      const dn = String(d.name || d.id || '');
+      const tg = toggle(`${dn}${d.type ? '（' + d.type + '）' : ''}`, defWatchSet.has(dn), null);
+      defWatchToggles.push({ name: dn, tg });
+      defWatchRow.append(tg.node);
+    });
+    card.append(defWatchRow);
     // v1.10.122：下载满 N 小时自动删除种子任务和视频文件（全局开关，默认关闭 / 默认 48 小时）
     const defAutoH = el('div', 'pts-sec-h');
     defAutoH.style.marginTop = '18px';
@@ -4368,9 +4396,11 @@ export function mountUI(root, api, opts) {
           rules: effectiveRules(defRuleCtl.collect()),
           auto_delete: defAutoToggle.get(),
           auto_delete_hours: Math.round(rawHours),
+          watch_downloaders: defWatchToggles.filter((x) => x.tg.get()).map((x) => x.name),
         });
         defStatus.textContent = r.ok ? (r.message || '已保存') : (r.message || '保存失败');
         if (r.ok && r.defaults && state.options) state.options.defaults = r.defaults;
+        if (r.ok) refreshLogsQuiet(true);
       } catch (e) {
         defStatus.textContent = String(e && e.message ? e.message : e);
       } finally { btnDef.disabled = false; }
