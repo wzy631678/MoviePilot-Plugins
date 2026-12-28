@@ -348,10 +348,16 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
             # v1.10.140：下载历史 media_id 也没回写时，用路径里 MP 硬链刮削
             # 内嵌的 [tmdbid=NNN] 兜底补身份（实机：incomplete 目录名里已带
             # [tmdbid=1542261]，但台账/下载历史都还是 0，导致「手动入库也认不出」）
+            # v1.10.141：候选路径扩大到下载历史 path——实机里带 tmdbid 的是
+            # MP 刮削后的下载历史路径（英文种子名原始 save_path 里没有），
+            # 只试 src/path 读不到，必须连 dl.path 一起试。
             if not tmdb_id:
-                tid_from_path = _tmdbid_from_path(src or path)
-                if tid_from_path:
-                    tmdb_id = out["tmdb_id"] = tid_from_path
+                for cand in (getattr(dl, "path", "") if dl is not None else "",
+                             src or path, path):
+                    tid_from_path = _tmdbid_from_path(cand)
+                    if tid_from_path:
+                        tmdb_id = out["tmdb_id"] = tid_from_path
+                        break
             rows = _pick_rows(db, M.TransferHistory,
                               download_hash=download_hash, src=src, hint=hint)
             row = rows[0] if rows else None
@@ -367,6 +373,13 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
                 # 把 posix 路径改写成反斜杠，宿主里是 Linux 但校验要一致
                 src = row_src.rsplit("/", 1)[0] or "/"
             out["src"] = src
+            # v1.10.141：整理记录的目标路径（dest，MP 刮削后 rename 成
+            # 「中文名 (年份) [tmdbid=NNN]」）才是带内嵌编号的最可靠来源，
+            # src（下载器原始英文种子名路径）里没有。row 查到后再补一次。
+            if not tmdb_id:
+                tid_from_dest = _tmdbid_from_path(_norm(getattr(row, "dest", "")))
+                if tid_from_dest:
+                    tmdb_id = out["tmdb_id"] = tid_from_dest
     except Exception as exc:  # noqa: BLE001 - 读不到就当作不知道，不能影响订阅
         logger.debug(f"[PtSubscriber] 整理结果回读失败：{type(exc).__name__}: {exc}")
         return out
