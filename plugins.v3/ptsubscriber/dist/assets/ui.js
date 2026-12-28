@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.69';
+const UI_VERSION = '1.5.70';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1179,7 +1179,7 @@ export function mountUI(root, api, opts) {
         ? '下载中 · 待入库 · 已下载资源，不用先点进插件页再切 tab'
         : (wallOnly
           ? '任务墙 · 按 TMDB 推荐更新时间到指定站点搜资源'
-          : '按 TMDB 推荐更新时间到指定站点搜资源，也可自己定每天/每周几点')));
+          : '按 TMDB 推荐更新时间到指定站点搜资源，也可自己定每天/每周几点'))));
   // 版本角标：界面长得不对时先看这里，确认浏览器是不是还在用旧缓存
   const verTag = el('span', 'pts-ver', 'v' + UI_VERSION);
   verTag.title = '界面版本；如果不是最新版，按 Ctrl+F5 强制刷新';

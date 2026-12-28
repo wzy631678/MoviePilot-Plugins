@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.154"
+    plugin_version = "1.10.155"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -3884,15 +3884,15 @@ class PtSubscriber(_PluginBase):
         if len(pending) == 1:
             e = pending[0]
             kind_cn = "电影" if str(e["kind"]) == "movie" else "剧集"
-            text = (f"《{e['name']}》({kind_cn})已下载完成，是否刮削入库？\n"
-                    f"回「确认入库」或直接回「是」「确认」「好的」「确定」我就按订阅的 TMDB 身份"
+            text = (f"1. 《{e['name']}》({kind_cn})已下载完成，是否刮削入库？\n"
+                    f"回「1」或「确认入库」（回「是」「确认」「好的」「确定」也行）我就按订阅的 TMDB 身份"
                     f"刮削入库（入库目录用 MoviePilot 设置里的目录）；\n不回复或回「否」就不动它。")
         else:
             lines = [f"有 {len(pending)} 部下载完成待刮削入库："]
             for i, e in enumerate(pending, 1):
                 kind_cn = "电影" if str(e["kind"]) == "movie" else "剧集"
                 lines.append(f"{i}. 《{e['name']}》({kind_cn})")
-            lines.append("回「1 确认」/「1 是」挑第 1 条入库（数字换别的）；"
+            lines.append("回「1」挑第 1 条入库（数字换别的），一次入多条回「1 3」；"
                          "或「确认入库 片名」；\n"
                          "要一次全入库就回「全部整理」，直接回「是」「确认」「好的」「确定」也一样；"
                          "入库目录用 MoviePilot 设置里的目录，不回复就不动它。")
@@ -4012,6 +4012,11 @@ class PtSubscriber(_PluginBase):
         - 多条 → 裸确认全部触发；``确认入库 片名`` 按片名匹配触发。
         """
         body = str(raw or "").strip()
+        # v1.10.155：支持直接回序号：1 / 2 / 1 3（或 1、3 / 1,3），对应编号挑条目
+        idxs = self._ingest_pick_indices(body)
+        if idxs:
+            return (self._ingest_confirm_pick(idxs[0]) if len(idxs) == 1
+                    else self._ingest_confirm_pick_many(idxs))
         ack = self._ingest_ack_rest(body)
         if ack is not None:
             needle = ack
@@ -4031,7 +4036,7 @@ class PtSubscriber(_PluginBase):
             return self._ingest_confirm_all()
         entries = self._ingest_confirm_entries(needle)
         if not entries:
-            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「确认入库」或「是」「确认」「好的」「确定」即可。"
+            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「1」或「确认入库」即可。"
         if len(entries) > 1 and not needle:
             # v1.10.154：多条挂起时裸确认（是 / 确认 / 好的 / 确定 / 确认入库）直接全部入库
             return self._ingest_confirm_all()
@@ -4044,17 +4049,9 @@ class PtSubscriber(_PluginBase):
             return f"已确认《{name}》刮削入库，跑完自动进媒体库；稍等片刻。"
         return f"《{name}》刮削入库没发起成功：{msg}。可以在插件页「下载中」手动再点一次。"
 
-    def _ingest_confirm_all(self) -> Optional[str]:
-        """「全部整理 / 全部确认」：把当前待确认的刮削入库**一次全部触发**。
-
-        多条确认时不用一条一条回「1 确认」「2 确认」；逐条复用
-        ``_do_ingest_confirmed``（订阅/收资源走台账身份，自添走解析出的 TMDB 身份），
-        汇总成功 / 失败条数回给用户。
-        """
-        entries = self._ingest_confirm_entries()
-        if not entries:
-            return ("当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，"
-                    "回「确认入库」即可。")
+    def _ingest_confirm_batch(self, entries) -> str:
+        """逐条触发一批待确认条目（订阅/收资源走台账身份，自添走解析出的 TMDB 身份），
+        汇总成功 / 失败条数回给用户。"""
         ok_names: list[str] = []
         fails: list[str] = []
         for e in list(entries):
@@ -4062,12 +4059,12 @@ class PtSubscriber(_PluginBase):
             try:
                 ok, msg = self._do_ingest_confirmed(e)
             except Exception as exc:  # noqa: BLE001 - 单条失败不拖累其它
-                logger.warning(f"[{self.plugin_name}] 全部整理单条失败："
+                logger.warning(f"[{self.plugin_name}] 批量确认单条失败："
                                f"{type(exc).__name__}: {exc}")
                 ok, msg = False, f"{type(exc).__name__}: {str(exc)[:80]}"
             if ok:
                 ok_names.append(name)
-                logger.info(f"[{self.plugin_name}] 全部整理：《{name}》已触发刮削入库")
+                logger.info(f"[{self.plugin_name}] 批量确认：《{name}》已触发刮削入库")
             else:
                 fails.append(f"《{name}》：{str(msg or '')[:60]}")
         total = len(entries)
@@ -4079,13 +4076,39 @@ class PtSubscriber(_PluginBase):
         head = f"已确认 {len(ok_names)}/{total} 条刮削入库；{len(fails)} 条没发起成功："
         return head + "；".join(fails[:5]) + ("…" if len(fails) > 5 else "")
 
+    def _ingest_confirm_all(self) -> Optional[str]:
+        """「全部整理 / 全部确认」：把当前待确认的刮削入库**一次全部触发**。
+
+        多条确认时不用一条一条回「1」「2」；全部交给 ``_ingest_confirm_batch``。
+        """
+        entries = self._ingest_confirm_entries()
+        if not entries:
+            return ("当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，"
+                    "回「1」或「确认入库」即可。")
+        return self._ingest_confirm_batch(entries)
+
+    def _ingest_confirm_pick_many(self, indices) -> Optional[str]:
+        """v1.10.155：一次按序号挑多条（如「1 3」/「1、3」/「1,3」）确认入库。"""
+        entries = self._ingest_confirm_entries()
+        if not entries:
+            return ("当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，"
+                    "回「1」或「确认入库」即可。")
+        total = len(entries)
+        picked = []
+        for i in indices:
+            if i < 1 or i > total:
+                return f"只有 {total} 条待确认刮削入库，回 1~{total} 挑第几条（如「1」或「1 3」）。"
+            if entries[i - 1] not in picked:
+                picked.append(entries[i - 1])
+        return self._ingest_confirm_batch(picked)
+
     def _ingest_confirm_pick(self, idx: int) -> Optional[str]:
         """按序号挑第 ``idx`` 条（1 起）刮削入库确认；越界 / 没有待确认返回提示。"""
         entries = self._ingest_confirm_entries()
         if not entries:
-            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「确认入库」即可。"
+            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「1」或「确认入库」即可。"
         if idx < 1 or idx > len(entries):
-            return f"只有 {len(entries)} 条待确认刮削入库，回 1~{len(entries)}（例如「1 确认」）。"
+            return f"只有 {len(entries)} 条待确认刮削入库，回 1~{len(entries)} 挑第几条（如「1」或「1 3」）。"
         entry = entries[idx - 1]
         ok, msg = self._do_ingest_confirmed(entry)
         name = str(entry.get("name") or "")
@@ -7335,13 +7358,15 @@ class PtSubscriber(_PluginBase):
         # 「1 确认 / 1是 / 1.入库 / 1入库」：多条待确认刮削入库时按序号挑第几条。
         # 带「确认/是/入库/刮削」动词必然无歧义；裸数字只有当前真有待确认刮削才接管
         # （否则留给订阅列表/序号选择）。
-        num_m = self._INGEST_PICK_RE.match(re.sub(r"\s+", "", raw))
-        if num_m:
-            has_verb = bool(num_m.group(2))
+        pick_idxs = self._ingest_pick_indices(raw)
+        if pick_idxs:
+            has_verb = bool(re.search(r"(?:确认|是|入库|刮削入库|刮削)\s*$",
+                                      raw.strip().strip("。.!！")))
             has_ingest = bool(self._ingest_confirm_entries())
             has_sublist = bool(self._pending_subs.get(key))
             if has_verb or (has_ingest and not has_sublist):
-                reply = self._ingest_confirm_pick(int(num_m.group(1)))
+                reply = (self._ingest_confirm_pick(pick_idxs[0]) if len(pick_idxs) == 1
+                         else self._ingest_confirm_pick_many(pick_idxs))
                 self._remote_post(channel, source, userid, reply, username=username)
                 return True
 
@@ -7417,6 +7442,22 @@ class PtSubscriber(_PluginBase):
     # 避免抢订阅列表/序号选择。
     _INGEST_PICK_RE = re.compile(
         r"^(?:第?\s*)?(\d{1,2})\s*[.、]?\s*条?\s*(确认|是|入库|刮削入库|刮削)?$")
+    # v1.10.155：支持直接回序号挑条目，也支持一次多个（「1 2」「1,3」「1、3」「1和3」）。
+    # 单个数字仍是原来的「1」「1 确认」「1.入库」「第2条」。
+    _INGEST_PICK_LIST_RE = re.compile(
+        r"^第?\s*(?P<nums>\d{1,2}(?:(?:\s*[,，、和及]\s*|\s+)\d{1,2})*)\s*条?"
+        r"\s*[.、]?\s*(?:确认|是|入库|刮削入库|刮削)?$")
+
+    @classmethod
+    def _ingest_pick_indices(cls, raw: str) -> Optional[list]:
+        """解析刮削入库确认的序号回复：不是序号返回 None；是则返回序号列表（1 起）。"""
+        s = str(raw or "").strip().strip("。.!！~～ ")
+        if not s:
+            return None
+        m = cls._INGEST_PICK_LIST_RE.match(s)
+        if not m:
+            return None
+        return [int(x) for x in re.findall(r"\d{1,2}", m.group("nums"))]
     # v1.10.152：多条刮削入库确认时一次全整理。认「全部整理 / 全部确认 / 全部入库 /
     # 全部刮削入库 / 确认全部 / 整理全部 / 所有确认」等；不认裸「全部」（以免抢搜索）。
     _INGEST_ALL_RE = re.compile(
