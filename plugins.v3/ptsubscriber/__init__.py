@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.144"
+    plugin_version = "1.10.145"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1368,6 +1368,7 @@ class PtSubscriber(_PluginBase):
             {"path": "/ingest/now", "endpoint": self.api_ingest_now, "methods": ["POST"], "summary": "手动刮削入库（兜底：按订阅 TMDB 身份立即触发整理）"},
             {"path": "/ingest/batch", "endpoint": self.api_ingest_batch, "methods": ["POST"], "summary": "待入库批量手动刮削入库（发确认消息，回「确认入库」按身份入库）"},
             {"path": "/probe", "endpoint": self.api_probe, "methods": ["GET"], "summary": "自检"},
+            {"path": "/debug", "endpoint": self.api_debug, "methods": ["GET"], "summary": "临时排障：下载器配置与任务"},
             {"path": "/meta/refresh", "endpoint": self.api_meta_refresh, "methods": ["POST"], "summary": "同步海报与总集数"},
             {"path": "/meta/search", "endpoint": self.api_meta_search, "methods": ["GET"], "summary": "按名字查 TMDB 候选"},
             {"path": "/meta/advance", "endpoint": self.api_meta_advance, "methods": ["GET"], "summary": "TMDB 下一集播出日期与媒体库已入库集数"},
@@ -5172,6 +5173,72 @@ class PtSubscriber(_PluginBase):
             out["qq_image"] = notify_image.status()
         except Exception as exc:  # noqa: BLE001
             out["qq_image"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        return out
+
+    def api_debug(self) -> dict:
+        """临时排障：导出下载器配置（host/path_mapping）与实时任务。"""
+        from app.sdk.services import DownloaderHelper
+        out: dict = {"ok": True}
+        try:
+            helper = DownloaderHelper()
+            configs = helper.get_configs() or {}
+            dlcfg = {}
+            for name, conf in configs.items():
+                cfg = conf.config if hasattr(conf, "config") else (conf.get("config") or {})
+                dlcfg[name] = {
+                    "type": str(getattr(conf, "type", "") or ""),
+                    "default": bool(getattr(conf, "default", False)),
+                    "host": str(cfg.get("host") or ""),
+                    "username": str(cfg.get("username") or ""),
+                    "save_path": str(cfg.get("save_path") or ""),
+                    "category": str(cfg.get("category") or ""),
+                    "path_mapping": cfg.get("path_mapping") or [],
+                }
+            out["downloader_configs"] = dlcfg
+        except Exception as exc:
+            out["downloader_config_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        # 逐下载器直接拿实例查任务，捕获真实异常
+        per_dl = {}
+        try:
+            helper = DownloaderHelper()
+            for name in (helper.get_configs() or {}).keys():
+                try:
+                    svc = helper.get_service(name=name)
+                    inst = getattr(svc, "instance", None) if svc else None
+                    if inst is None:
+                        per_dl[name] = {"error": "instance None"}
+                        continue
+                    try:
+                        raw = self.bridge._run_with_timeout(inst.get_torrents, 8.0, "查询下载器任务")
+                        if isinstance(raw, tuple) and len(raw) == 2:
+                            raw, err = raw
+                        rows = list(raw) if raw is not None else []
+                        per_dl[name] = {"rows": len(rows)}
+                        if rows:
+                            r0 = rows[0]
+                            if isinstance(r0, dict):
+                                per_dl[name]["keys"] = sorted(r0.keys())[:25]
+                                per_dl[name]["sample_hash"] = str(r0.get("hash") or r0.get("hashString") or "")[:20]
+                            else:
+                                per_dl[name]["row_type"] = type(r0).__name__
+                                per_dl[name]["row_attrs"] = sorted([a for a in dir(r0) if not a.startswith("_")])[:25]
+                    except Exception as exc:
+                        per_dl[name] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                except Exception as exc:
+                    per_dl[name] = {"get_service_error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        except Exception as exc:
+            out["per_dl_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        out["per_downloader"] = per_dl
+        try:
+            full = self._task_full_map()
+            out["task_full"] = {k: (None if v is None else len(v)) for k, v in (full or {}).items()}
+            out["task_full_sample"] = {}
+            for k, v in (full or {}).items():
+                if isinstance(v, dict):
+                    items = list(v.items())[:3]
+                    out["task_full_sample"][k] = [h for h, _ in items]
+        except Exception as exc:
+            out["task_full_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
         return out
 
     def api_meta_search(self, name: str = "", kind: str = "series") -> dict:
