@@ -574,11 +574,15 @@ class MPBridge:
 
     def _task_full_rows_of(self, inst) -> dict[str, dict] | None:
         """一个下载器实例当前任务 → ``{hash: {"done", "progress", "name", "save_path",
-        "category", "seeders", "leechers"}}``。
+        "category", "seeders", "leechers"}}``.
 
         比 :meth:`_task_states_of` 多带种子名 / 保存路径 / 分类 / 做种与下载人数，
         供「自添」识别（任务 hash 不在插件台账里、自己往下载器加的种子，用名字解析身份）
         与「下载中」实时展示做种 / 下载人数。读不到返回 ``None``（≠ 空列表）。
+
+        ``save_path`` 优先取 ``content_path``（qB 给的是种子**内容**路径，如
+        ``save_root/种子名/xxx.mkv``；``save_path`` 只是保存根目录）。用内容路径才能
+        让「自添刮削入库」定位到具体种子，而不是把整个保存根目录丢给整理链。
         """
         rows = self._task_rows_of(inst)
         if rows is None:
@@ -592,7 +596,7 @@ class MPBridge:
             name = self._task_row_value(
                 row, ("name", "title", "torrent_name", "name_string", "display_name"))
             save_path = self._task_row_value(
-                row, ("save_path", "content_path", "download_path", "path",
+                row, ("content_path", "save_path", "download_path", "path",
                       "download_dir", "directory", "dir"))
             category = self._task_row_value(row, ("category", "labels", "tags"))
             # 做种 / 下载人数：优先群内总数（qB num_complete / num_incomplete，
