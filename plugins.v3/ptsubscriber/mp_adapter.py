@@ -423,34 +423,79 @@ class MPBridge:
                     done = False
         return {"done": done, "progress": progress}
 
+    @staticmethod
+    def _ts_to_epoch(val) -> float | None:
+        """把下载器字段值转成 Unix 秒；支持数字时间戳 / datetime 对象 / 字符串。
+
+        Transmission 的 ``done_date`` / ``added_date`` 返回的是 **datetime 对象**
+        （不是 Unix 数字），qBittorrent 返回数字时间戳；统一转成 float 秒。
+        读不到 / 转不了返回 None。
+        """
+        if val is None:
+            return None
+        # datetime 对象（含 date）→ Unix 秒
+        dt_type = type(val)
+        if dt_type.__name__ in ("datetime", "date"):
+            try:
+                import calendar, datetime as _dt
+
+                if isinstance(val, _dt.datetime):
+                    return calendar.timegm(val.timetuple())
+                # date 对象 → 当天 00:00 UTC
+                return calendar.timegm(val.timetuple())
+            except Exception:  # noqa: BLE001
+                return None
+        # 数字（int/float/bool）→ 直接转
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            try:
+                n = float(val)
+                return n if n > 0 else None
+            except (TypeError, ValueError):
+                return None
+        # 字符串：可能是数字时间戳，也可能是 ISO 字符串
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            try:
+                n = float(s)
+                return n if n > 0 else None
+            except (TypeError, ValueError):
+                pass
+            try:
+                from datetime import datetime as _dt
+
+                # 兼容 "2026-06-23 16:30:01" / "2026-06-23T16:30:01"
+                norm = s.replace("T", " ").strip()
+                if len(norm) >= 19:
+                    norm = norm[:19]
+                dt = _dt.strptime(norm, "%Y-%m-%d %H:%M:%S")
+                import calendar
+                return float(calendar.timegm(dt.timetuple()))
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
     @classmethod
     def _task_row_completed_at(cls, row) -> float | None:
         """一条下载器任务的「完成时间」（Unix 秒，浮点）；读不到返回 None。
 
         qBittorrent 的 ``completed_on`` / ``completion_time``、Transmission 的
-        ``done_date`` / ``doneDate`` 是种子下完的 Unix 时间戳；下完做种中的任务靠
+        ``done_date`` / ``doneDate`` 是种子下完的时间；下完做种中的任务靠
         它判断「老数据」（早已下完的种子不再反复进待入库）。读不到时退回
         ``added_on`` / ``added_date``（添加时间，至少知道这任务有多老）。都读不到返回 None。
         注意 Transmission 对象字段是**下划线**命名（``done_date`` / ``added_date``），
-        不是驼峰（``doneDate``），两者都试。
+        不是驼峰（``doneDate``），且值是 **datetime 对象**（非 Unix 数字），两者都兼容。
         """
         for field in ("completed_on", "completion_time", "completedDate",
                       "completed_date", "doneDate", "done_date", "finished_time"):
-            val = cls._task_row_value(row, (field,))
-            try:
-                n = float(val)
-            except (TypeError, ValueError):
-                continue
-            if n > 0:
+            n = cls._ts_to_epoch(cls._task_row_value(row, (field,)))
+            if n is not None:
                 return n
         for field in ("added_on", "added_date", "addedDate", "added_at",
                       "create_time", "created_at"):
-            val = cls._task_row_value(row, (field,))
-            try:
-                n = float(val)
-            except (TypeError, ValueError):
-                continue
-            if n > 0:
+            n = cls._ts_to_epoch(cls._task_row_value(row, (field,)))
+            if n is not None:
                 return n
         return None
 
@@ -533,7 +578,8 @@ class MPBridge:
             name = self._task_row_value(
                 row, ("name", "title", "torrent_name", "name_string", "display_name"))
             save_path = self._task_row_value(
-                row, ("save_path", "content_path", "download_path", "path"))
+                row, ("save_path", "content_path", "download_path", "path",
+                      "download_dir", "directory", "dir"))
             category = self._task_row_value(row, ("category", "labels", "tags"))
             # 做种 / 下载人数：优先群内总数（qB num_complete / num_incomplete，
             # TR seeders / leechers），读不到退连接数（num_seeds / num_leechs）。
