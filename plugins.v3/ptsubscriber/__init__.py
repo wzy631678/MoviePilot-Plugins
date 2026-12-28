@@ -5210,10 +5210,15 @@ class PtSubscriber(_PluginBase):
                         continue
                     try:
                         raw = self.bridge._run_with_timeout(inst.get_torrents, 8.0, "查询下载器任务")
-                        if isinstance(raw, tuple) and len(raw) == 2:
+                        per_dl[name] = {}
+                        is_tuple = isinstance(raw, tuple) and len(raw) == 2
+                        if is_tuple:
                             raw, err = raw
+                            per_dl[name]["tuple"] = True
+                            per_dl[name]["err"] = str(err)[:100] if err else None
                         rows = list(raw) if raw is not None else []
-                        per_dl[name] = {"rows": len(rows)}
+                        per_dl[name]["rows"] = len(rows)
+                        per_dl[name]["is_tuple"] = is_tuple
                         if rows:
                             r0 = rows[0]
                             if isinstance(r0, dict):
