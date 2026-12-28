@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.151"
+    plugin_version = "1.10.152"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -701,6 +701,10 @@ class PtSubscriber(_PluginBase):
         # v1.10.145：完成时间读不到的「未知老自添」（TR 做种中任务 done_date 缺失）
         # 不追踪（不解析 TMDB / 不通知），用本集合去重避免反复扫。{hash: 首次看到时间}
         self._selfadd_unknown_seen: Dict[str, float] = {}
+        # v1.10.152：自添追踪持久化状态（backend key=selfadd_state）：
+        # {hash: {..., "state": "confirmed"|"done"}}。重启后不重复发确认 /
+        # 已入库的不再进待入库、不再重复通知。首次用到时从 backend 懒加载。
+        self._selfadd_state_cache: Optional[Dict[str, Dict[str, Any]]] = None
         # 「要不要用 4K 替代」告知的限频：{订阅 id: 上次通知时间戳}
         self._fallback_notified: Dict[str, float] = {}
         # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
@@ -1291,6 +1295,87 @@ class PtSubscriber(_PluginBase):
         for key in keys:
             self._flush_import_batch(key)
 
+    def _selfadd_handle_transfer(self, *, tmdb_id: int, kind: str, season: int = 0,
+                                 title: str = "", tinfo: Any = None,
+                                 sub: Optional[dict] = None) -> int:
+        """整理入库事件 → 把对应自添种子持久化记成「入库完毕」（v1.10.152）。
+
+        匹配优先级：事件里的下载 hash 命中在追踪的自添；其次同一 TMDB 身份 / 类型
+        （剧集同季）的在追踪自添；最后：事件来源判定为「自添」（订阅 / 收资源台账里
+        都没这条）且带下载 hash 时直接补记一条已完成。返回标记条数。
+        """
+        try:
+            tmdb_id = int(tmdb_id or 0)
+        except (TypeError, ValueError):
+            tmdb_id = 0
+        kind = "movie" if str(kind) == "movie" else "series"
+        try:
+            season = int(season or 0)
+        except (TypeError, ValueError):
+            season = 0
+        th = ""
+        if isinstance(tinfo, dict):
+            for key in ("download_hash", "hash", "downloadhash"):
+                th = str(tinfo.get(key) or "").strip().lower()
+                if th:
+                    break
+        else:
+            for key in ("download_hash", "hash", "downloadhash"):
+                try:
+                    th = str(getattr(tinfo, key, "") or "").strip().lower()
+                except Exception:  # noqa: BLE001 - 属性访问异常按没有
+                    th = ""
+                if th:
+                    break
+        state = self._selfadd_state()
+        pending = self._selfadd_pending
+        cands = set(pending.keys()) | {
+            k for k, v in state.items()
+            if isinstance(v, dict) and str(v.get("state") or "") == "confirmed"}
+        marked = 0
+        for hh in cands:
+            prev = state.get(hh) or {}
+            if str(prev.get("state") or "") == "done":
+                continue
+            st = pending.get(hh) or {}
+            matched = bool(th and th == hh)
+            if not matched and tmdb_id:
+                tid = self._selfadd_int(st.get("tmdb_id") or prev.get("tmdb_id"))
+                skind = str(st.get("kind") or prev.get("kind") or "series")
+                matched = bool(tid and tid == tmdb_id and skind == kind)
+                if matched and kind != "movie":
+                    sseason = self._selfadd_int(st.get("season") or prev.get("season"))
+                    if season and sseason and season != sseason:
+                        matched = False
+            if not matched:
+                continue
+            merged = dict(prev)
+            for k, v in st.items():
+                if v not in (None, "", 0, False) or k in ("tmdb_id", "season"):
+                    merged[k] = v
+            if prev.get("path") and not merged.get("save_path"):
+                merged["save_path"] = prev.get("path")
+            merged["name"] = str(merged.get("name") or title or "")
+            if tmdb_id:
+                merged["tmdb_id"] = tmdb_id
+            merged["kind"] = kind
+            if season:
+                merged["season"] = season
+            self._mark_selfadd_done(hh, merged, name=title)
+            marked += 1
+        if not marked and th and tmdb_id:
+            try:
+                origin, _ = self._import_origin(tmdb_id, title, sub)
+            except Exception:  # noqa: BLE001
+                origin = ""
+            if origin == "自添" and th not in state:
+                self._mark_selfadd_done(th, {
+                    "name": title, "tmdb_id": tmdb_id, "kind": kind,
+                    "season": season, "downloader": "", "save_path": "",
+                }, name=title)
+                marked += 1
+        return marked
+
     @_register(_TRANSFER_COMPLETE_EVENT)
     def on_transfer_complete(self, event: Any) -> None:
         """MP 整理入库完成（刮削后进媒体库）的实时通知。
@@ -1361,6 +1446,14 @@ class PtSubscriber(_PluginBase):
 
         # 属于插件订阅？
         sub = self._sub_match_by_tmdb(tmdb_id, season, is_movie)
+        # v1.10.152：整理入库完成——不管推送开不开，都把自添种子记为「入库完毕」
+        # （及时移出待入库，之后不再发确认 / 提醒）。
+        try:
+            self._selfadd_handle_transfer(
+                tmdb_id=tmdb_id, kind="movie" if is_movie else "series",
+                season=season or 0, title=title, tinfo=tinfo, sub=sub)
+        except Exception as exc:  # noqa: BLE001 - 自添记账失败不能搞挂入库通知
+            logger.debug(f"[{self.plugin_name}] 自添入库事件记账跳过：{type(exc).__name__}: {exc}")
         # 入库刮削推送主开关（默认关）：关着就一律不推（订阅和非订阅都不推）
         if not self._notify_library_push:
             return
@@ -2438,6 +2531,10 @@ class PtSubscriber(_PluginBase):
     INGEST_FRESH_DAYS = 30           # 老数据也检查：30 天内提交过、还卡着没入库的都盯
     INGEST_MAX_TRIES = 4             # 同一条最多主动触发 4 次（间隔内不重复）
     INGEST_GAP_SECONDS = 180         # 两次触发至少隔 3 分钟（等上一次整理跑完）
+    # v1.10.152：自添种子入库状态持久化 + 入库探测节流
+    _SELFADD_STATE_KEY = "selfadd_state"
+    SELFADD_DONE_LIMIT = 300         # 已入库的自添记录最多留 300 条（按最近时间）
+    SELFADD_CHECK_GAP = 20           # 已下完的自添每 20 秒回读一次整理结果（及时移出待入库）
 
     def _install_ingest_job(self) -> None:
         """装「下载完马上触发整理」巡检：开机 90 秒后先跑一遍，之后每 30 秒一次。"""
@@ -2649,12 +2746,15 @@ class PtSubscriber(_PluginBase):
         对每个自添任务：
         - 下完（done=True）→ 记 ``ready_at``（首次），等 ``INGEST_GRACE_SECONDS``（2 分钟）
           给目录监控抢先整理的机会；
+        - v1.10.152：下完的每 20 秒回读一次整理结果（``_selfadd_check_done``）：MP 目录监控
+          / 手动确认一旦入库成功 → 持久化「入库完毕」，**立刻移出待入库**，之后不再确认、
+          不再提醒（重启后也不重复）；只有还没入库的才继续确认 / 通知；
         - 到点还没入库 → 用 ``meta.search(清理后的种子名)`` 解析 TMDB 身份；解析成功就
           并入「是否刮削入库？」确认（``_ask_ingest_confirm``，key=hash，**只发一次**），
-          用户回「确认入库」才按解析出的身份触发刮削；解析不出片名就通知一次「认不出」；
+          用户回「确认入库」/「全部整理」才按解析出的身份触发刮削；解析不出片名就通知一次「认不出」；
         - 下载器任务消失（hash 不在下载器里了）但一直没确认入库 → QQ 互通提示
-          「已移除但未见入库」（只提示一次），并从追踪里清掉；
-        - 入库成功（``inspect`` 说 ok）→ 完结，从追踪里清掉。
+          「已移除但未见入库」（只提示一次），并从追踪里清掉；已入库的直接记完成；
+        - 用户已确认（持久化 ``selfadd_state`` state=confirmed）→ 不再重复发确认，等入库。
         返回本轮自添发确认的条数。
         """
         try:
@@ -2670,6 +2770,7 @@ class PtSubscriber(_PluginBase):
                 v = str(hit.get(f) or "").strip().lower()
                 if v:
                     known.add(v)
+        done_map = self._selfadd_state()
         if full is None:
             full = self._task_full_map()
         if not full:
@@ -2678,6 +2779,10 @@ class PtSubscriber(_PluginBase):
             now_dt = self._now_dt().replace(tzinfo=None)
         except Exception:  # noqa: BLE001
             now_dt = None
+        try:
+            now_ts = now_dt.timestamp() if now_dt is not None else 0.0
+        except Exception:  # noqa: BLE001
+            now_ts = 0.0
         # 本轮下载器里还能看到的 hash 集合（跨下载器并集）
         live_hashes: set[str] = set()
         ask_cands: list[tuple[dict, dict]] = []
@@ -2696,6 +2801,8 @@ class PtSubscriber(_PluginBase):
                 live_hashes.add(hh)
                 if hh in known:
                     continue        # 在插件台账里 = 订阅 / 收资源，走主流程
+                if str((done_map.get(hh) or {}).get("state") or "") == "done":
+                    continue        # v1.10.152：已入库完毕 → 不再追踪、不再进待入库
                 done = row.get("done")
                 name = str(row.get("name") or "").strip()
                 save_path = str(row.get("save_path") or "").strip()
@@ -2723,19 +2830,41 @@ class PtSubscriber(_PluginBase):
                     real_completed = self._ts_to_dt(row.get("completed_at"))
                     if real_completed is None:
                         if hh not in self._selfadd_unknown_seen:
-                            self._selfadd_unknown_seen[hh] = float(now_dt.timestamp()) if now_dt else 0.0
+                            self._selfadd_unknown_seen[hh] = now_ts
                         # 若之前误设为 pending（旧版），清掉不追踪
                         self._selfadd_pending.pop(hh, None)
                         continue
                     if st is None:
-                        st = {"name": name, "downloader": dn, "save_path": save_path,
-                              "ready_at": now_dt, "tmdb_id": 0, "kind": "series",
-                              "season": 0, "resolved": False, "gone_notified": False,
-                              "no_id_notified": False}
-                        self._selfadd_pending[hh] = st
-                        continue        # 第一次看到下完：先记时间
+                        prev = done_map.get(hh) or {}
+                        if str(prev.get("state") or "") == "confirmed":
+                            # v1.10.152：重启后恢复「已确认」状态：不重复发确认，继续盯入库
+                            st = {"name": name or str(prev.get("name") or ""),
+                                  "downloader": dn or str(prev.get("downloader") or ""),
+                                  "save_path": save_path or str(prev.get("path") or ""),
+                                  "ready_at": ready_at or now_dt, "checked_at": 0.0,
+                                  "tmdb_id": prev.get("tmdb_id") or 0,
+                                  "kind": prev.get("kind") or "series",
+                                  "season": prev.get("season") or 0,
+                                  "resolved": bool(prev.get("tmdb_id")),
+                                  "gone_notified": False, "no_id_notified": False,
+                                  "confirmed": True}
+                            self._selfadd_pending[hh] = st
+                        else:
+                            st = {"name": name, "downloader": dn, "save_path": save_path,
+                                  "ready_at": now_dt, "checked_at": 0.0, "tmdb_id": 0,
+                                  "kind": "series", "season": 0, "resolved": False,
+                                  "gone_notified": False, "no_id_notified": False}
+                            self._selfadd_pending[hh] = st
+                            continue        # 第一次看到下完：先记时间
+                    else:
+                        if name:
+                            st["name"] = name
+                        if save_path:
+                            st["save_path"] = save_path
+                        if dn:
+                            st["downloader"] = dn
                     if not st.get("ready_at"):
-                        st["ready_at"] = now_dt
+                        st["ready_at"] = ready_at or now_dt
                         continue
                     if now_dt is not None and st.get("ready_at") is not None:
                         try:
@@ -2748,11 +2877,21 @@ class PtSubscriber(_PluginBase):
                         continue        # 2 分钟宽限还没到，给目录监控机会
                     # 解析 TMDB 身份（只解析一次，成功或失败都记下来）
                     if not st.get("resolved"):
-                        tid, kind, season, ident = self._selfadd_resolve(name, hh)
+                        tid, kind, season, ident = self._selfadd_resolve(
+                            str(st.get("name") or name or ""), hh)
                         st["tmdb_id"] = tid
                         st["kind"] = kind
                         st["season"] = season
                         st["resolved"] = True
+                    # v1.10.152：回读整理结果，入库成功就记「入库完毕」并移出待入库；
+                    # 只有没入库的才继续确认 / 通知。20 秒节流，别每轮都查 DB。
+                    if st.get("tmdb_id"):
+                        last_chk = float(st.get("checked_at") or 0.0)
+                        if now_ts - last_chk >= self.SELFADD_CHECK_GAP:
+                            st["checked_at"] = now_ts
+                            if self._selfadd_check_done(hh, st, name=name,
+                                                        save_path=save_path):
+                                continue
                     if not st.get("tmdb_id"):
                         # 认不出是哪部片：只通知一次，不硬猜
                         if not st.get("no_id_notified"):
@@ -2761,6 +2900,8 @@ class PtSubscriber(_PluginBase):
                                          f"无法自动刮削入库。你可以去插件页「下载中」手动指定。")
                             st["no_id_notified"] = True
                         continue
+                    if st.get("confirmed"):
+                        continue        # 已确认过（含重启恢复）：只等入库，不再发确认
                     # 已在待确认 / 已发过确认：交给用户回复，不重复提醒
                     if hh in self._pending_ingest or hh in self._ingest_ask_notified:
                         continue
@@ -2769,11 +2910,15 @@ class PtSubscriber(_PluginBase):
                     # 还没下完：更新名字/路径（可能下完时已知道），重置 ready 计时
                     if st is None:
                         st = {"name": name, "downloader": dn, "save_path": save_path,
-                              "ready_at": 0, "tmdb_id": 0, "kind": "series",
-                              "season": 0, "resolved": False, "gone_notified": False,
-                              "no_id_notified": False}
+                              "ready_at": 0, "checked_at": 0.0, "tmdb_id": 0,
+                              "kind": "series", "season": 0, "resolved": False,
+                              "gone_notified": False, "no_id_notified": False}
                         self._selfadd_pending[hh] = st
                     else:
+                        if name:
+                            st["name"] = name
+                        if save_path:
+                            st["save_path"] = save_path
                         st["ready_at"] = 0
         if ask_cands:
             self._ask_ingest_confirm(ask_cands)
@@ -2781,19 +2926,10 @@ class PtSubscriber(_PluginBase):
         gone = [h for h, st in self._selfadd_pending.items() if h not in live_hashes]
         for hh in gone:
             st = self._selfadd_pending.get(hh) or {}
-            if st.get("ready_at") and not st.get("confirmed"):
-                # 确认过入库的不再追问；没确认过 → 看是否已入库
-                ingested = False
-                if st.get("tmdb_id"):
-                    try:
-                        info = transferfix.inspect(
-                            download_hash=hh, path=str(st.get("save_path") or ""),
-                            tmdb_id=st.get("tmdb_id"), kind=st.get("kind") or "series",
-                        )
-                        ingested = str(info.get("state") or "") == "ok"
-                    except Exception:  # noqa: BLE001
-                        ingested = False
-                if not ingested and not st.get("gone_notified"):
+            if st.get("ready_at"):
+                if self._selfadd_check_done(hh, st):
+                    continue        # 已入库：记完成（入库完毕），不再提示
+                if not st.get("confirmed") and not st.get("gone_notified"):
                     self._notify("自添入库检查",
                                  f"《{st.get('name') or hh}》已从下载器移除，但插件没看到它入库。"
                                  f"若确认已入库可忽略；否则去插件页「下载中」确认。")
@@ -2805,6 +2941,165 @@ class PtSubscriber(_PluginBase):
         for hh in unknown_gone:
             self._selfadd_unknown_seen.pop(hh, None)
         return len(ask_cands)
+
+    # ------------------------------------------- 自添入库状态持久化（v1.10.152）
+    def _selfadd_state(self) -> Dict[str, Dict[str, Any]]:
+        """读取自添种子持久化状态（backend key=selfadd_state），内存缓存一份。
+
+        结构：``{hash: {name, tmdb_id, kind, season, downloader, path, state,
+        at, confirmed_at, done_at}}``；``state`` 取 ``confirmed``（已确认 / 手动
+        触发，等入库）或 ``done``（已入库完毕）。
+        """
+        cache = getattr(self, "_selfadd_state_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            raw = self.store.backend.load(self._SELFADD_STATE_KEY, {})
+        except Exception as exc:  # noqa: BLE001 - 读不到按空表
+            logger.debug(f"[{self.plugin_name}] 自添状态读取失败：{type(exc).__name__}: {exc}")
+            raw = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                hh = str(k or "").strip().lower()
+                if hh and isinstance(v, dict):
+                    out[hh] = dict(v)
+        self._selfadd_state_cache = out
+        return out
+
+    def _selfadd_state_save(self) -> None:
+        """写回自添持久化状态（done 记录只保留最近 ``SELFADD_DONE_LIMIT`` 条）。"""
+        state = getattr(self, "_selfadd_state_cache", None)
+        if not isinstance(state, dict):
+            return
+        done_keys = [k for k, v in state.items()
+                     if isinstance(v, dict) and str(v.get("state") or "") == "done"]
+        limit = int(getattr(self, "SELFADD_DONE_LIMIT", 300) or 300)
+        if len(done_keys) > limit:
+            done_keys.sort(key=lambda k: str((state.get(k) or {}).get("done_at")
+                                             or (state.get(k) or {}).get("at") or ""))
+            for k in done_keys[: len(done_keys) - limit]:
+                state.pop(k, None)
+        try:
+            self.store.backend.save(self._SELFADD_STATE_KEY, state)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 自添状态写入失败：{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _selfadd_int(v, default: int = 0) -> int:
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return default
+
+    def _mark_selfadd_confirmed(self, hh: str, entry: Optional[dict] = None,
+                                st: Optional[dict] = None) -> None:
+        """标记某条自添已确认刮削入库（持久化，重启后不再重复发确认）。"""
+        hh = str(hh or "").strip().lower()
+        if not hh:
+            return
+        entry = entry if isinstance(entry, dict) else {}
+        st = st if isinstance(st, dict) else (self._selfadd_pending.get(hh) or {})
+        state = self._selfadd_state()
+        if str((state.get(hh) or {}).get("state") or "") == "done":
+            return          # 已入库完毕，不再回退成 confirmed
+        prev = state.get(hh) or {}
+        state[hh] = {
+            "hash": hh,
+            "name": str(st.get("name") or entry.get("name") or prev.get("name") or ""),
+            "tmdb_id": self._selfadd_int(st.get("tmdb_id") or entry.get("tmdb_id")
+                                         or prev.get("tmdb_id")),
+            "kind": str(st.get("kind") or entry.get("kind") or prev.get("kind") or "series"),
+            "season": self._selfadd_int(st.get("season") or entry.get("season")
+                                        or prev.get("season")),
+            "downloader": str(st.get("downloader") or entry.get("downloader")
+                              or prev.get("downloader") or ""),
+            "path": str(st.get("save_path") or entry.get("path") or prev.get("path") or ""),
+            "state": "confirmed",
+            "at": str(prev.get("at") or self._now_text()),
+            "confirmed_at": self._now_text(),
+        }
+        self._selfadd_state_save()
+
+    def _mark_selfadd_done(self, hh: str, st: Optional[dict] = None,
+                           name: str = "", save_path: str = "") -> None:
+        """标记某条自添已入库完毕（持久化）：移出待入库、不再确认/提醒。"""
+        hh = str(hh or "").strip().lower()
+        if not hh:
+            return
+        st = st if isinstance(st, dict) else (self._selfadd_pending.get(hh) or {})
+        state = self._selfadd_state()
+        prev = state.get(hh) or {}
+        done_at = self._now_text()
+        state[hh] = {
+            "hash": hh,
+            "name": str(st.get("name") or name or prev.get("name") or ""),
+            "tmdb_id": self._selfadd_int(st.get("tmdb_id") or prev.get("tmdb_id")),
+            "kind": str(st.get("kind") or prev.get("kind") or "series"),
+            "season": self._selfadd_int(st.get("season") or prev.get("season")),
+            "downloader": str(st.get("downloader") or prev.get("downloader") or ""),
+            "path": str(st.get("save_path") or save_path or prev.get("path") or ""),
+            "state": "done",
+            "at": str(prev.get("at") or done_at),
+            "confirmed_at": str(prev.get("confirmed_at") or st.get("confirmed_at") or ""),
+            "done_at": done_at,
+        }
+        self._selfadd_state_save()
+        self._selfadd_pending.pop(hh, None)
+        self._ingest_ask_notified.pop(hh, None)
+        self._pending_ingest.pop(hh, None)
+        logger.info(f"[{self.plugin_name}] 自添《{state[hh].get('name') or hh}》已入库完毕，"
+                    f"移出待入库")
+
+    def _selfadd_check_done(self, hh: str, st: Optional[dict] = None, *,
+                            name: str = "", save_path: str = "") -> bool:
+        """回读整理结果：已入库（state=ok）→ 持久化「入库完毕」并返回 True。"""
+        hh = str(hh or "").strip().lower()
+        st = st if isinstance(st, dict) else (self._selfadd_pending.get(hh) or {})
+        if not hh or not st:
+            return False
+        try:
+            info = transferfix.inspect(
+                download_hash=hh,
+                path=str(st.get("save_path") or save_path or ""),
+                tmdb_id=self._selfadd_int(st.get("tmdb_id")),
+                kind=str(st.get("kind") or "series"),
+            )
+        except Exception as exc:  # noqa: BLE001 - 回读失败按没入库处理
+            logger.debug(f"[{self.plugin_name}] 自添入库回读失败：{type(exc).__name__}: {exc}")
+            return False
+        info = info if isinstance(info, dict) else {}
+        if str(info.get("state") or "") != "ok":
+            return False
+        if not st.get("tmdb_id"):
+            st["tmdb_id"] = self._selfadd_int(info.get("tmdb_id"))
+        k = str(info.get("kind") or "")
+        if k in ("movie", "series"):
+            st["kind"] = k
+        self._mark_selfadd_done(hh, st, name=name, save_path=save_path)
+        return True
+
+    def _selfadd_done_rows(self) -> list[dict]:
+        """已入库完毕的自添种子（给界面「已下载资源」显示「入库完毕」）。"""
+        state = self._selfadd_state()
+        out: list[dict] = []
+        for hh, rec in state.items():
+            if not isinstance(rec, dict) or str(rec.get("state") or "") != "done":
+                continue
+            name = str(rec.get("name") or "")
+            out.append({
+                "dedup_key": hh, "hash": hh, "source": "自添",
+                "name": name, "title": name, "show": name,
+                "path": str(rec.get("path") or ""),
+                "downloader": str(rec.get("downloader") or ""),
+                "tmdb_id": self._selfadd_int(rec.get("tmdb_id")),
+                "kind": str(rec.get("kind") or "series"),
+                "at": str(rec.get("at") or rec.get("done_at") or ""),
+                "done_at": str(rec.get("done_at") or ""),
+                "status": "landed", "landed": True, "ingest_state": "done",
+            })
+        out.sort(key=lambda r: str(r.get("done_at") or r.get("at") or ""), reverse=True)
+        return out
 
     @staticmethod
     def _selfadd_resolve(name: str, download_hash: str = "") -> tuple[int, str, int, str]:
@@ -3044,7 +3339,8 @@ class PtSubscriber(_PluginBase):
                 kind_cn = "电影" if str(e["kind"]) == "movie" else "剧集"
                 lines.append(f"{i}. 《{e['name']}》({kind_cn})")
             lines.append("回「1 确认」/「1 是」挑第 1 条入库（数字换别的）；"
-                         "或「确认入库 片名」；\n入库目录用 MoviePilot 设置里的目录，"
+                         "或「确认入库 片名」；\n"
+                         "要一次全入库就回「全部整理」；入库目录用 MoviePilot 设置里的目录，"
                          "不回复就不动它。")
             text = "\n".join(lines)
         ok = bool(self._notify("刮削入库确认", text).get("ok"))
@@ -3076,11 +3372,29 @@ class PtSubscriber(_PluginBase):
         """
         hit_key = str(entry.get("hit_key") or "")
         self._pending_ingest.pop(hit_key, None)
-        # 自添种子确认入库：标记已确认，从自添追踪里移除（不再追问 / 不再提示已移除）
-        sa = self._selfadd_pending.get(str(entry.get("hash") or "").strip().lower())
-        if sa is not None:
+        # v1.10.152：自添种子确认入库 → 持久化「已确认」并**保留追踪**（继续盯入库，
+        # 入库后记「入库完毕」移出待入库）。之前直接 pop 掉 pending，重启 / 下轮扫描
+        # 又把 hash 当新自添重建 → 重复发确认；且 confirmed 状态丢失 → 误报「移除未入库」。
+        hh = str(entry.get("hash") or "").strip().lower()
+        state_map = self._selfadd_state()
+        if hh and (hh in self._selfadd_pending or hh in state_map):
+            sa = self._selfadd_pending.get(hh)
+            if sa is None:
+                sa = {
+                    "name": str(entry.get("name") or (state_map.get(hh) or {}).get("name") or ""),
+                    "downloader": str(entry.get("downloader")
+                                      or (state_map.get(hh) or {}).get("downloader") or ""),
+                    "save_path": str(entry.get("path")
+                                     or (state_map.get(hh) or {}).get("path") or ""),
+                    "ready_at": self._now_dt().replace(tzinfo=None),
+                    "tmdb_id": entry.get("tmdb_id") or (state_map.get(hh) or {}).get("tmdb_id") or 0,
+                    "kind": entry.get("kind") or (state_map.get(hh) or {}).get("kind") or "series",
+                    "season": entry.get("season") or (state_map.get(hh) or {}).get("season") or 0,
+                    "resolved": True, "gone_notified": False, "no_id_notified": False,
+                }
             sa["confirmed"] = True
-            self._selfadd_pending.pop(str(entry.get("hash") or "").strip().lower(), None)
+            self._selfadd_pending[hh] = sa
+            self._mark_selfadd_confirmed(hh, entry, sa)
         # 用台账里的原始 hit + sub 重新走触发（_ingest_hit_now 内部会再查一次整理记录）
         hit = None
         sub = None
@@ -3150,6 +3464,10 @@ class PtSubscriber(_PluginBase):
             if body.startswith(verb):
                 needle = body[len(verb):].strip()
                 break
+        # v1.10.152：「确认入库 全部 / 所有」= 全部整理
+        if re.sub(r"\s+", "", needle) in ("全部", "所有", "全都",
+                                           "全部整理", "全部确认", "全部入库"):
+            return self._ingest_confirm_all()
         entries = self._ingest_confirm_entries(needle)
         if not entries:
             return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「确认入库」即可。"
@@ -3158,7 +3476,8 @@ class PtSubscriber(_PluginBase):
             for i, e in enumerate(entries, 1):
                 kind_cn = "电影" if str(e.get("kind")) == "movie" else "剧集"
                 lines.append(f"{i}. 《{e.get('name')}》({kind_cn})")
-            lines.append("回「1 确认」/「1 是」挑第 1 条；或「确认入库 片名」；回「取消」就不动。")
+            lines.append("回「1 确认」/「1 是」挑第 1 条；或「确认入库 片名」；"
+                         "回「全部整理」一次全入库；回「取消」就不动。")
             return "\n".join(lines)
         entry = entries[0]
         ok, msg = self._do_ingest_confirmed(entry)
@@ -3168,6 +3487,41 @@ class PtSubscriber(_PluginBase):
                         f"{entry.get('tmdb_id')} 触发整理刮削")
             return f"已确认《{name}》刮削入库，跑完自动进媒体库；稍等片刻。"
         return f"《{name}》刮削入库没发起成功：{msg}。可以在插件页「下载中」手动再点一次。"
+
+    def _ingest_confirm_all(self) -> Optional[str]:
+        """「全部整理 / 全部确认」：把当前待确认的刮削入库**一次全部触发**。
+
+        多条确认时不用一条一条回「1 确认」「2 确认」；逐条复用
+        ``_do_ingest_confirmed``（订阅/收资源走台账身份，自添走解析出的 TMDB 身份），
+        汇总成功 / 失败条数回给用户。
+        """
+        entries = self._ingest_confirm_entries()
+        if not entries:
+            return ("当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，"
+                    "回「确认入库」即可。")
+        ok_names: list[str] = []
+        fails: list[str] = []
+        for e in list(entries):
+            name = str(e.get("name") or "这条资源")
+            try:
+                ok, msg = self._do_ingest_confirmed(e)
+            except Exception as exc:  # noqa: BLE001 - 单条失败不拖累其它
+                logger.warning(f"[{self.plugin_name}] 全部整理单条失败："
+                               f"{type(exc).__name__}: {exc}")
+                ok, msg = False, f"{type(exc).__name__}: {str(exc)[:80]}"
+            if ok:
+                ok_names.append(name)
+                logger.info(f"[{self.plugin_name}] 全部整理：《{name}》已触发刮削入库")
+            else:
+                fails.append(f"《{name}》：{str(msg or '')[:60]}")
+        total = len(entries)
+        if not fails:
+            return (f"已确认全部 {total} 条刮削入库（"
+                    f"{'、'.join('《' + n + '》' for n in ok_names[:5])}"
+                    f"{' 等' if len(ok_names) > 5 else ''}），"
+                    f"跑完自动进媒体库；稍等片刻。")
+        head = f"已确认 {len(ok_names)}/{total} 条刮削入库；{len(fails)} 条没发起成功："
+        return head + "；".join(fails[:5]) + ("…" if len(fails) > 5 else "")
 
     def _ingest_confirm_pick(self, idx: int) -> Optional[str]:
         """按序号挑第 ``idx`` 条（1 起）刮削入库确认；越界 / 没有待确认返回提示。"""
@@ -5084,8 +5438,14 @@ class PtSubscriber(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 下载中列表算不出不能影响日志加载
             logger.debug(f"[{self.plugin_name}] 下载中列表计算跳过：{type(exc).__name__}: {exc}")
             downloading = []
+        try:
+            selfadd_done = self._selfadd_done_rows()
+        except Exception as exc:  # noqa: BLE001 - 自添已入库列表算不出不能影响页面
+            logger.debug(f"[{self.plugin_name}] 自添已入库列表计算跳过：{type(exc).__name__}: {exc}")
+            selfadd_done = []
         return {"ok": True, "logs": self.store.logs(), "hits": hits,
-                "downloading": downloading, "live": live_on,
+                "downloading": downloading, "selfadd_done": selfadd_done,
+                "live": live_on,
                 "log_days": int(getattr(self.store, "log_days", 3) or 3)}
 
     def api_ingest_now(self, payload: dict = Body(default={})) -> dict:
@@ -5155,6 +5515,8 @@ class PtSubscriber(_PluginBase):
                 return {"ok": False, "message": f"{type(exc).__name__}: {str(exc)[:160]}"}
             name = str(sa.get("name") or "这条自添")
             if ok:
+                sa["confirmed"] = True
+                self._mark_selfadd_confirmed(hv, self._selfadd_hit(hv, sa), sa)
                 return {"ok": True, "message": f"已触发《{name}》刮削入库；跑完自动入库，稍等会从「下载中」消失"}
             return {"ok": False, "message": f"《{name}》没触发成功：{msg}"}
         return {"ok": False,
@@ -5237,6 +5599,12 @@ class PtSubscriber(_PluginBase):
                 ok, msg = False, f"{type(exc).__name__}: {str(exc)[:80]}"
             if ok:
                 ok_cnt += 1
+                # v1.10.152：手动批量触发成功的自添 → 持久化「已确认」，不再发 QQ 确认
+                hh = str(hit.get("hash") or "").strip().lower()
+                if hh and hh in self._selfadd_pending:
+                    sa = self._selfadd_pending[hh]
+                    sa["confirmed"] = True
+                    self._mark_selfadd_confirmed(hh, hit, sa)
             else:
                 fail_cnt += 1
                 name = str(hit.get("sub") or "这条资源")
@@ -6364,6 +6732,12 @@ class PtSubscriber(_PluginBase):
             self._remote_post(channel, source, userid, self.remote_dl_subscribe(key=key), username=username)
             return True
 
+        # v1.10.152：「全部整理 / 全部确认 / 整理全部 / 确认全部」= 一次确认全部待入库
+        if self._INGEST_ALL_RE.match(re.sub(r"\s+", "", raw)):
+            reply = self._ingest_confirm_all()
+            self._remote_post(channel, source, userid, reply, username=username)
+            return True
+
         # 「确认入库 / 刮削入库 / 确认刮削 [片名]」：确认刮削入库确认（QQ 互通兜底）
         if self._INGEST_CONFIRM_RE.match(raw):
             reply = self._ingest_confirm_reply(raw)
@@ -6455,6 +6829,11 @@ class PtSubscriber(_PluginBase):
     # 避免抢订阅列表/序号选择。
     _INGEST_PICK_RE = re.compile(
         r"^(?:第?\s*)?(\d{1,2})\s*[.、]?\s*条?\s*(确认|是|入库|刮削入库|刮削)?$")
+    # v1.10.152：多条刮削入库确认时一次全整理。认「全部整理 / 全部确认 / 全部入库 /
+    # 全部刮削入库 / 确认全部 / 整理全部 / 所有确认」等；不认裸「全部」（以免抢搜索）。
+    _INGEST_ALL_RE = re.compile(
+        r"^(?:全部|所有|全都)\s*(?:确认|整理|入库|刮削|刮削入库|确认入库|确认刮削|整理入库)"
+        r"|^(?:确认|整理|入库|刮削)\s*(?:全部|所有)$")
 
     def _sub_op_text(self, raw: str, key: str) -> Optional[str]:
         """订阅操作：认得出就执行并回详情，认不出返回 None。"""
@@ -7764,6 +8143,9 @@ class PtSubscriber(_PluginBase):
                     continue
                 done = row.get("done")
                 st = self._selfadd_pending.get(hh) or {}
+                rec = self._selfadd_state().get(hh) or {}
+                if str(rec.get("state") or "") == "done":
+                    continue        # v1.10.152：已入库完毕 → 不再出现在下载中 / 待入库
                 live_state = "ready" if done is True else "downloading"
                 # v1.10.133：自添已下完的也按老数据窗口过滤——做种中任务永远在
                 # 下载器里，原先下完却一直没入库的老自添不再反复进「待入库」；
@@ -7797,7 +8179,10 @@ class PtSubscriber(_PluginBase):
                     "live_progress": row.get("progress"),
                     "live_seeders": row.get("seeders"),
                     "live_leechers": row.get("leechers"),
-                    "ingest_state": "confirmed" if st.get("confirmed") else "",
+                    "ingest_state": ("confirmed"
+                                     if (st.get("confirmed")
+                                         or str(rec.get("state") or "") == "confirmed")
+                                     else ""),
                 })
         return out
 

@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.66';
+const UI_VERSION = '1.5.67';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1148,7 +1148,7 @@ export function mountUI(root, api, opts) {
   root.append(style);
 
   const state = {
-    options: null, subs: [], logs: [], hits: [], downloading: [], logDays: 3,
+    options: null, subs: [], logs: [], hits: [], downloading: [], selfaddDone: [], logDays: 3,
     result: null, selected: new Set(), probe: null,
     tab: searchOnly ? 'search' : 'subs', prefix: null,
     // 任务墙分区：active=订阅中，done=已完结（归档记录，不再补搜）
@@ -1329,6 +1329,7 @@ export function mountUI(root, api, opts) {
         state.logs = logs.logs || [];
         state.hits = logs.hits || [];
         state.downloading = logs.downloading || [];
+        state.selfaddDone = logs.selfadd_done || [];
         state.logDays = Number(logs.log_days) || 3;
       }
       renderAll();
@@ -1366,6 +1367,7 @@ export function mountUI(root, api, opts) {
       state.logs = logs.logs || [];
       state.hits = logs.hits || [];
       state.downloading = logs.downloading || [];
+      state.selfaddDone = logs.selfadd_done || [];
       state.logDays = Number(logs.log_days) || 3;
     }
     renderSubs();
@@ -1400,7 +1402,7 @@ export function mountUI(root, api, opts) {
   // 「下载中」进度自动刷新：停在运行记录页时每 5 秒静默拉一次（读下载器实时状态），
   // 只有内容真变了才重画——进度在走、状态变成「已下完」、入库后冒到「已下载资源」，
   // 都不用再手动点「刷新」。没有下载中的记录就不轮询，省得白问下载器。
-  function logsTickSig(logs, hits, downloading) {
+  function logsTickSig(logs, hits, downloading, selfaddDone) {
     return JSON.stringify([
       (logs || []).length,
       (hits || []).map((h) => [h.dedup_key || h.hash || h.title || '',
@@ -1408,6 +1410,9 @@ export function mountUI(root, api, opts) {
       (downloading || []).map((h) => [h.dedup_key || h.hash || h.title || '',
         h.live_state || '', h.live_progress, h.live_eps || '',
         h.ingest_tries || 0, h.ingest_state || '', h.ingest_msg || '']),
+      // v1.10.152：自添「入库完毕」变化（新增 / 移出待入库）也要触发重画
+      (selfaddDone || []).map((d) => [d.hash || d.dedup_key || '',
+        d.done_at || d.at || '']),
     ]);
   }
   let logsBusy = false;
@@ -1419,12 +1424,15 @@ export function mountUI(root, api, opts) {
     try {
       const logs = await call('GET', 'logs');
       const next = { logs: logs.logs || [], hits: logs.hits || [],
-                     downloading: logs.downloading || [] };
-      if (!force && logsTickSig(next.logs, next.hits, next.downloading)
-          === logsTickSig(state.logs, state.hits, state.downloading)) return;
+                     downloading: logs.downloading || [],
+                     selfaddDone: logs.selfadd_done || [] };
+      if (!force
+          && logsTickSig(next.logs, next.hits, next.downloading, next.selfaddDone)
+          === logsTickSig(state.logs, state.hits, state.downloading, state.selfaddDone)) return;
       state.logs = next.logs;
       state.hits = next.hits;
       state.downloading = next.downloading;
+      state.selfaddDone = next.selfaddDone;
       state.logDays = Number(logs.log_days) || state.logDays || 3;
       renderLogs();
     } catch (_) { /* 网络抖一下不提示，下一轮再来 */ } finally { logsBusy = false; }
@@ -3940,9 +3948,13 @@ export function mountUI(root, api, opts) {
     // 已下载资源只放「下载完成并刮削入库确认过」的记录：永久保存（观影后删了也不重复下）。
     // 提交了但还没入库的（还在下 / 已下完等待整理）都在「下载中」栏，不混进这里。
     const hits = (state.hits || []).filter(hitIsLanded);
-    if (!hits.length) {
+    const selfDone = state.selfaddDone || [];
+    if (!hits.length && !selfDone.length) {
       p.append(el('div', 'pts-empty', '还没有已入库的已下载资源。下载完成并刮削入库后会自动记在这里，永久保存——观影后删了也不会重复下载；正在下载的去「下载中」看。'));
       return;
+    }
+    if (!hits.length) {
+      // 只有自添已入库：直接渲染下面的「自添种子 · 入库完毕」区块
     }
     const groups = new Map();
     for (const h of hits) {
@@ -3961,7 +3973,7 @@ export function mountUI(root, api, opts) {
       if (r) g.res.add(r);
     }
     const list = el('div', 'pts-hit-list');
-    for (const g of groups.values()) {
+    if (hits.length) for (const g of groups.values()) {
       const open = hitOpen.has(g.key);
       const box = el('div', 'pts-hit' + (open ? ' open' : ''));
       const landedEps = Array.from(g.landedEps).sort((a, b) => a - b);
@@ -4058,7 +4070,29 @@ export function mountUI(root, api, opts) {
       }
       list.append(box);
     }
-    p.append(list);
+    if (hits.length) p.append(list);
+    // v1.10.152：自添种子整理入库完成 → 显示「入库完毕」（已从待入库移除，不再重复通知）
+    if (selfDone.length) {
+      const doneHead = el('div', 'pts-sec-h');
+      doneHead.append(el('h4', '', '自添种子 · 入库完毕'));
+      p.append(doneHead);
+      p.append(el('div', 'pts-sec-desc',
+        '你自己往下载器加的自添种子，整理入库完成后记在这里并显示「入库完毕」；已从待入库移除，不再发 QQ 确认 / 提醒。'));
+      const doneList = el('div', 'pts-hit-list');
+      for (const d of selfDone) {
+        const box = el('div', 'pts-hit');
+        const row = el('div', 'pts-hit-row static');
+        row.append(el('span', 'pts-badge ok', '入库完毕'),
+          el('b', 'pts-hit-name', d.name || d.title || d.hash || '自添种子'),
+          el('span', 'pts-log-chip', '自添'));
+        if (d.downloader) row.append(el('span', 'pts-hit-meta', d.downloader));
+        if (d.done_at || d.at) row.append(el('span', 'pts-hit-meta', shortTime(d.done_at || d.at)));
+        row.title = '自添种子已整理入库完毕，不再出现在待入库、不再重复通知';
+        box.append(row);
+        doneList.append(box);
+      }
+      p.append(doneList);
+    }
   }
 
   // ---- 下载中：读下载器实时状态（真正还在下的种子），已下完的挪「待入库」，入库后自动进「已下载资源」 ----
@@ -4159,6 +4193,12 @@ export function mountUI(root, api, opts) {
       okNote.style.marginTop = '6px';
       body.append(okNote);
     }
+    // v1.10.152：已确认过刮削入库——等整理跑完自动入库并从待入库移除
+    if (h.ingest_state === 'confirmed') {
+      const cNote = el('div', 'pts-hit-meta', '已确认刮削入库，正在等整理完成…');
+      cNote.style.marginTop = '6px';
+      body.append(cNote);
+    }
     // v1.10.133：卡片级独立「手动刮削入库」按钮已移除，统一走待入库顶部
     // 「手动刮削入库（选中 N）」一条（勾选单个种子再点即可）——避免一条变两条。
     const pct = st === 'ready' ? 100 : prog;
@@ -4180,25 +4220,32 @@ export function mountUI(root, api, opts) {
   }
 
   // 来源分栏（订阅 / 收资源 / 自添）+ 渲染行列表
+  // v1.10.152：待入库（opts.hideAll）不显示「全部」——只按分类直接显示，默认选第一个有数据的分类
   function renderDlSubTabs(p, rows, emptyText, opts) {
     opts = opts || {};
     const all = rows.length;
     const sub = rows.filter((r) => (r.source || '') === '订阅').length;
     const collect = rows.filter((r) => (r.source || '') === '收资源').length;
     const selfadd = rows.filter((r) => (r.source || '') === '自添').length;
-    const seg = segmented([
-      { value: 'all', label: `全部 ${all}` },
-      { value: '订阅', label: `订阅 ${sub}` },
-      { value: '收资源', label: `收资源 ${collect}` },
-      { value: '自添', label: `自添 ${selfadd}` },
-    ], dlSourceFilter, () => { dlSourceFilter = seg.get(); renderLogs(); });
+    const tabs = [];
+    if (!opts.hideAll) tabs.push({ value: 'all', label: `全部 ${all}` });
+    tabs.push({ value: '订阅', label: `订阅 ${sub}` });
+    tabs.push({ value: '收资源', label: `收资源 ${collect}` });
+    tabs.push({ value: '自添', label: `自添 ${selfadd}` });
+    if (opts.hideAll && dlSourceFilter === 'all') {
+      const first = [['订阅', sub], ['收资源', collect], ['自添', selfadd]].find(([, n]) => n > 0);
+      dlSourceFilter = first ? first[0] : '订阅';
+    }
+    const seg = segmented(tabs, dlSourceFilter, () => { dlSourceFilter = seg.get(); renderLogs(); });
     const sbar = el('div', 'pts-lgbar');
     sbar.append(seg.node);
     p.append(sbar);
     const shown = dlRowsBySource(rows);
     if (!shown.length) {
       p.append(el('div', 'pts-empty', rows.length
-        ? `这个来源下没有记录，换「全部」或其它来源看看。`
+        ? (opts.hideAll
+          ? '这个分类下没有待入库的记录，换其它分类看看。'
+          : `这个来源下没有记录，换「全部」或其它来源看看。`)
         : emptyText));
       return;
     }
@@ -4233,7 +4280,8 @@ export function mountUI(root, api, opts) {
       dlIngestAll = false;
       p.append(el('div', 'pts-empty', '当前没有待入库的种子。已下完的种子会在这里等刮削入库：'
         + '订阅 / 收资源下完 2 分钟自动刮削入库（不用问，失败自动重试）；'
-        + '自添种子才发 QQ 互通确认，回「确认入库」才按解析身份入库。'));
+        + '自添种子才发 QQ 互通确认，回「确认入库」/「全部整理」才按解析身份入库；'
+        + '整理入库完成的会及时移出这里，不再重复通知。'));
       return;
     }
     // v1.10.137：自愈——勾选集合里已不在待入库的 key（入库了 / 被过滤了）清掉，
@@ -4246,6 +4294,7 @@ export function mountUI(root, api, opts) {
     const hint = el('div', 'pts-sec-desc',
       '已下完（做种 / 等待整理）但还没刮削入库的种子在这里等。订阅 / 收资源下完 2 分钟还没识别到入库，会自动刮削入库'
       + '（不用问，失败自动重试）；自添种子（你自己往下载器加的）才发 QQ 互通确认。'
+      + '整理入库完成的会及时移出待入库（自添记「入库完毕」，不再重复通知，只有没入库的才提醒）。'
       + '等不及可以勾选后点上方「手动刮削入库」立刻触发。本版更新安装日之前的老记录不再显示、也不再刮削。');
     p.append(hint);
     // 顶部工具栏：全选 + 批量手动刮削入库（合并成一条，卡片级按钮已移除）
@@ -4308,7 +4357,8 @@ export function mountUI(root, api, opts) {
     bar.append(selAll, selLabel, batchBtn,
       el('span', 'pts-muted', `共 ${selCount} 条待入库`));
     p.append(bar);
-    renderDlSubTabs(p, rows, '当前没有待入库的种子。', { selectable: true });
+    // v1.10.152：待入库不显示「全部」，只按分类直接显示（订阅 / 收资源 / 自添）
+    renderDlSubTabs(p, rows, '当前没有待入库的种子。', { selectable: true, hideAll: true });
   }
 
   // v1.10.88 固定设置独立标签页：新建订阅默认用的常用站点 / 默认自带 / 资源规则。
@@ -4463,7 +4513,8 @@ export function mountUI(root, api, opts) {
       }
     });
     libToggle.node.title = '「入库刮削推送」总开关，默认关闭：刮削完成进媒体库就实时推一条「已入库」（插件订阅的标题带「订阅推送｜」，非订阅的不带）；关着就一律不推';
-    const hitLandedCount = (state.hits || []).filter(hitIsLanded).length;
+    const selfDoneRows = state.selfaddDone || [];
+    const hitLandedCount = (state.hits || []).filter(hitIsLanded).length + selfDoneRows.length;
     const dlRows = state.downloading || [];
     // v1.10.130：下载中只留真正在下的（stage=downloading），已下完 / 待确认挪「待入库」
     const dlLive = dlRows.filter((r) => r.stage === 'downloading').length;
