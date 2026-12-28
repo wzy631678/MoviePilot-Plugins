@@ -26,6 +26,33 @@ def _norm(value) -> str:
     return str(value or "").strip()
 
 
+# 从路径/种子名里提取 MP 硬链刮削内嵌的 TMDB 编号，如：
+#   .../哆啦A梦：新·大雄的海底鬼岩城 (2026) [tmdbid=1542261]/xxx.mkv
+#   .../xxx [tmdb_id=1542261]/xxx.mkv
+_TMDBID_PATH_RE = __import__("re").compile(
+    r"\[\s*tmdb_?id\s*[=:]\s*(\d+)\s*\]", __import__("re").IGNORECASE)
+
+
+def _tmdbid_from_path(path: str) -> int:
+    """从路径字符串提取内嵌的 ``[tmdbid=NNN]`` / ``[tmdb_id: NNN]``，取不到返回 0。
+
+    MP 硬链刮削识别成功后会把这些信息写进下载目录名（实机：
+    ``哆啦A梦：新·大雄的海底鬼岩城 (2026) [tmdbid=1542261]``）。用户手动入库时
+    台账 tmdb_id 可能还是 0（自动识别没刮出）、下载历史 media_id 也未必回写，
+    这时用路径里已经内嵌的编号兜底补上，就能按正确身份整理。
+    """
+    p = _norm(path)
+    if not p:
+        return 0
+    m = _TMDBID_PATH_RE.search(p)
+    if not m:
+        return 0
+    try:
+        return int(m.group(1))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _db():
     """借 MP 的会话（复用 meta 的连接管理，避免巡检把连接池吃干）。"""
     from .meta import _db as ctx
@@ -314,10 +341,17 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
                         tmdb_id = int(_norm(getattr(dl, "media_id", "")))
                         out["tmdb_id"] = tmdb_id
                     except (TypeError, ValueError):
-                        pass
+                        tmdb_id = 0
                 dl_type = _norm(getattr(dl, "type", ""))
                 if dl_type == "电影":
                     kind = out["kind"] = "movie"
+            # v1.10.140：下载历史 media_id 也没回写时，用路径里 MP 硬链刮削
+            # 内嵌的 [tmdbid=NNN] 兜底补身份（实机：incomplete 目录名里已带
+            # [tmdbid=1542261]，但台账/下载历史都还是 0，导致「手动入库也认不出」）
+            if not tmdb_id:
+                tid_from_path = _tmdbid_from_path(src or path)
+                if tid_from_path:
+                    tmdb_id = out["tmdb_id"] = tid_from_path
             rows = _pick_rows(db, M.TransferHistory,
                               download_hash=download_hash, src=src, hint=hint)
             row = rows[0] if rows else None

@@ -1120,6 +1120,11 @@ def resolve_download_history(download_hash: str) -> dict:
     "subtitle": str}``；``subtitle`` 是站点副标题（``torrent_description``，站点种子
     列表里的中文副标题，比种子名更干净、更易识别）。查不到返回空字典，调用方退回按
     种子名识别。
+
+    v1.10.140：身份门槛（media_id=0 / media_source 非 themoviedb）只挡 ``tmdb_id``
+    的返回，**不再挡 ``subtitle``**——副标题是独立信息，MP 还没把这条下载识别写回
+    media_id 时（用户实机：Doraemon 种子名刮不出、下载历史 media_id 未回写），
+    第 4 层副标题兜底照样能拿到副标题去搜，而不是被前置门槛直接饿死。
     """
     if not str(download_hash or "").strip():
         return {}
@@ -1139,10 +1144,6 @@ def resolve_download_history(download_hash: str) -> dict:
         tid = int(str(getattr(row, "media_id", "") or "").strip())
     except (TypeError, ValueError):
         tid = 0
-    if not tid:
-        return {}
-    if str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
-        return {}
     typ = str(getattr(row, "type", "") or "")
     kind = "movie" if typ == "电影" else "series"
     season = 0
@@ -1153,6 +1154,13 @@ def resolve_download_history(download_hash: str) -> dict:
         season = 0
     title = str(getattr(row, "title", "") or getattr(row, "name", "") or "").strip()
     subtitle = str(getattr(row, "torrent_description", "") or "").strip()
+    if not tid or str(getattr(row, "media_source", "") or "").lower() not in ("themoviedb", "tmdb"):
+        # 身份还没确认 / 不是 TMDB 来源：不返回可信 tmdb_id，但副标题照给
+        # （副标题兜底只依赖副标题本身，不依赖身份已确认）
+        if subtitle:
+            return {"tmdb_id": 0, "kind": kind, "season": season,
+                    "title": title, "subtitle": subtitle}
+        return {}
     return {"tmdb_id": tid, "kind": kind, "season": season, "title": title,
             "subtitle": subtitle}
 
