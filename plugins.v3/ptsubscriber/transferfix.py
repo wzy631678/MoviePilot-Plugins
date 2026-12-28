@@ -60,6 +60,27 @@ def _db():
     return ctx()
 
 
+def _json_config_value(value, default=None):
+    """把 ``SystemConfig.value`` 安全解析成 Python 对象。
+
+    MP 的 ``SystemConfig.value`` 是 **JSONB 列**，SQLAlchemy 取出时已是解析好的
+    ``list`` / ``dict``，此时 ``json.loads()`` 会抛 ``TypeError``。这里兼容两种：
+    - 已是 ``list`` / ``dict`` → 直接用；
+    - 是 ``str``（旧库 / 直连 SQLite 场景）→ ``json.loads``；
+    - 其余 → 返回 ``default``。
+    """
+    import json
+
+    if isinstance(value, (list, dict)):
+        return value
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
 # 递归找真实路径时的目录深度上限：下载目录一般就 2~3 层（complete/种子名/文件），
 # 太深要么不是我们要的、要么是媒体库，别把整理链拖进媒体库死循环。
 _MAX_SRC_DEPTH = 4
@@ -80,7 +101,7 @@ def _monitor_roots() -> list[str]:
         with _db() as db:
             row = (db.query(M.SystemConfig)
                    .filter(M.SystemConfig.key == "Directories").first())
-            dirs = json.loads(row.value) if row and row.value else []
+            dirs = _json_config_value(row.value, []) if row and row.value else []
     except Exception as exc:  # noqa: BLE001 - 取不到就返回空，调用方照常走原路径
         logger.debug(f"[PtSubscriber] 读取监控目录失败：{type(exc).__name__}: {exc}")
         return []
@@ -118,7 +139,7 @@ def _downloader_mappings() -> dict:
         with _db() as db:
             row = (db.query(M.SystemConfig)
                    .filter(M.SystemConfig.key == "Downloaders").first())
-            confs = json.loads(row.value) if row and row.value else []
+            confs = _json_config_value(row.value, []) if row and row.value else []
     except Exception as exc:  # noqa: BLE001 - 取不到就不做映射
         logger.debug(f"[PtSubscriber] 读取下载器配置失败：{type(exc).__name__}: {exc}")
         return {}

@@ -19,6 +19,20 @@ except Exception:  # pragma: no cover
 from .core import enrich_item
 
 
+def _config_value(value, default=None):
+    """把 ``SystemConfig.value`` 安全解析成 Python 对象（JSONB 已解析 / 字符串双兼容）。"""
+    import json
+
+    if isinstance(value, (list, dict)):
+        return value
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
 class SearchCache:
     """服务端保存原始 TorrentInfo；前端只拿 key。"""
 
@@ -1038,7 +1052,7 @@ class MPBridge:
             with _db() as db:
                 row = (db.query(M.SystemConfig)
                        .filter(M.SystemConfig.key == "Directories").first())
-                dirs = json.loads(row.value) if row and row.value else []
+                dirs = _config_value(row.value, []) if row and row.value else []
         except Exception as exc:  # noqa: BLE001 - 取不到就保持原样，不影响下载
             logger.debug(f"[PtSubscriber] 读取监控目录失败：{type(exc).__name__}: {exc}")
             return ""
@@ -1070,7 +1084,7 @@ class MPBridge:
             with _db() as db:
                 row = (db.query(M.SystemConfig)
                        .filter(M.SystemConfig.key == "Directories").first())
-                dirs = json.loads(row.value) if row and row.value else []
+                dirs = _config_value(row.value, []) if row and row.value else []
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[PtSubscriber] 读取监控目录失败：{type(exc).__name__}: {exc}")
             return ""
