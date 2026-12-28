@@ -5227,6 +5227,16 @@ class PtSubscriber(_PluginBase):
                             else:
                                 per_dl[name]["row_type"] = type(r0).__name__
                                 per_dl[name]["row_attrs"] = sorted([a for a in dir(r0) if not a.startswith("_")])[:25]
+                                # 临时诊断：直接 getattr 关键字段原始值，看 TR 返回什么
+                                raw_vals = {}
+                                for f in ("hashString", "name", "labels", "done_date",
+                                          "added_date", "download_dir", "seeders",
+                                          "leechers", "peers", "doneDate", "addedDate"):
+                                    try:
+                                        raw_vals[f] = repr(getattr(r0, f, None))[:40]
+                                    except Exception as exc:
+                                        raw_vals[f] = f"<{type(exc).__name__}: {str(exc)[:30]}>"
+                                per_dl[name]["raw_vals"] = raw_vals
                             # 逐 helper 测第一个 row，找抛异常的
                             helper_tests = {}
                             for hname, fn in [
