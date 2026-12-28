@@ -285,6 +285,10 @@ def _search_rows(name: str, kind: str, limit: int, *, with_detail: bool) -> list
                 "meta_title": detail.get("meta_title") or "",
                 # 原名：站点上很多种子只写英文/日文原名，中文名搜不到时拿它兜底
                 "original_title": detail.get("original_title") or "",
+                # 别名表（also_known_as：alternative_titles + translations）：
+                # 英文种子名 vs 中文 meta_title / 日文 original_title 都不匹配时，
+                # 拿全部语种译名做英文词集兜底（2026 新片英文名常只在别名表里）
+                "aliases": detail.get("aliases") or [],
                 "year": detail.get("year") or "",
                 # QQ 认片屏也要海报：搜索结果自带 poster_path，不用再拉详情
                 "poster_path": detail.get("poster_path") or "",
@@ -427,13 +431,61 @@ def _details(tmdb_id: int, kind: str, season: int | None) -> dict:
             return {}
 
 
+def _alias_list(data: dict, *, is_movie: bool) -> list[str]:
+    """从 TMDB 详情收集**别名表**（also_known_as 语义）：alternative_titles + translations。
+
+    站点种子常写英文/日文原名（尤其 2026 新片：TMDB 的 ``title`` 可能是日文、
+    ``original_title`` 也是日文，真正的英文译名挂在 ``alternative_titles`` /
+    ``translations`` 里）。收集所有语种名字供 ``_search_first_meta`` 英文分路
+    按别名表兜底匹配，避免「英文种子名 vs 中文 meta_title / 日文 original_title」
+    被 ``_match_rank`` 或词集匹配误杀。
+
+    电影：``alternative_titles.titles[]``（每项 ``title``）+ ``translations[].data.title``
+    剧集：``alternative_titles.results[]``（每项 ``name``）+ ``translations[].data.name``
+    """
+    out: list[str] = []
+    try:
+        if is_movie:
+            alt = (data.get("alternative_titles") or {}).get("titles") or []
+            for item in alt:
+                t = (item or {}).get("title")
+                if t:
+                    out.append(str(t).strip())
+        else:
+            alt = (data.get("alternative_titles") or {}).get("results") or []
+            for item in alt:
+                t = (item or {}).get("name")
+                if t:
+                    out.append(str(t).strip())
+    except Exception:  # noqa: BLE001 - 别名缺失不影响主体
+        pass
+    try:
+        for tr in (data.get("translations") or {}).get("translations") or []:
+            node = (tr or {}).get("data") or {}
+            t = node.get("title") if is_movie else node.get("name")
+            if t:
+                out.append(str(t).strip())
+    except Exception:  # noqa: BLE001
+        pass
+    # 去重且去掉空串
+    seen: list[str] = []
+    for t in out:
+        if t and t not in seen:
+            seen.append(t)
+    return seen
+
+
 def _movie_details(tmdb_id: int) -> dict:
     from app.modules.themoviedb.tmdbv3api import Movie
 
-    data = Movie().details(tmdb_id) or {}
+    # append_to_response 拉 alternative_titles + translations（即别名表/also_known_as），
+    # 供英文种子名按别名兜底匹配；不加这个参数 tmdbv3api 默认只返回电影基础字段。
+    data = Movie().details(tmdb_id, append_to_response="alternative_titles,translations") or {}
     genres, anim = genre_info(data)
     return {
         "meta_title": data.get("title") or data.get("original_title") or "",
+        "original_title": data.get("original_title") or "",
+        "aliases": _alias_list(data, is_movie=True),
         "year": str(data.get("release_date") or "")[:4],
         "poster_path": data.get("poster_path") or "",
         "total_eps": 1,
@@ -450,12 +502,14 @@ def _movie_details(tmdb_id: int) -> dict:
 def _tv_details(tmdb_id: int, season: int | None) -> dict:
     from app.modules.themoviedb.tmdbv3api import TV
 
-    data = TV().details(tmdb_id) or {}
+    data = TV().details(tmdb_id, append_to_response="alternative_titles,translations") or {}
     seasons = clean_seasons(data.get("seasons"))
     total = pick_total(seasons, season)
     genres, anim = genre_info(data)
     return {
         "meta_title": data.get("name") or data.get("original_name") or "",
+        "original_title": data.get("original_name") or "",
+        "aliases": _alias_list(data, is_movie=False),
         "year": str(data.get("first_air_date") or "")[:4],
         "poster_path": data.get("poster_path") or "",
         "total_eps": total or int(data.get("number_of_episodes") or 0),
