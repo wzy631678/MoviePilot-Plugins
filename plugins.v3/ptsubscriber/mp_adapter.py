@@ -333,7 +333,10 @@ class MPBridge:
                     break
         else:
             for field in ("hash", "hashString", "info_hash", "infohash"):
-                val = getattr(row, field, "")
+                try:
+                    val = getattr(row, field, "")
+                except Exception:  # noqa: BLE001 - Transmission 对象缺字段抛 KeyError
+                    val = ""
                 if isinstance(val, str) and val.strip():
                     h = val
                     break
@@ -346,7 +349,10 @@ class MPBridge:
             if isinstance(row, dict):
                 val = row.get(field)
             else:
-                val = getattr(row, field, None)
+                try:
+                    val = getattr(row, field, None)
+                except Exception:  # noqa: BLE001 - Transmission 对象缺字段抛 KeyError
+                    val = None
             if val is not None and val != "":
                 return val
         return None
@@ -422,12 +428,14 @@ class MPBridge:
         """一条下载器任务的「完成时间」（Unix 秒，浮点）；读不到返回 None。
 
         qBittorrent 的 ``completed_on`` / ``completion_time``、Transmission 的
-        ``doneDate`` 是种子下完的 Unix 时间戳；下完做种中的任务靠它判断「老数据」
-        （早已下完的种子不再反复进待入库）。读不到时退回 ``added_on``（添加时间，
-        至少知道这任务有多老）。都读不到返回 None。
+        ``done_date`` / ``doneDate`` 是种子下完的 Unix 时间戳；下完做种中的任务靠
+        它判断「老数据」（早已下完的种子不再反复进待入库）。读不到时退回
+        ``added_on`` / ``added_date``（添加时间，至少知道这任务有多老）。都读不到返回 None。
+        注意 Transmission 对象字段是**下划线**命名（``done_date`` / ``added_date``），
+        不是驼峰（``doneDate``），两者都试。
         """
         for field in ("completed_on", "completion_time", "completedDate",
-                      "doneDate", "finished_time"):
+                      "completed_date", "doneDate", "done_date", "finished_time"):
             val = cls._task_row_value(row, (field,))
             try:
                 n = float(val)
@@ -435,7 +443,8 @@ class MPBridge:
                 continue
             if n > 0:
                 return n
-        for field in ("added_on", "added_date", "addedDate", "create_time"):
+        for field in ("added_on", "added_date", "addedDate", "added_at",
+                      "create_time", "created_at"):
             val = cls._task_row_value(row, (field,))
             try:
                 n = float(val)
