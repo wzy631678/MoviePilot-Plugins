@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.153"
+    plugin_version = "1.10.154"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -921,10 +921,11 @@ class PtSubscriber(_PluginBase):
         return "vue", "dist/assets"
 
     def get_sidebar_nav(self) -> List[Dict[str, Any]]:
-        """左侧导航两个入口：任务墙 + 找资源。
+        """左侧导航三个入口：任务墙 + 找资源 + 运行记录。
 
-        找资源以前是插件页里的一个 tab，和工具条按钮重复；现在独立成一页，
-        nav_key=search 进去只渲染搜索面板（前端的 AppPage 按 navKey 分支）。
+        找资源 / 运行记录以前只是插件页里的 tab（或得先点进插件页再切），现在各自
+        独立成一页：nav_key=search / logs 进去只渲染对应面板（前端 AppPage 按
+        navKey 分支，联邦入口 ./AppPageLogs 单独暴露，避免白页）。
         """
         if not self.get_state():
             return []
@@ -944,6 +945,14 @@ class PtSubscriber(_PluginBase):
                 "section": "subscribe",
                 "permission": "subscribe",
                 "order": 21,
+            },
+            {
+                "nav_key": "logs",
+                "title": "运行记录",
+                "icon": "mdi-history",
+                "section": "subscribe",
+                "permission": "subscribe",
+                "order": 22,
             },
         ]
 
@@ -1922,7 +1931,7 @@ class PtSubscriber(_PluginBase):
             {"path": "/subs", "endpoint": self.api_subs, "methods": ["GET"], "summary": "订阅列表"},
             {"path": "/logs", "endpoint": self.api_logs, "methods": ["GET"], "summary": "运行日志与命中"},
             {"path": "/ingest/now", "endpoint": self.api_ingest_now, "methods": ["POST"], "summary": "手动刮削入库（兜底：按订阅 TMDB 身份立即触发整理）"},
-            {"path": "/ingest/batch", "endpoint": self.api_ingest_batch, "methods": ["POST"], "summary": "待入库批量手动刮削入库（发确认消息，回「确认入库」按身份入库）"},
+            {"path": "/ingest/batch", "endpoint": self.api_ingest_batch, "methods": ["POST"], "summary": "待入库批量手动刮削入库（发确认消息，回「确认入库」或 是/确认/好的/确定 按身份入库）"},
             {"path": "/probe", "endpoint": self.api_probe, "methods": ["GET"], "summary": "自检"},
             {"path": "/debug", "endpoint": self.api_debug, "methods": ["GET"], "summary": "临时排障：下载器配置与任务"},
             {"path": "/meta/refresh", "endpoint": self.api_meta_refresh, "methods": ["POST"], "summary": "同步海报与总集数"},
@@ -3876,8 +3885,8 @@ class PtSubscriber(_PluginBase):
             e = pending[0]
             kind_cn = "电影" if str(e["kind"]) == "movie" else "剧集"
             text = (f"《{e['name']}》({kind_cn})已下载完成，是否刮削入库？\n"
-                    f"回「确认入库」我就按订阅的 TMDB 身份刮削入库（入库目录用 "
-                    f"MoviePilot 设置里的目录）；\n不回复或回「否」就不动它。")
+                    f"回「确认入库」或直接回「是」「确认」「好的」「确定」我就按订阅的 TMDB 身份"
+                    f"刮削入库（入库目录用 MoviePilot 设置里的目录）；\n不回复或回「否」就不动它。")
         else:
             lines = [f"有 {len(pending)} 部下载完成待刮削入库："]
             for i, e in enumerate(pending, 1):
@@ -3885,8 +3894,8 @@ class PtSubscriber(_PluginBase):
                 lines.append(f"{i}. 《{e['name']}》({kind_cn})")
             lines.append("回「1 确认」/「1 是」挑第 1 条入库（数字换别的）；"
                          "或「确认入库 片名」；\n"
-                         "要一次全入库就回「全部整理」；入库目录用 MoviePilot 设置里的目录，"
-                         "不回复就不动它。")
+                         "要一次全入库就回「全部整理」，直接回「是」「确认」「好的」「确定」也一样；"
+                         "入库目录用 MoviePilot 设置里的目录，不回复就不动它。")
             text = "\n".join(lines)
         ok = bool(self._notify("刮削入库确认", text).get("ok"))
         if ok:
@@ -3994,36 +4003,38 @@ class PtSubscriber(_PluginBase):
     def _ingest_confirm_reply(self, raw: str) -> Optional[str]:
         """处理「确认入库」的聊天回复；返回要回发的文案，不认识返回 None。
 
+        v1.10.154：不再只认「确认入库」——直接回「是 / 确认 / 好的 / 确定」这类短确认词
+        也算（单条、多条待确认共用）。多条挂起时裸确认直接一次全部入库，和「全部整理」
+        一样，不用再挑；只想入其中一条仍可回「1 确认」或「确认入库 片名」。
+
         - 没有待确认 → 提示没有；
         - 唯一一条 → 直接触发；
-        - 多条 → 列出片名，让用户「确认入库 片名」；
-        - ``确认入库 片名`` → 按片名匹配触发。
+        - 多条 → 裸确认全部触发；``确认入库 片名`` 按片名匹配触发。
         """
         body = str(raw or "").strip()
-        # 「确认入库 xxx」：body 里去掉动词后的片名
-        needle = body
-        for verb in ("确认入库", "刮削入库", "确认刮削", "入库"):
-            if body == verb:
-                needle = ""
-                break
-            if body.startswith(verb):
-                needle = body[len(verb):].strip()
-                break
+        ack = self._ingest_ack_rest(body)
+        if ack is not None:
+            needle = ack
+        else:
+            # 「确认入库 xxx」：body 里去掉动词后的片名
+            needle = body
+            for verb in ("确认入库", "刮削入库", "确认刮削", "入库"):
+                if body == verb:
+                    needle = ""
+                    break
+                if body.startswith(verb):
+                    needle = body[len(verb):].strip()
+                    break
         # v1.10.152：「确认入库 全部 / 所有」= 全部整理
         if re.sub(r"\s+", "", needle) in ("全部", "所有", "全都",
                                            "全部整理", "全部确认", "全部入库"):
             return self._ingest_confirm_all()
         entries = self._ingest_confirm_entries(needle)
         if not entries:
-            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「确认入库」即可。"
+            return "当前没有待确认的刮削入库。下载完成后我会发「刮削入库确认」，回「确认入库」或「是」「确认」「好的」「确定」即可。"
         if len(entries) > 1 and not needle:
-            lines = ["有 " + str(len(entries)) + " 条待确认刮削入库："]
-            for i, e in enumerate(entries, 1):
-                kind_cn = "电影" if str(e.get("kind")) == "movie" else "剧集"
-                lines.append(f"{i}. 《{e.get('name')}》({kind_cn})")
-            lines.append("回「1 确认」/「1 是」挑第 1 条；或「确认入库 片名」；"
-                         "回「全部整理」一次全入库；回「取消」就不动。")
-            return "\n".join(lines)
+            # v1.10.154：多条挂起时裸确认（是 / 确认 / 好的 / 确定 / 确认入库）直接全部入库
+            return self._ingest_confirm_all()
         entry = entries[0]
         ok, msg = self._do_ingest_confirmed(entry)
         name = str(entry.get("name") or "")
@@ -7304,6 +7315,23 @@ class PtSubscriber(_PluginBase):
             self._remote_post(channel, source, userid, reply, username=username)
             return True
 
+        # v1.10.154：「是 / 确认 / 好的 / 确定」这类短确认词也确认刮削入库（多条一样，
+        # 直接全入库）。只在确实有待确认条目、且当前不在订阅 / 找资源的待选对话里才接管：
+        # 「确定」要留给订阅第二屏，普通聊天的「好的」「是」也不能被抢走。
+        ack = self._ingest_ack_rest(raw)
+        if ack is not None and not self._pending.get(key) and not self._pending_dl.get(key):
+            ack_clean = re.sub(r"\s+", "", ack)
+            if ack_clean in ("全部", "所有", "全都", "全部整理", "全部确认", "全部入库"):
+                take = True
+            elif ack:
+                take = bool(self._ingest_confirm_entries(ack))
+            else:
+                take = bool(self._ingest_confirm_entries())
+            if take:
+                reply = self._ingest_confirm_reply(raw)
+                self._remote_post(channel, source, userid, reply, username=username)
+                return True
+
         # 「1 确认 / 1是 / 1.入库 / 1入库」：多条待确认刮削入库时按序号挑第几条。
         # 带「确认/是/入库/刮削」动词必然无歧义；裸数字只有当前真有待确认刮削才接管
         # （否则留给订阅列表/序号选择）。
@@ -7394,6 +7422,37 @@ class PtSubscriber(_PluginBase):
     _INGEST_ALL_RE = re.compile(
         r"^(?:全部|所有|全都)\s*(?:确认|整理|入库|刮削|刮削入库|确认入库|确认刮削|整理入库)"
         r"|^(?:确认|整理|入库|刮削)\s*(?:全部|所有)$")
+    # v1.10.154：刮削入库确认的短确认词。用户原话：「不用这么死板，回复可以
+    # （是 确认 好的 确定），多个种子确认回复也一样沿用」。
+    _INGEST_ACK_RE = re.compile(
+        r"^(?P<ack>确认入库|刮削入库|确认刮削|确认|确定|是的|是啊|是呀|是|"
+        r"对的|对啊|对|好的|好滴|好嘞|好吧|好|嗯+|行吧|行|可以的|可以|没毛病|没问题|"
+        r"okay|ok|yes|y)(?P<tail>.*)$",
+        re.IGNORECASE,
+    )
+    _INGEST_ACK_PARTICLES = ("吧", "啊", "呀", "呢", "哦", "哈", "啦", "了", "滴", "嘛")
+
+    @classmethod
+    def _ingest_ack_rest(cls, raw: str) -> Optional[str]:
+        """解析刮削入库确认的短回复：不是短确认词返回 None；裸确认返回 ``""``；
+        「确认 片名」返回片名。
+
+        「好的我看看」「确定吗」「是否可以」这种带后续话的普通聊天不算，避免误确认。
+        """
+        s = str(raw or "").strip().strip("。.!！~～？?，, ")
+        if not s:
+            return None
+        m = cls._INGEST_ACK_RE.match(s)
+        if not m:
+            return None
+        raw_tail = m.group("tail") or ""
+        tail = raw_tail.strip()
+        if not tail or tail in cls._INGEST_ACK_PARTICLES:
+            return ""
+        # 片名必须用空格 / 标点隔开；连着写的字当普通聊天（如「好的收到」「确定不改」）
+        if not re.match(r"^[\s,，、:：]", raw_tail):
+            return None
+        return tail.lstrip(" ,，、:：").strip("《》「」\"'“” ,，、:：")
 
     def _sub_op_text(self, raw: str, key: str) -> Optional[str]:
         """订阅操作：认得出就执行并回详情，认不出返回 None。"""

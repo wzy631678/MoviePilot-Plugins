@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.68';
+const UI_VERSION = '1.5.69';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1137,9 +1137,11 @@ function isDark() {
 export function mountUI(root, api, opts) {
   // wall：侧栏「定时订阅下载」入口，只渲染任务墙
   // search：侧栏「找资源」入口，独立一页，只渲染找资源面板（不用先选订阅）
-  // 两者都不带 tabbar —— 找资源现在有自己的侧栏入口，页面里再放一个纯属重复
+  // logs：侧栏「运行记录」入口，独立一页，只渲染运行记录（下载中 / 待入库 / 已下载资源）
+  // 三者都不带 tabbar —— 各有自己的侧栏入口，页面里再放 tab 纯属重复
   const wallOnly = !!(opts && opts.mode === 'wall');
   const searchOnly = !!(opts && opts.mode === 'search');
+  const logsOnly = !!(opts && opts.mode === 'logs');
   root.innerHTML = '';
   root.classList.add('pts-root');
   root.classList.toggle('pts-dark', isDark());
@@ -1150,7 +1152,7 @@ export function mountUI(root, api, opts) {
   const state = {
     options: null, subs: [], logs: [], hits: [], downloading: [], selfaddDone: [], logDays: 3,
     result: null, selected: new Set(), probe: null,
-    tab: searchOnly ? 'search' : 'subs', prefix: null,
+    tab: searchOnly ? 'search' : (logsOnly ? 'logs' : 'subs'), prefix: null,
     // 任务墙分区：active=订阅中，done=已完结（归档记录，不再补搜）
     viewTab: 'active',
     searchedMeta: null,   // 找资源页：搜索时 TMDB 认准的作品（用于给结果标注是否对得上）
@@ -1168,14 +1170,16 @@ export function mountUI(root, api, opts) {
 
   const head = el('div', 'pts-head');
   const logo = el('div', 'pts-logo');
-  logo.append(iconEl(searchOnly ? 'search' : 'bolt', 20));
+  logo.append(iconEl(searchOnly ? 'search' : (logsOnly ? 'clock' : 'bolt'), 20));
   const headMid = el('div', 'pts-head-mid');
-  headMid.append(el('h2', '', searchOnly ? '找资源' : '定时订阅下载'),
+  headMid.append(el('h2', '', searchOnly ? '找资源' : (logsOnly ? '运行记录' : '定时订阅下载')),
     el('p', '', searchOnly
       ? '到站点找资源 · 搜到勾选就能下，不用先建任务'
-      : (wallOnly
-        ? '任务墙 · 按 TMDB 推荐更新时间到指定站点搜资源'
-        : '按 TMDB 推荐更新时间到指定站点搜资源，也可自己定每天/每周几点')));
+      : (logsOnly
+        ? '下载中 · 待入库 · 已下载资源，不用先点进插件页再切 tab'
+        : (wallOnly
+          ? '任务墙 · 按 TMDB 推荐更新时间到指定站点搜资源'
+          : '按 TMDB 推荐更新时间到指定站点搜资源，也可自己定每天/每周几点')));
   // 版本角标：界面长得不对时先看这里，确认浏览器是不是还在用旧缓存
   const verTag = el('span', 'pts-ver', 'v' + UI_VERSION);
   verTag.title = '界面版本；如果不是最新版，按 Ctrl+F5 强制刷新';
@@ -1222,10 +1226,12 @@ export function mountUI(root, api, opts) {
   root.append(head);
 
   let tabbar = null;
-  if (wallOnly || searchOnly) {
-    // 侧栏全页入口：一个页面只放一块面板（任务墙 / 找资源），省掉 tabbar
+  if (wallOnly || searchOnly || logsOnly) {
+    // 侧栏全页入口：一个页面只放一块面板（任务墙 / 找资源 / 运行记录），省掉 tabbar
     const p = el('div', 'pts-panel active');
-    if (searchOnly) panels.search = p; else panels.subs = p;
+    if (searchOnly) panels.search = p;
+    else if (logsOnly) panels.logs = p;
+    else panels.subs = p;
     root.append(p);
   } else {
     tabbar = el('div', 'pts-tabs');
@@ -1294,7 +1300,7 @@ export function mountUI(root, api, opts) {
   }
 
   // 首块面板：任务墙/订阅页是 subs，找资源独立页是 search
-  const homePanel = () => panels.subs || panels.search;
+  const homePanel = () => panels.subs || panels.search || panels.logs;
 
   async function boot() {
     try {
@@ -1315,8 +1321,19 @@ export function mountUI(root, api, opts) {
       }
       refreshQqTag();
       // 找资源页只要站点/下载器配置，订阅和日志都不需要（少两次查询）
+      // 运行记录页只要配置 + 日志，不用查订阅列表（少一次查询）
       if (searchOnly) {
         state.options = await call('GET', 'options');
+      } else if (logsOnly) {
+        const [options, logs] = await Promise.all([
+          call('GET', 'options'), call('GET', 'logs?live=0'),
+        ]);
+        state.options = options;
+        state.logs = logs.logs || [];
+        state.hits = logs.hits || [];
+        state.downloading = logs.downloading || [];
+        state.selfaddDone = logs.selfadd_done || [];
+        state.logDays = Number(logs.log_days) || 3;
       } else {
         // v1.10.150：首屏用 logs?live=0 只读本地台账（毫秒级），不等下载器实时查询。
         // 下载器连不上时实时查询一次要等 8 秒超时，以前首屏要 20 秒才出水。
@@ -1343,6 +1360,7 @@ export function mountUI(root, api, opts) {
 
   function renderAll() {
     if (searchOnly) { renderSearch(panels.search); return; }
+    if (logsOnly) { renderLogs(); return; }
     renderSubs();
     if (!wallOnly) { renderLogs(); renderDefs(); }
   }
@@ -1356,6 +1374,18 @@ export function mountUI(root, api, opts) {
   async function reloadAll() {
     // 找资源独立页不重画自己：刚搜出来的列表不能因为下完一条就被清掉
     if (searchOnly) return;
+    // 运行记录独立页：只拉日志重画这一块，不查订阅、不碰其它面板
+    if (logsOnly) {
+      const logs = await call('GET', 'logs?live=0');
+      state.logs = logs.logs || [];
+      state.hits = logs.hits || [];
+      state.downloading = logs.downloading || [];
+      state.selfaddDone = logs.selfadd_done || [];
+      state.logDays = Number(logs.log_days) || 3;
+      renderLogs();
+      setTimeout(() => { refreshLogsQuiet(true); }, 0);
+      return;
+    }
     // 任务墙模式只创建了 subs 面板，没有 logs 面板。以前这里无条件拉日志并
     // renderLogs()，会去写 undefined.innerHTML —— 下载明明成功了，前端却弹「执行失败」。
     const [subs, logs] = await Promise.all([
