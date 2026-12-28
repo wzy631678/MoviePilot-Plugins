@@ -697,6 +697,9 @@ class PtSubscriber(_PluginBase):
         # 自添（自己往下载器加的种子、不在插件台账里）的刮削入库追踪：
         # {hash: {name, downloader, save_path, ready_at, tmdb_id, kind, season, asked}}
         self._selfadd_pending: Dict[str, Dict[str, Any]] = {}
+        # v1.10.145：完成时间读不到的「未知老自添」（TR 做种中任务 done_date 缺失）
+        # 不追踪（不解析 TMDB / 不通知），用本集合去重避免反复扫。{hash: 首次看到时间}
+        self._selfadd_unknown_seen: Dict[str, float] = {}
         # 「要不要用 4K 替代」告知的限频：{订阅 id: 上次通知时间戳}
         self._fallback_notified: Dict[str, float] = {}
         # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
@@ -2673,6 +2676,18 @@ class PtSubscriber(_PluginBase):
                     if cutoff is None and ready_at is not None and now_dt is not None and (
                             now_dt - ready_at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
                         continue
+                    # v1.10.145：完成时间读不到（TR 老任务 done_date 缺失 / 为 0）的
+                    # 自添，无法证明是「新下完」，保守跳过——不解析 TMDB、不通知，
+                    # 避免 8000+ 个老做种任务刷屏。真正新下的任务 TR 会报 done_date，
+                    # 能读到；读不到的按未知老任务处理（gone 里也不追问）。
+                    # 用 _selfadd_unknown_seen 去重，不占 _selfadd_pending（不累积）。
+                    real_completed = self._ts_to_dt(row.get("completed_at"))
+                    if real_completed is None:
+                        if hh not in self._selfadd_unknown_seen:
+                            self._selfadd_unknown_seen[hh] = float(now_dt.timestamp()) if now_dt else 0.0
+                        # 若之前误设为 pending（旧版），清掉不追踪
+                        self._selfadd_pending.pop(hh, None)
+                        continue
                     if st is None:
                         st = {"name": name, "downloader": dn, "save_path": save_path,
                               "ready_at": now_dt, "tmdb_id": 0, "kind": "series",
@@ -2745,6 +2760,11 @@ class PtSubscriber(_PluginBase):
                                  f"若确认已入库可忽略；否则去插件页「下载中」确认。")
                     st["gone_notified"] = True
             self._selfadd_pending.pop(hh, None)
+        # v1.10.145：清理「未知老自添」里去下载器里已看不到的（任务真没了），
+        # 避免 _selfadd_unknown_seen 无限累积；仍在下载器的做种任务保留。
+        unknown_gone = [h for h in self._selfadd_unknown_seen if h not in live_hashes]
+        for hh in unknown_gone:
+            self._selfadd_unknown_seen.pop(hh, None)
         return len(ask_cands)
 
     @staticmethod
