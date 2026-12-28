@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.152"
+    plugin_version = "1.10.153"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -705,6 +705,10 @@ class PtSubscriber(_PluginBase):
         # {hash: {..., "state": "confirmed"|"done"}}。重启后不重复发确认 /
         # 已入库的不再进待入库、不再重复通知。首次用到时从 backend 懒加载。
         self._selfadd_state_cache: Optional[Dict[str, Dict[str, Any]]] = None
+        # v1.10.153：自添「见过下载中」持久化台账（backend key=selfadd_seen）：
+        # {hash: 首次见到它在下载中(done=False)的时间戳}。只有插件亲眼读到过下载中的
+        # 种子，之后下完才记成自添进待入库；首次扫描就已下完的老种子不记录。
+        self._selfadd_seen_cache: Optional[Dict[str, float]] = None
         # 「要不要用 4K 替代」告知的限频：{订阅 id: 上次通知时间戳}
         self._fallback_notified: Dict[str, float] = {}
         # 完结变通改过规格的告知：{订阅 id: 切换到的规格}，同规格只推一条
@@ -1165,14 +1169,186 @@ class PtSubscriber(_PluginBase):
                 if now - self._transfer_notified[k] > 3600:
                     self._transfer_notified.pop(k, None)
 
+    # ------------------------------------------------- 模块来源账本（v1.10.153）
+    # 需求：待入库 / 入库通知的来源必须区分 订阅 / 收资源 / 自添——
+    #   订阅 = 订阅模块触发下载的；收资源 = 「找资源 / 收资源（QQ 远程直下）」模块触发的；
+    #   只有**没有任何模块提交记录**的才是自添。
+    # 不能靠下载器里自己加的标签/分类（用户手动加也带标签，容易出错），也不能因为
+    # 台账 hits 被清理 / hash 缺失就把订阅、收资源误判成自添。所以模块提交时在这里
+    # 单独记一笔账（backend key=origin_state），后面分类全部以它兜底。
+    _ORIGIN_STATE_KEY = "origin_state"
+    _ORIGIN_BACKFILL_KEY = "origin_backfill_v1"
+    ORIGIN_STATE_LIMIT = 2000
+
+    @staticmethod
+    def _down_hash(hit: Any) -> str:
+        """从台账 / 账本记录里取种子 hash（小写）；没有返回空串。"""
+        if not isinstance(hit, dict):
+            return ""
+        for f in ("hash", "download_hash", "torrent_hash"):
+            v = str(hit.get(f) or "").strip().lower()
+            if v:
+                return v
+        return ""
+
+    def _origin_state(self) -> Dict[str, Dict[str, Any]]:
+        """读取模块提交来源账本（backend key=origin_state），内存缓存一份。
+
+        结构：``{hash: {hash, source, sub_id, name, sub, tmdb_id, kind, season, at}}``；
+        ``source`` 取 ``订阅``（有 sub_id）或 ``收资源``（找资源 / QQ 远程直下）。
+        """
+        cache = getattr(self, "_origin_state_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            raw = self.store.backend.load(self._ORIGIN_STATE_KEY, {})
+        except Exception as exc:  # noqa: BLE001 - 读不到按空账本
+            logger.debug(f"[{self.plugin_name}] 来源账本读取失败：{type(exc).__name__}: {exc}")
+            raw = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                hh = str(k or "").strip().lower()
+                if hh and isinstance(v, dict):
+                    out[hh] = dict(v)
+        self._origin_state_cache = out
+        return out
+
+    def _origin_state_save(self) -> None:
+        """写回来源账本（只保留最近 ``ORIGIN_STATE_LIMIT`` 条）。"""
+        state = getattr(self, "_origin_state_cache", None)
+        if not isinstance(state, dict):
+            return
+        limit = int(getattr(self, "ORIGIN_STATE_LIMIT", 2000) or 2000)
+        if len(state) > limit:
+            keys = sorted(state, key=lambda k: str((state.get(k) or {}).get("at") or ""))
+            for k in keys[: len(keys) - limit]:
+                state.pop(k, None)
+        try:
+            self.store.backend.save(self._ORIGIN_STATE_KEY, state)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 来源账本写入失败：{type(exc).__name__}: {exc}")
+
+    def _origin_record_of(self, hit: dict, source: str = "") -> Optional[dict]:
+        """台账 / 提交信息 → 账本记录（不落盘）。"""
+        if not isinstance(hit, dict):
+            return None
+        hh = self._down_hash(hit)
+        if not hh:
+            return None
+        sub_id = str(hit.get("sub_id") or "").strip()
+        src = str(source or "").strip()
+        if src not in ("订阅", "收资源"):
+            src = "订阅" if sub_id else "收资源"
+        try:
+            tid = int(hit.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tid = 0
+        name = ""
+        for f in ("show", "name", "sub", "title"):
+            raw = str(hit.get(f) or "").strip()
+            if raw and raw not in ("手动下载", "远程直下", "订阅先手"):
+                name = raw
+                break
+        if not name:
+            name = str(hit.get("sub") or hit.get("name") or "").strip()
+        return {
+            "hash": hh,
+            "source": src,
+            "sub_id": sub_id,
+            "name": name,
+            "sub": str(hit.get("sub") or "").strip(),
+            "tmdb_id": tid,
+            "kind": "movie" if str(hit.get("kind") or "") == "movie" else "series",
+            "season": hit.get("season"),
+            "at": self._now_text(),
+        }
+
+    def _record_origin(self, hit: dict, source: str = "") -> None:
+        """模块提交下载（订阅 / 找资源 / QQ 远程直下）时记一笔来源账本。"""
+        try:
+            self._ensure_origin_backfill()
+        except Exception:  # noqa: BLE001 - 回填失败不影响本次记账
+            pass
+        rec = self._origin_record_of(hit, source)
+        if not rec:
+            return
+        state = self._origin_state()
+        prev = state.get(rec["hash"]) or {}
+        if isinstance(prev, dict) and prev.get("source") in ("订阅", "收资源"):
+            # 同一条种子多次提交：订阅优先（订阅追更提交过就按订阅算）
+            if prev.get("source") == "订阅" or rec["source"] != "订阅":
+                rec["at"] = str(prev.get("at") or rec["at"])
+                rec["source"] = str(prev.get("source") or rec["source"])
+                if not rec.get("sub_id"):
+                    rec["sub_id"] = str(prev.get("sub_id") or "")
+                if not rec.get("name"):
+                    rec["name"] = str(prev.get("name") or "")
+                if not rec.get("tmdb_id"):
+                    rec["tmdb_id"] = prev.get("tmdb_id") or 0
+                if rec.get("season") in (None, ""):
+                    rec["season"] = prev.get("season")
+        state[rec["hash"]] = rec
+        self._origin_state_save()
+
+    def _ensure_origin_backfill(self) -> None:
+        """升级时从现有台账 hits 回填来源账本（一次性；之后新提交都走 _record_origin）。"""
+        try:
+            done = str(self.store.backend.load(self._ORIGIN_BACKFILL_KEY, "") or "")
+        except Exception:  # noqa: BLE001
+            done = ""
+        if done == "1":
+            return
+        state = self._origin_state()
+        changed = False
+        try:
+            hits = self.store.hits()
+        except Exception:  # noqa: BLE001
+            hits = []
+        for hit in hits or []:
+            if not isinstance(hit, dict):
+                continue
+            hh = self._down_hash(hit)
+            if not hh or hh in state:
+                continue
+            rec = self._origin_record_of(hit)
+            if rec:
+                rec["at"] = str(hit.get("at") or rec.get("at") or "")
+                state[hh] = rec
+                changed = True
+        if changed:
+            self._origin_state_save()
+        try:
+            self.store.backend.save(self._ORIGIN_BACKFILL_KEY, "1")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _origin_source_of(self, hit: dict,
+                          origin_state: Optional[dict] = None) -> str:
+        """台账记录的来源标签：优先来源账本，退台账 sub_id 判断。"""
+        if origin_state is None:
+            try:
+                self._ensure_origin_backfill()
+            except Exception:  # noqa: BLE001
+                pass
+            origin_state = self._origin_state()
+        hh = self._down_hash(hit)
+        rec = (origin_state or {}).get(hh) if hh else None
+        if isinstance(rec, dict) and str(rec.get("source") or "") in ("订阅", "收资源"):
+            return str(rec["source"])
+        return "订阅" if str((hit or {}).get("sub_id") or "").strip() else "收资源"
+
     def _import_origin(self, tmdb_id: int, title: str, sub: dict | None,
-                       hits: list[dict] | None = None) -> tuple[str, str]:
-        """入库通知的来源三分类：订阅 / 资源 / 自添。
+                       hits: list[dict] | None = None,
+                       download_hash: str = "") -> tuple[str, str]:
+        """入库通知的来源三分类：订阅 / 收资源 / 自添。
 
         - 订阅：插件订阅自动追更入库的（有匹配订阅）；
-        - 资源：找资源页手动下载、QQ「收 片名」远程直下（台账里有提交记录但没挂订阅）；
-        - 自添：自己往下载器里加种子，MP 整理入库的（台账里根本没这条提交）。
-        返回 ``(标签, 显示名)``，通知里写成「订阅：xx / 资源：xx / 自添：xx」。
+        - 收资源：找资源页手动下载、QQ「收 片名」远程直下（模块提交记录里有，没挂订阅）；
+        - 自添：自己往下载器里加种子，MP 整理入库的（模块提交记录里根本没有这条）。
+        v1.10.153：来源以插件各模块的提交记录账本（origin_state，订阅 add_hit / 找资源
+        api_download / QQ 收资源 _dl_submit 时写入）兜底，不依赖下载器自己加的标签；
+        台账 hits 被清理了也仍按账本分类。返回 ``(标签, 显示名)``。
         """
         name = str(title or "").strip()
         if sub and (sub.get("tmdb_id") or sub.get("name")):
@@ -1182,6 +1358,38 @@ class PtSubscriber(_PluginBase):
                 hits = self.store.hits()
             except Exception:  # noqa: BLE001 - 读不到台账就当自添
                 hits = []
+        try:
+            self._ensure_origin_backfill()
+        except Exception:  # noqa: BLE001 - 账本读不到不影响分类
+            pass
+        origin_state = self._origin_state()
+        hh = str(download_hash or "").strip().lower()
+        # 1) 下载 hash 命中台账 / 模块来源账本：直接定订阅 / 收资源（台账被清也算）
+        if hh:
+            for hit in hits or []:
+                if not isinstance(hit, dict):
+                    continue
+                if str(hit.get("status") or "submitted") != "submitted":
+                    continue
+                hit_hash = ""
+                for f in ("hash", "download_hash", "torrent_hash"):
+                    v = str(hit.get(f) or "").strip().lower()
+                    if v:
+                        hit_hash = v
+                        break
+                if hit_hash != hh:
+                    continue
+                if str(hit.get("sub_id") or "").strip():
+                    return "订阅", str(hit.get("sub") or name).strip() or name
+                return "收资源", name
+            rec = origin_state.get(hh)
+            if isinstance(rec, dict):
+                src = str(rec.get("source") or "")
+                rname = str(rec.get("name") or rec.get("show") or name).strip() or name
+                if src == "订阅":
+                    return "订阅", rname
+                if src == "收资源":
+                    return "收资源", rname
         try:
             tid = int(tmdb_id or 0)
         except (TypeError, ValueError):
@@ -1210,19 +1418,45 @@ class PtSubscriber(_PluginBase):
             if str(hit.get("sub_id") or "").strip():
                 # 订阅提交过（订阅后来删了也算订阅来源）
                 return "订阅", str(hit.get("sub") or name).strip() or name
-            return "资源", name
+            return "收资源", name
+        # 2) 台账里没有了：用模块来源账本按 TMDB / 片名兜底（避免误判自添）
+        for rec in origin_state.values():
+            if not isinstance(rec, dict):
+                continue
+            src = str(rec.get("source") or "")
+            if src not in ("订阅", "收资源"):
+                continue
+            try:
+                rtid = int(rec.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                rtid = 0
+            same = bool(tid and rtid and tid == rtid)
+            if not same and want:
+                for key in ("name", "show", "title"):
+                    raw = str(rec.get(key) or "").strip()
+                    if not raw or raw in ("手动下载", "远程直下", "订阅先手"):
+                        continue
+                    if _norm_name(raw) == want:
+                        same = True
+                        break
+            if not same:
+                continue
+            rname = str(rec.get("name") or rec.get("show") or name).strip() or name
+            return ("订阅" if src == "订阅" else "收资源"), rname
         return "自添", name
 
     def _build_library_event_message(self, *, tmdb_id: int, title: str, year: str,
                                      kind: str, season: int | None, eps: list[int],
-                                     dest: str, sub: dict | None) -> tuple[str, str]:
+                                     dest: str, sub: dict | None,
+                                     download_hash: str = "") -> tuple[str, str]:
         """拼一条「实时入库」通知（事件驱动）。
 
         ``sub`` 非空表示属于插件订阅 → 标题前加「订阅推送」标记；为空则不带。
-        精简格式：来源（订阅 / 资源 / 自添）/ 集数或类型 / 状态 / 入库路径 / 时间。
+        精简格式：来源（订阅 / 收资源 / 自添）/ 集数或类型 / 状态 / 入库路径 / 时间。
         """
         now = self._now_text()
-        origin, origin_name = self._import_origin(tmdb_id, title, sub)
+        origin, origin_name = self._import_origin(
+            tmdb_id, title, sub, download_hash=download_hash)
         prefix = "订阅推送｜" if origin == "订阅" else ""
         ep_text = ""
         if kind == "movie":
@@ -1276,7 +1510,8 @@ class PtSubscriber(_PluginBase):
                 year=str(item.get("year") or ""),
                 kind=str(item.get("kind") or "series"),
                 season=item.get("season"), eps=eps,
-                dest=str(item.get("dest") or ""), sub=item.get("sub"))
+                dest=str(item.get("dest") or ""), sub=item.get("sub"),
+                download_hash=str(item.get("download_hash") or ""))
             self._notify(title, text)
         except Exception as exc:  # noqa: BLE001 - 推送失败不能搞挂事件总线/定时器
             logger.warning(f"[{self.plugin_name}] 实时入库通知失败"
@@ -1295,6 +1530,24 @@ class PtSubscriber(_PluginBase):
         for key in keys:
             self._flush_import_batch(key)
 
+    @staticmethod
+    def _transfer_hash(tinfo: Any) -> str:
+        """从整理事件 transferinfo 里取种子 hash（小写）；取不到返回空串。"""
+        if isinstance(tinfo, dict):
+            for key in ("download_hash", "hash", "downloadhash"):
+                v = str(tinfo.get(key) or "").strip().lower()
+                if v:
+                    return v
+            return ""
+        for key in ("download_hash", "hash", "downloadhash"):
+            try:
+                v = str(getattr(tinfo, key, "") or "").strip().lower()
+            except Exception:  # noqa: BLE001 - 属性访问异常按没有
+                v = ""
+            if v:
+                return v
+        return ""
+
     def _selfadd_handle_transfer(self, *, tmdb_id: int, kind: str, season: int = 0,
                                  title: str = "", tinfo: Any = None,
                                  sub: Optional[dict] = None) -> int:
@@ -1302,7 +1555,8 @@ class PtSubscriber(_PluginBase):
 
         匹配优先级：事件里的下载 hash 命中在追踪的自添；其次同一 TMDB 身份 / 类型
         （剧集同季）的在追踪自添；最后：事件来源判定为「自添」（订阅 / 收资源台账里
-        都没这条）且带下载 hash 时直接补记一条已完成。返回标记条数。
+        都没这条）且带下载 hash、且这条种子**经过插件记录过**（见过下载中 / 在追踪 /
+        已确认）时直接补记一条已完成。返回标记条数。
         """
         try:
             tmdb_id = int(tmdb_id or 0)
@@ -1313,20 +1567,7 @@ class PtSubscriber(_PluginBase):
             season = int(season or 0)
         except (TypeError, ValueError):
             season = 0
-        th = ""
-        if isinstance(tinfo, dict):
-            for key in ("download_hash", "hash", "downloadhash"):
-                th = str(tinfo.get(key) or "").strip().lower()
-                if th:
-                    break
-        else:
-            for key in ("download_hash", "hash", "downloadhash"):
-                try:
-                    th = str(getattr(tinfo, key, "") or "").strip().lower()
-                except Exception:  # noqa: BLE001 - 属性访问异常按没有
-                    th = ""
-                if th:
-                    break
+        th = self._transfer_hash(tinfo)
         state = self._selfadd_state()
         pending = self._selfadd_pending
         cands = set(pending.keys()) | {
@@ -1364,8 +1605,17 @@ class PtSubscriber(_PluginBase):
             self._mark_selfadd_done(hh, merged, name=title)
             marked += 1
         if not marked and th and tmdb_id:
+            # v1.10.153：只有经过插件读取记录过的自添（见过下载中 / 在追踪 / 已确认）
+            # 才补记「入库完毕」；没记录过的（原先就在下载器里下完的老种子）不记。
             try:
-                origin, _ = self._import_origin(tmdb_id, title, sub)
+                recorded = bool(self._selfadd_is_recorded(th, state.get(th)))
+            except Exception:  # noqa: BLE001
+                recorded = th in pending or th in state
+            if not recorded:
+                return marked
+            try:
+                origin, _ = self._import_origin(tmdb_id, title, sub,
+                                                download_hash=th)
             except Exception:  # noqa: BLE001
                 origin = ""
             if origin == "自添" and th not in state:
@@ -1375,6 +1625,178 @@ class PtSubscriber(_PluginBase):
                 }, name=title)
                 marked += 1
         return marked
+
+    def _sync_ingest_on_transfer(self, *, tmdb_id: int, kind: str, season: int = 0,
+                                 eps: Optional[list] = None, title: str = "",
+                                 download_hash: str = "",
+                                 sub: Optional[dict] = None) -> int:
+        """整理入库完成 → 同步「待入库」台账与订阅的已入库状态（v1.10.153）。
+
+        用户诉求：入库通知都提示「已入库（刮削完成）」了，待入库里的对应记录、
+        对应刮削 / 媒体库状态也要一起更新——完成的立刻移出待入库，下次不再和
+        「没刮削入库」的混在一起重复通知 / 重复刮削。
+
+        - 台账 hits：按下载 hash（或 TMDB + 类型 + 季）匹配未入库的提交，电影记
+          ``landed=True``，剧集把本次入库的集并入 ``landed_eps``（只增不减）；
+        - 订阅：剧集把集号并入 ``library_eps`` 并 ``mark_delivered``，标
+          ``lib_synced`` / ``lib_at``；电影记 ``lib_in=True / lib_synced=True /
+          lib_notified=True``；
+        - 清掉对应的待确认 / 已提醒标记，避免已完成的再出现在确认流程里。
+        返回本次同步改动的条数。
+        """
+        try:
+            tmdb_id = int(tmdb_id or 0)
+        except (TypeError, ValueError):
+            tmdb_id = 0
+        kind = "movie" if str(kind or "") == "movie" else "series"
+        try:
+            season = int(season or 0)
+        except (TypeError, ValueError):
+            season = 0
+        ep_set: set[int] = set()
+        for e in (eps or []):
+            try:
+                e = int(e)
+            except (TypeError, ValueError):
+                continue
+            if e > 0:
+                ep_set.add(e)
+        th = str(download_hash or "").strip().lower()
+        want_title = _norm_name(title) if title else ""
+        now_text = self._now_text()
+        changed = 0
+        matched_sub_ids: list[str] = []
+        # 1) 台账 hits：对应提交标已入库
+        try:
+            hits = self.store.hits()
+        except Exception:  # noqa: BLE001 - 台账读不到不影响订阅同步
+            hits = []
+        if hits:
+            updated: list[dict] = []
+            hits_changed = False
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    updated.append(hit)
+                    continue
+                if (str(hit.get("status") or "submitted") != "submitted"
+                        or self._hit_is_landed(hit)):
+                    updated.append(hit)
+                    continue
+                h = self._down_hash(hit)
+                matched = bool(th and h and th == h)
+                hkind = "movie" if str(hit.get("kind") or "") == "movie" else "series"
+                if not matched and tmdb_id:
+                    try:
+                        htid = int(hit.get("tmdb_id") or 0)
+                    except (TypeError, ValueError):
+                        htid = 0
+                    if htid and htid == tmdb_id and hkind == kind:
+                        if kind == "movie":
+                            matched = True
+                        else:
+                            raw_s = hit.get("season")
+                            try:
+                                hs = int(raw_s) if raw_s not in (None, "") else 0
+                            except (TypeError, ValueError):
+                                hs = 0
+                            matched = (not hs or not season or hs == season)
+                if not matched and not tmdb_id and want_title and hkind == kind:
+                    for f in ("show", "sub"):
+                        raw = str(hit.get(f) or "").strip()
+                        if not raw or raw in ("手动下载", "远程直下", "订阅先手"):
+                            continue
+                        if _norm_name(raw) == want_title:
+                            matched = True
+                            break
+                if not matched:
+                    updated.append(hit)
+                    continue
+                new_hit = dict(hit)
+                if hkind == "movie" or kind == "movie":
+                    new_hit["landed"] = True
+                else:
+                    all_eps = _ep_numbers(hit.get("all_eps") or []) or self._hit_eps(hit)
+                    if not all_eps and ep_set:
+                        all_eps = sorted(ep_set)
+                    if ep_set:
+                        mark = sorted(set(ep_set) & set(all_eps)) if all_eps else sorted(ep_set)
+                    else:
+                        # 事件没带集号：只覆盖一集的提交能确定就是它；多集先不动等对账
+                        mark = list(all_eps) if len(all_eps) == 1 else []
+                    if not mark:
+                        updated.append(hit)
+                        continue
+                    landed = sorted(set(_ep_numbers(hit.get("landed_eps") or [])) | set(mark))
+                    new_hit["landed_eps"] = landed
+                    new_hit["all_eps"] = all_eps
+                    if len(landed) == 1:
+                        new_hit["episode"] = landed[0]
+                        new_hit["episodes"] = []
+                    else:
+                        new_hit["episode"] = None
+                        new_hit["episodes"] = landed
+                    new_hit["pack"] = len(landed) > 1
+                new_hit["landed_at"] = now_text
+                updated.append(new_hit)
+                hits_changed = True
+                changed += 1
+                sid_hit = str(hit.get("sub_id") or "").strip()
+                if sid_hit and sid_hit not in matched_sub_ids:
+                    matched_sub_ids.append(sid_hit)
+                hk = str(hit.get("dedup_key") or hit.get("hash") or hit.get("path") or "")
+                if hk:
+                    self._ingest_ask_notified.pop(hk, None)
+                    self._pending_ingest.pop(hk, None)
+            if hits_changed:
+                try:
+                    self.store.save_hits(updated)
+                except Exception as exc:  # noqa: BLE001
+                    logger.info(f"[{self.plugin_name}] 入库同步台账写回失败："
+                                f"{type(exc).__name__}: {exc}")
+        # 2) 订阅状态同步（事件匹配到的订阅；没有则看命中台账挂的订阅）
+        subs_to_sync: list[dict] = []
+        if isinstance(sub, dict) and str(sub.get("id") or "").strip():
+            subs_to_sync.append(sub)
+        elif matched_sub_ids:
+            for sid_hit in matched_sub_ids[:3]:
+                try:
+                    got_sub = self.store.get_sub(sid_hit)
+                except Exception:  # noqa: BLE001
+                    got_sub = None
+                if isinstance(got_sub, dict) and got_sub:
+                    subs_to_sync.append(got_sub)
+        for sub_row in subs_to_sync:
+            sid = str(sub_row.get("id") or "").strip()
+            if not sid:
+                continue
+            try:
+                cur = self.store.get_sub(sid) or sub_row
+            except Exception:  # noqa: BLE001
+                cur = sub_row
+            try:
+                if kind == "movie" or str(cur.get("kind") or "series") == "movie":
+                    fields = {"lib_in": True, "lib_synced": True,
+                              "lib_notified": True, "lib_at": now_text}
+                    if not cur.get("lib_in") or not cur.get("lib_synced") \
+                            or not cur.get("lib_notified") or cur.get("lib_at") != now_text:
+                        self.store.set_sub_fields(sid, **fields)
+                        changed += 1
+                else:
+                    cur_lib = sorted({int(x) for x in (cur.get("library_eps") or [])})
+                    merged = sorted(set(cur_lib) | ep_set) if ep_set else cur_lib
+                    fields: dict = {"lib_synced": True, "lib_at": now_text}
+                    if merged != cur_lib:
+                        fields["library_eps"] = merged
+                    if (fields.get("library_eps") is not None
+                            or not cur.get("lib_synced") or cur.get("lib_at") != now_text):
+                        self.store.set_sub_fields(sid, **fields)
+                        changed += 1
+                    if ep_set:
+                        self.store.mark_delivered(sid, sorted(ep_set))
+            except Exception as exc:  # noqa: BLE001 - 单条订阅同步失败不影响其它
+                logger.debug(f"[{self.plugin_name}] 入库同步订阅状态失败："
+                             f"{type(exc).__name__}: {exc}")
+        return changed
 
     @_register(_TRANSFER_COMPLETE_EVENT)
     def on_transfer_complete(self, event: Any) -> None:
@@ -1446,6 +1868,8 @@ class PtSubscriber(_PluginBase):
 
         # 属于插件订阅？
         sub = self._sub_match_by_tmdb(tmdb_id, season, is_movie)
+        # v1.10.153：整理入库事件里的下载 hash（台账 / 来源账本 / 自添全部按它对上）
+        th = self._transfer_hash(tinfo)
         # v1.10.152：整理入库完成——不管推送开不开，都把自添种子记为「入库完毕」
         # （及时移出待入库，之后不再发确认 / 提醒）。
         try:
@@ -1454,6 +1878,16 @@ class PtSubscriber(_PluginBase):
                 season=season or 0, title=title, tinfo=tinfo, sub=sub)
         except Exception as exc:  # noqa: BLE001 - 自添记账失败不能搞挂入库通知
             logger.debug(f"[{self.plugin_name}] 自添入库事件记账跳过：{type(exc).__name__}: {exc}")
+        # v1.10.153：入库完成 → 同步待入库台账（landed / landed_eps，立刻移出待入库）
+        # 与订阅媒体库状态（library_eps / delivered_eps / lib_synced），已经入库的
+        # 不再混在「没刮削入库」里重复通知 / 重复刮削。
+        try:
+            self._sync_ingest_on_transfer(
+                tmdb_id=tmdb_id, kind="movie" if is_movie else "series",
+                season=season or 0, eps=eps, title=title,
+                download_hash=th, sub=sub)
+        except Exception as exc:  # noqa: BLE001 - 状态同步失败不能搞挂入库通知
+            logger.debug(f"[{self.plugin_name}] 入库状态同步跳过：{type(exc).__name__}: {exc}")
         # 入库刮削推送主开关（默认关）：关着就一律不推（订阅和非订阅都不推）
         if not self._notify_library_push:
             return
@@ -1472,7 +1906,7 @@ class PtSubscriber(_PluginBase):
         self._queue_import_event(batch_key, {
             "tmdb_id": tmdb_id, "title": title, "year": year,
             "kind": "movie" if is_movie else "series", "season": season,
-            "eps": eps, "dest": dest, "sub": sub,
+            "eps": eps, "dest": dest, "sub": sub, "download_hash": th,
         })
 
     def get_service(self) -> Optional[List[dict]]:
@@ -2535,6 +2969,10 @@ class PtSubscriber(_PluginBase):
     _SELFADD_STATE_KEY = "selfadd_state"
     SELFADD_DONE_LIMIT = 300         # 已入库的自添记录最多留 300 条（按最近时间）
     SELFADD_CHECK_GAP = 20           # 已下完的自添每 20 秒回读一次整理结果（及时移出待入库）
+    # v1.10.153：自添「见过下载中」持久化台账（只有插件亲眼读到过下载中的种子，
+    # 下完才记成自添；默认未选下载器时不读取任何下载器任务，也不记录）
+    _SELFADD_SEEN_KEY = "selfadd_seen"
+    SELFADD_SEEN_LIMIT = 2000        # 最多留 2000 条（按最近见过时间裁剪）
 
     def _install_ingest_job(self) -> None:
         """装「下载完马上触发整理」巡检：开机 90 秒后先跑一遍，之后每 30 秒一次。"""
@@ -2615,7 +3053,10 @@ class PtSubscriber(_PluginBase):
         skip_fix = ("mismatch", "failed", "wrong", "retrying")
         cands: list[tuple[dict, dict, int, str, str]] = []
         # v1.10.151：固定设置里的「关注下载器」优先于插件设置（只刮削关注下载器）
+        # v1.10.153：没勾关注下载器 = 不关注任何下载器 → 不自动刮削
         watch_dls = self._watch_downloaders()
+        if not watch_dls:
+            return 0
         for hit in hits:
             if not isinstance(hit, dict):
                 continue
@@ -2631,11 +3072,11 @@ class PtSubscriber(_PluginBase):
             p = str(hit.get("path") or "").strip()
             sub = subs.get(str(hit.get("sub_id") or "")) or {}
             # v1.10.146：只自动刮削用户勾选「启用自动入库」的下载器；
-            # 保种用 / 路径不同的下载器（如只做种）不自动刮削。下载器名取不到时保守放行。
-            if watch_dls:
-                _dn = str(hit.get("downloader") or sub.get("downloader_id") or "").strip()
-                if _dn and _dn not in watch_dls:
-                    continue
+            # 保种用 / 路径不同的下载器（如只做种）不自动刮削。
+            # v1.10.153：没记下载器名 / 没勾也视为不关注。
+            _dn = str(hit.get("downloader") or sub.get("downloader_id") or "").strip()
+            if _dn not in watch_dls:
+                continue
             try:
                 tid = int(hit.get("tmdb_id") or sub.get("tmdb_id") or 0)
             except (TypeError, ValueError):
@@ -2766,11 +3207,26 @@ class PtSubscriber(_PluginBase):
         for hit in hits:
             if not isinstance(hit, dict):
                 continue
-            for f in ("hash", "download_hash", "torrent_hash"):
-                v = str(hit.get(f) or "").strip().lower()
-                if v:
-                    known.add(v)
+            hh_hit = self._down_hash(hit)
+            if hh_hit:
+                known.add(hh_hit)
+        # v1.10.153：来源账本里有的 hash（模块提交过、台账可能被清）不是自添
+        try:
+            self._ensure_origin_backfill()
+        except Exception:  # noqa: BLE001 - 回填失败不影响追踪
+            pass
+        try:
+            known |= set(self._origin_state().keys())
+        except Exception:  # noqa: BLE001 - 账本读不到按没有
+            pass
+        try:
+            seen_map = self._selfadd_seen()
+        except Exception:  # noqa: BLE001 - 已见台账读不到按空
+            seen_map = {}
         done_map = self._selfadd_state()
+        watch_dls = self._watch_downloaders()
+        if not watch_dls:
+            return 0        # v1.10.153：没勾「关注下载器」→ 不读取任何下载器任务
         if full is None:
             full = self._task_full_map()
         if not full:
@@ -2786,13 +3242,13 @@ class PtSubscriber(_PluginBase):
         # 本轮下载器里还能看到的 hash 集合（跨下载器并集）
         live_hashes: set[str] = set()
         ask_cands: list[tuple[dict, dict]] = []
-        watch_dls = self._watch_downloaders()
         for dn, tasks in full.items():
             if not isinstance(tasks, dict):
                 continue
             # v1.10.146：只追踪用户勾选「启用自动入库」的下载器；保种用下载器不刮削。
             # v1.10.151：固定设置里的「关注下载器」优先。
-            if watch_dls and dn not in watch_dls:
+            # v1.10.153：没勾任何下载器 → 上面已返回 0。
+            if dn not in watch_dls:
                 continue
             for h, row in tasks.items():
                 hh = str(h or "").strip().lower()
@@ -2800,7 +3256,7 @@ class PtSubscriber(_PluginBase):
                     continue
                 live_hashes.add(hh)
                 if hh in known:
-                    continue        # 在插件台账里 = 订阅 / 收资源，走主流程
+                    continue        # 在插件台账 / 来源账本里 = 订阅 / 收资源，走主流程
                 if str((done_map.get(hh) or {}).get("state") or "") == "done":
                     continue        # v1.10.152：已入库完毕 → 不再追踪、不再进待入库
                 done = row.get("done")
@@ -2808,6 +3264,13 @@ class PtSubscriber(_PluginBase):
                 save_path = str(row.get("save_path") or "").strip()
                 st = self._selfadd_pending.get(hh)
                 if done is True:
+                    # v1.10.153：只有插件记录过的（见过下载中 / 在追踪 / 已确认）才
+                    # 记录；首次扫描就已下完的老种子直接跳过（不建 pending、不通知、
+                    # 不记 unknown_seen），并清掉残留 pending。
+                    if (hh not in seen_map and hh not in self._selfadd_pending
+                            and not done_map.get(hh)):
+                        self._selfadd_pending.pop(hh, None)
+                        continue
                     # v1.10.138：部署日截止点过滤——本版更新/安装日之前就已下完的
                     # 老自添（做种中任务永远在下载器里，对账不清）不再进「自添追踪」，
                     # 也就不会再被发「刮削入库确认」、不再刷屏。与 _selfadd_download_rows
@@ -2907,6 +3370,14 @@ class PtSubscriber(_PluginBase):
                         continue
                     ask_cands.append((self._selfadd_hit(hh, st), {}))
                 else:
+                    # v1.10.153：插件亲眼见过它在下载中 → 记入「已见」台账；
+                    # 之后下完才按自添追踪 / 进待入库（首次看到就下完的不算）。
+                    try:
+                        if seen_map.get(hh) is None:
+                            self._mark_selfadd_seen(hh)
+                            seen_map[hh] = time.time()
+                    except Exception:  # noqa: BLE001 - 记已见失败不拦追踪
+                        pass
                     # 还没下完：更新名字/路径（可能下完时已知道），重置 ready 计时
                     if st is None:
                         st = {"name": name, "downloader": dn, "save_path": save_path,
@@ -2984,6 +3455,80 @@ class PtSubscriber(_PluginBase):
             self.store.backend.save(self._SELFADD_STATE_KEY, state)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[{self.plugin_name}] 自添状态写入失败：{type(exc).__name__}: {exc}")
+
+    # ------------------------------------------- 「见过下载中」台账（v1.10.153）
+    def _selfadd_seen(self) -> Dict[str, float]:
+        """读取「插件亲眼见过下载中」的自添种子台账（backend key=selfadd_seen）。
+
+        只记录插件读到过 ``done=False``（下载中）且不在台账 / 来源账本里的种子；
+        它下完后才会被当成自添追踪 / 进待入库。首次扫描时就已下完的（原先就在
+        下载器里的老种子）不在台账里 → 不记录、不通知、不显示。
+        """
+        cache = getattr(self, "_selfadd_seen_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        out: Dict[str, float] = {}
+        try:
+            raw = self.store.backend.load(self._SELFADD_SEEN_KEY, {})
+        except Exception as exc:  # noqa: BLE001 - 读不到按空台账
+            logger.debug(f"[{self.plugin_name}] 自添已见台账读取失败：{type(exc).__name__}: {exc}")
+            raw = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                hh = str(k or "").strip().lower()
+                if not hh:
+                    continue
+                try:
+                    out[hh] = float(v or 0)
+                except (TypeError, ValueError):
+                    out[hh] = 0.0
+        self._selfadd_seen_cache = out
+        return out
+
+    def _selfadd_seen_save(self) -> None:
+        """写回「见过下载中」台账（超上限按最近时间裁剪）。"""
+        seen = getattr(self, "_selfadd_seen_cache", None)
+        if not isinstance(seen, dict):
+            return
+        limit = int(getattr(self, "SELFADD_SEEN_LIMIT", 2000) or 2000)
+        if len(seen) > limit:
+            for h in sorted(seen, key=lambda x: float(seen.get(x) or 0))[: len(seen) - limit]:
+                seen.pop(h, None)
+        try:
+            self.store.backend.save(self._SELFADD_SEEN_KEY, seen)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 自添已见台账写入失败：{type(exc).__name__}: {exc}")
+
+    def _mark_selfadd_seen(self, hh: str) -> bool:
+        """记一条「插件亲眼见过它在下载中」的自添种子；新记录返回 True。"""
+        hh = str(hh or "").strip().lower()
+        if not hh:
+            return False
+        seen = self._selfadd_seen()
+        if hh in seen:
+            return False
+        seen[hh] = time.time()
+        self._selfadd_seen_save()
+        return True
+
+    def _selfadd_is_recorded(self, hh: str, state_entry: Optional[dict] = None) -> bool:
+        """这条 hash 是否经过插件记录过（见过下载中 / 在追踪 / 已确认·已记状态）。"""
+        hh = str(hh or "").strip().lower()
+        if not hh:
+            return False
+        if hh in self._selfadd_pending:
+            return True
+        if state_entry is None:
+            try:
+                state_entry = self._selfadd_state().get(hh) or {}
+            except Exception:  # noqa: BLE001
+                state_entry = {}
+        if isinstance(state_entry, dict) and state_entry:
+            return True
+        try:
+            return hh in self._selfadd_seen()
+        except Exception:  # noqa: BLE001
+            return hh in self._selfadd_pending
 
     @staticmethod
     def _selfadd_int(v, default: int = 0) -> int:
@@ -4323,7 +4868,7 @@ class PtSubscriber(_PluginBase):
                 res = resolution_of(pick.get("attrs"))
                 site = pick.get("site") or pick.get("domain") or ""
                 title = pick.get("display_title") or pick.get("title") or ""
-                self.store.add_hit({
+                hit_row = {
                     "sub_id": sid, "sub": sub.get("name"),
                     "dedup_key": pick.get("key", ""),
                     "title": title,
@@ -4339,7 +4884,14 @@ class PtSubscriber(_PluginBase):
                     "status": "submitted",
                     # 站点 / 分辨率 / 集数 / 编码 / 字幕 / 大小 / 发布时间等
                     **_hit_extra(pick),
-                })
+                }
+                self.store.add_hit(hit_row)
+                try:
+                    # v1.10.153：订阅模块提交 → 记来源账本（待入库来源分类兜底）
+                    self._record_origin(hit_row, "订阅")
+                except Exception as exc:  # noqa: BLE001 - 记账失败不影响提交
+                    logger.debug(f"[{self.plugin_name}] 来源账本记录失败："
+                                 f"{type(exc).__name__}: {exc}")
                 # 记住这个站这次下的资源类型（编码/分辨率/字幕）：下次同站同集多版本时优先它
                 self.store.remember_pref(pick.get("domain") or site, pick.get("attrs"), title)
                 covered = row_episodes(pick)
@@ -6455,7 +7007,7 @@ class PtSubscriber(_PluginBase):
                         row_season = parse_season(title)
                     except Exception:  # noqa: BLE001 - 认不出季就按全季并集查
                         row_season = None
-                self.store.add_hit({
+                hit_row = {
                     "sub_id": str(data.get("sub_id") or ""), "sub": src,
                     "show": show, "tmdb_id": tmdb_id, "kind": kind,
                     "season": row_season,
@@ -6464,7 +7016,14 @@ class PtSubscriber(_PluginBase):
                     # 手动挑的也要能被整理自检盯上（认错片一样自动重整）
                     "hash": row.get("hash") or "", "path": row.get("path") or "",
                     **_hit_extra(extra),
-                })
+                }
+                self.store.add_hit(hit_row)
+                try:
+                    # v1.10.153：找资源 / 收资源模块提交 → 记来源账本
+                    self._record_origin(hit_row)
+                except Exception as exc:  # noqa: BLE001 - 记账失败不影响提交
+                    logger.debug(f"[{self.plugin_name}] 来源账本记录失败："
+                                 f"{type(exc).__name__}: {exc}")
             if accepted:
                 lines = [f"来源：{src}",
                          f"下载器：{result.get('downloader') or '默认'}"]
@@ -6495,7 +7054,8 @@ class PtSubscriber(_PluginBase):
             auto_text = (f" · 下载满 {data.get('auto_delete_hours')} 小时自动删除：开"
                          if data.get("auto_delete") else " · 下载超时自动删除：关")
             watch = data.get("watch_downloaders") or []
-            watch_text = (" · 关注下载器：" + "、".join(watch)) if watch else " · 关注下载器：不限"
+            watch_text = (" · 关注下载器：" + "、".join(watch)
+                          if watch else " · 关注下载器：未勾选（不读取下载器任务）")
             return {"ok": True, "defaults": data,
                     "message": f"已保存常用站点 {len(data.get('fav_site_ids') or [])} 个"
                                f" · 默认自带 {len(data.get('site_ids') or [])} 个"
@@ -7728,17 +8288,42 @@ class PtSubscriber(_PluginBase):
     # 给正在下载的大包留足时间，过了宽限期自动从「已下载资源」台账清掉。
     HIT_LAND_GRACE_HOURS = 24
 
+    def _watch_downloaders(self) -> set[str]:
+        """「关注下载器」生效集合（v1.10.151 / 语义更新 v1.10.153）。
+
+        「固定设置」里勾的优先——下载中 / 待入库只显示这些下载器里的种子，自动
+        刮削入库也只针对它们；没勾时回退到插件设置「启用自动入库的下载器」；
+        **两处都没勾 = 不关注任何下载器（空集）：不读取下载器任务、不显示 / 不追踪
+        下载中和原先已下载完成的种子**（v1.10.153 用户诉求；老版本曾当「全部」）。
+        """
+        raw: object = []
+        try:
+            raw = (self.store.defaults() or {}).get("watch_downloaders") or []
+        except Exception:  # noqa: BLE001 - 读不到固定设置就按插件设置来
+            raw = []
+        if isinstance(raw, str):
+            raw = [raw]
+        picked = {str(x).strip() for x in raw if str(x or "").strip()}
+        return picked or set(self._ingest_downloaders)
+
     def _task_hash_sets(self) -> Dict[str, Optional[set[str]]]:
         """问下载器当前任务里的种子 hash（小写）→ {下载器名: 集合 | None}。
 
         None = 这个下载器查不了（没配置 / 连不上 / 超时 / 报错 / 接口不支持），
         调用方不能把「查不到」当成「任务被删了」；桥不支持或整体出错返回 {}。
+        v1.10.153：只查「关注下载器」；没勾任何下载器 → 不查（返回 {}）。
         """
+        watch = self._watch_downloaders()
+        if not watch:
+            return {}
         fn = getattr(self.bridge, "task_hashes", None)
         if not callable(fn):
             return {}
         try:
-            res = fn()
+            try:
+                res = fn(names=sorted(watch))
+            except TypeError:
+                res = fn()
         except Exception as exc:  # noqa: BLE001 - 下载器查不了就当未知
             logger.info(f"[{self.plugin_name}] 已下载台账查询下载器任务跳过："
                         f"{type(exc).__name__}: {exc}")
@@ -7747,6 +8332,8 @@ class PtSubscriber(_PluginBase):
             return {}
         out: Dict[str, Optional[set[str]]] = {}
         for key, val in res.items():
+            if str(key) not in watch:
+                continue
             if val is None:
                 out[str(key)] = None
                 continue
@@ -7780,12 +8367,19 @@ class PtSubscriber(_PluginBase):
         ``None`` / 不在返回里的下载器 = 查不了（没配置 / 连不上 / 超时 / 报错），
         和 ``_task_hash_sets`` 一样不能当「任务被删了」。``done`` True = 下载器里
         已下完（做种 / 等待整理），False = 还在下载，None = 没读到进度。
+        v1.10.153：只查「关注下载器」；没勾任何下载器 → 不查（返回 {}）。
         """
+        watch = self._watch_downloaders()
+        if not watch:
+            return {}
         fn = getattr(self.bridge, "task_states", None)
         if not callable(fn):
             return {}
         try:
-            res = fn()
+            try:
+                res = fn(names=sorted(watch))
+            except TypeError:
+                res = fn()
         except Exception as exc:  # noqa: BLE001 - 查询失败按未知处理
             logger.info(f"[{self.plugin_name}] 下载器任务状态查询跳过："
                         f"{type(exc).__name__}: {exc}")
@@ -7794,6 +8388,8 @@ class PtSubscriber(_PluginBase):
             return {}
         out: Dict[str, Optional[dict]] = {}
         for key, val in res.items():
+            if str(key) not in watch:
+                continue
             if not isinstance(val, dict):
                 out[str(key)] = None
                 continue
@@ -7859,14 +8455,22 @@ class PtSubscriber(_PluginBase):
         """问下载器当前全部任务（带种子名 / 保存路径 / 分类）。
 
         返回 ``{下载器名: {hash: {done, progress, name, save_path, category}} | None}``。
-        读不到的下载器为 ``None``。用于「自添」识别：任务 hash 不在插件台账里的
-        种子就是自己往下载器加的，用 ``name`` 解析片名身份。
+        读不到的下载器为 ``None``。用于「自添」识别：任务 hash 不在插件台账 / 来源
+        账本里的种子才是自己往下载器加的，用 ``name`` 解析片名身份。
+        v1.10.153：只查「关注下载器」；没勾任何下载器 → 不查（返回 {}），不读取
+        下载中的任务，也不读取原先已下载完成的种子。
         """
+        watch = self._watch_downloaders()
+        if not watch:
+            return {}
         fn = getattr(self.bridge, "task_full_rows", None)
         if not callable(fn):
             return {}
         try:
-            res = fn()
+            try:
+                res = fn(names=sorted(watch))
+            except TypeError:
+                res = fn()
         except Exception as exc:  # noqa: BLE001 - 查询失败按未知处理
             logger.info(f"[{self.plugin_name}] 下载器任务详情查询跳过："
                         f"{type(exc).__name__}: {exc}")
@@ -7875,6 +8479,8 @@ class PtSubscriber(_PluginBase):
             return {}
         out: Dict[str, Optional[dict]] = {}
         for key, val in res.items():
+            if str(key) not in watch:
+                continue
             if not isinstance(val, dict):
                 out[str(key)] = None
                 continue
@@ -8023,23 +8629,6 @@ class PtSubscriber(_PluginBase):
         # 部署日 00:00:00 之后完成的才算「新数据」；之前的下完老数据不显示
         return at >= cutoff
 
-    def _watch_downloaders(self) -> set[str]:
-        """「关注下载器」生效集合（v1.10.151）。
-
-        「固定设置」里勾的优先——下载中 / 待入库只显示这些下载器里的种子，自动
-        刮削入库也只针对它们；没勾时回退到插件设置「启用自动入库的下载器」；
-        两处都没勾 = 所有下载器（老行为）。
-        """
-        raw: object = []
-        try:
-            raw = (self.store.defaults() or {}).get("watch_downloaders") or []
-        except Exception:  # noqa: BLE001 - 读不到固定设置就按插件设置来
-            raw = []
-        if isinstance(raw, str):
-            raw = [raw]
-        picked = {str(x).strip() for x in raw if str(x or "").strip()}
-        return picked or set(self._ingest_downloaders)
-
     def _downloading_rows(self, hits: list, states: Optional[dict]) -> list[dict]:
         """「下载中」栏数据：已提交未入库的记录 + 下载器实时状态。
 
@@ -8055,7 +8644,10 @@ class PtSubscriber(_PluginBase):
         """
         out: list[dict] = []
         watch = self._watch_downloaders()
+        if not watch:
+            return out      # v1.10.153：没勾「关注下载器」= 不关注任何下载器，不显示
         subs_idx: Optional[dict] = None
+        origins: Optional[dict] = None
         for hit in hits or []:
             if not isinstance(hit, dict):
                 continue
@@ -8064,19 +8656,19 @@ class PtSubscriber(_PluginBase):
             if self._hit_is_landed(hit):
                 continue
             # v1.10.151：下载中 / 待入库只关注勾选的下载器（固定设置·关注下载器）
-            if watch:
-                dn = str(hit.get("downloader") or "").strip()
-                if not dn:
-                    if subs_idx is None:
-                        try:
-                            subs_idx = {str(s.get("id") or ""): s for s in self.store.subs()
-                                        if isinstance(s, dict)}
-                        except Exception:  # noqa: BLE001 - 拿不到订阅就当没记下载器
-                            subs_idx = {}
-                    dn = str((subs_idx.get(str(hit.get("sub_id") or "")) or {})
-                             .get("downloader_id") or "").strip()
-                if dn and dn not in watch:
-                    continue
+            # v1.10.153：没勾任何下载器 → 上面已返回空；这里按勾选严格过滤
+            dn = str(hit.get("downloader") or "").strip()
+            if not dn:
+                if subs_idx is None:
+                    try:
+                        subs_idx = {str(s.get("id") or ""): s for s in self.store.subs()
+                                    if isinstance(s, dict)}
+                    except Exception:  # noqa: BLE001 - 拿不到订阅就当没记下载器
+                        subs_idx = {}
+                dn = str((subs_idx.get(str(hit.get("sub_id") or "")) or {})
+                         .get("downloader_id") or "").strip()
+            if dn not in watch:
+                continue
             live = self._hit_live_state(hit, states or {})
             if live["state"] == "gone":
                 continue
@@ -8087,38 +8679,67 @@ class PtSubscriber(_PluginBase):
                 done_dt = self._ts_to_dt(live.get("completed_at"))
                 if not self._ingest_fresh(hit, done_at=done_dt):
                     continue
+            if origins is None:
+                try:
+                    self._ensure_origin_backfill()
+                except Exception:  # noqa: BLE001 - 回填失败不影响显示
+                    pass
+                try:
+                    origins = self._origin_state()
+                except Exception:  # noqa: BLE001 - 账本读不到退回 sub_id 判断
+                    origins = {}
             row = dict(hit)
             row["live_state"] = live["state"]
             row["live_progress"] = live["progress"]
             row["live_seeders"] = live.get("seeders")
             row["live_leechers"] = live.get("leechers")
             row["stage"] = stage
-            row["source"] = "订阅" if str(hit.get("sub_id") or "") else "收资源"
+            # v1.10.153：来源以模块提交账本兜底（订阅 / 收资源），不靠下载器标签
+            row["source"] = self._origin_source_of(hit, origins)
             out.append(row)
         return out
 
     def _selfadd_download_rows(self, states: Optional[dict] = None,
                                full: Optional[dict] = None) -> list[dict]:
-        """「下载中」栏补充：自添种子（不在插件台账、用户直接往下载器加的）。
+        """「下载中」栏补充：下载器里不属于当前台账的任务（v1.10.153 重写）。
 
-        从下载器读**全部**任务，任务 hash 不在插件台账任何 hits 的 hash 里 = 自添。
-        返回行带 ``source="自添"``、``live_state``（downloading / ready）、``live_progress``，
-        以及 ``name``（种子名）；供前端按来源分类展示。读不到 / 没有就返回空。
+        从下载器读**关注下载器**的任务：
+        - 任务 hash 在插件台账 hits 里 → 跳过（走 ``_downloading_rows``）；
+        - 在模块来源账本 origin_state 里（订阅 / 收资源提交过，但台账被清了）→
+          按账本来源标「订阅 / 收资源」显示，**不贴自添标签**；
+        - 其余才是自添：**只有经过插件记录过的**（见过它在下载中 ``selfadd_seen`` /
+          在追踪 / 已确认）才显示；首次扫描就已下完、没记录过的老种子直接跳过，
+          并清掉残留的 pending（v1.10.153 诉求：清除没经过插件记录的种子）。
+        没勾「关注下载器」（空集）→ 不读取、返回空。
         ``full`` 由调用方传入（``api_logs`` 只查一次下载器的全量详情），
-        传 ``None`` 时兜底自己查一遍（对账等其它路径仍可独立调用）。
+        传 ``None`` 时兜底自己查一遍。
         """
+        watch_dls = self._watch_downloaders()
+        if not watch_dls:
+            return []
         try:
             hits = self.store.hits()
-        except Exception:  # noqa: BLE001 - 台账读不到就当没有台账（全当自添）
+        except Exception:  # noqa: BLE001 - 台账读不到就当没有台账
             hits = []
         known: set[str] = set()
         for hit in hits or []:
             if not isinstance(hit, dict):
                 continue
-            for f in ("hash", "download_hash", "torrent_hash"):
-                v = str(hit.get(f) or "").strip().lower()
-                if v:
-                    known.add(v)
+            hh = self._down_hash(hit)
+            if hh:
+                known.add(hh)
+        try:
+            self._ensure_origin_backfill()
+        except Exception:  # noqa: BLE001 - 回填失败不影响显示
+            pass
+        try:
+            origins = self._origin_state()
+        except Exception:  # noqa: BLE001 - 账本读不到按空
+            origins = {}
+        try:
+            seen = self._selfadd_seen()
+        except Exception:  # noqa: BLE001 - 已见台账读不到按空
+            seen = {}
         if full is None:
             full = self._task_full_map()
         if not full:
@@ -8129,37 +8750,38 @@ class PtSubscriber(_PluginBase):
         except Exception:  # noqa: BLE001 - 时间算不出不拦（保守全显示）
             now_dt = None
         out: list[dict] = []
-        watch_dls = self._watch_downloaders()
         for dn, tasks in full.items():
             if not isinstance(tasks, dict):
                 continue
-            # v1.10.146：未勾选「启用自动入库」的下载器（保种用）不显示在下载中/待入库。
-            # v1.10.151：固定设置里的「关注下载器」优先。
-            if watch_dls and dn not in watch_dls:
+            # v1.10.153：没勾选「关注下载器」的下载器种子一律不显示（空集上面已返回）
+            if dn not in watch_dls:
                 continue
             for h, row in tasks.items():
                 hh = str(h or "").strip().lower()
                 if not hh or hh in known:
                     continue
                 done = row.get("done")
-                st = self._selfadd_pending.get(hh) or {}
                 rec = self._selfadd_state().get(hh) or {}
-                if str(rec.get("state") or "") == "done":
-                    continue        # v1.10.152：已入库完毕 → 不再出现在下载中 / 待入库
+                origin = origins.get(hh)
+                is_origin = isinstance(origin, dict) and bool(origin)
+                st = {} if is_origin else (self._selfadd_pending.get(hh) or {})
+                if not is_origin:
+                    # v1.10.153：自添必须是插件记录过的（见过下载中 / 在追踪 / 有状态）
+                    recorded = bool(seen.get(hh) is not None or st or rec)
+                    if not recorded:
+                        # 清除没经过插件记录过的残留追踪
+                        self._selfadd_pending.pop(hh, None)
+                        continue
+                    if str(rec.get("state") or "") == "done":
+                        continue        # 已入库完毕 → 不再出现在下载中 / 待入库
                 live_state = "ready" if done is True else "downloading"
-                # v1.10.133：自添已下完的也按老数据窗口过滤——做种中任务永远在
-                # 下载器里，原先下完却一直没入库的老自添不再反复进「待入库」；
-                # 还在下的（downloading）不受影响，始终显示。
-                # v1.10.135：老数据判断改**优先用下载器任务的真实完成时间**
-                # （completed_at，qB completed_on / TR doneDate）——内存态 ready_at
-                # 在插件重启后会重置为当前时间，导致老自添永远「新鲜」、过滤失效。
-                # v1.10.137：改用「本版部署日」为截止点——下载器完成时间早于
-                # 部署日的不显示、不刮削；部署日当天起下载完成的新数据才进待入库。
+                # 老数据过滤：下完的按下载器真实完成时间 / 部署日截止点筛。
                 if live_state == "ready":
-                    done_ts = row.get("completed_at")
-                    ready_at = self._ts_to_dt(done_ts)
+                    ready_at = self._ts_to_dt(row.get("completed_at"))
                     if ready_at is None:
                         ready_at = self._hit_time_dt(st.get("ready_at"))
+                    if ready_at is None and isinstance(origin, dict):
+                        ready_at = self._hit_time_dt(origin.get("at"))
                     cutoff = self._ingest_cutoff_dt()
                     if cutoff is not None and ready_at is not None and ready_at < cutoff:
                         continue
@@ -8167,6 +8789,29 @@ class PtSubscriber(_PluginBase):
                     if cutoff is None and ready_at is not None and now_dt is not None and (
                             now_dt - ready_at).total_seconds() > self.INGEST_FRESH_DAYS * 86400:
                         continue
+                if is_origin:
+                    name = str(origin.get("name") or row.get("name") or "").strip()
+                    src = str(origin.get("source") or "").strip()
+                    if src not in ("订阅", "收资源"):
+                        src = "订阅" if str(origin.get("sub_id") or "").strip() else "收资源"
+                    out.append({
+                        "dedup_key": hh, "hash": hh, "source": src,
+                        "sub_id": str(origin.get("sub_id") or ""),
+                        "sub": str(origin.get("sub") or name),
+                        "show": name, "name": name, "title": name,
+                        "path": str(row.get("save_path") or "").strip(),
+                        "downloader": dn,
+                        "tmdb_id": self._selfadd_int(origin.get("tmdb_id")),
+                        "kind": str(origin.get("kind") or "series"),
+                        "season": origin.get("season"),
+                        "live_state": live_state,
+                        "stage": "downloading" if live_state == "downloading" else "ingest",
+                        "live_progress": row.get("progress"),
+                        "live_seeders": row.get("seeders"),
+                        "live_leechers": row.get("leechers"),
+                        "ingest_state": "",
+                    })
+                    continue
                 out.append({
                     "dedup_key": hh, "hash": hh, "source": "自添",
                     "name": str(row.get("name") or "").strip(),
@@ -8921,7 +9566,7 @@ class PtSubscriber(_PluginBase):
                 tmdb_id = int(chosen.get("tmdb_id") or 0)
             except (TypeError, ValueError):
                 tmdb_id = 0
-            self.store.add_hit({
+            hit_row = {
                 "sub_id": sub_id, "sub": "远程直下" if not sub_id else "订阅先手",
                 "show": str(pending.get("name") or ""),
                 "dedup_key": c.get("key") or "",
@@ -8933,7 +9578,17 @@ class PtSubscriber(_PluginBase):
                 "kind": str(pending.get("kind") or "series"),
                 "season": pending.get("season"),
                 **_hit_extra({**c, "title": title}),
-            })
+            }
+            self.store.add_hit(hit_row)
+            try:
+                # v1.10.153：QQ 远程直下（收资源；订阅先手有 sub_id → 订阅）记来源账本
+                if sub_id:
+                    self._record_origin(hit_row, "订阅")
+                else:
+                    self._record_origin(hit_row, "收资源")
+            except Exception as exc:  # noqa: BLE001 - 记账失败不影响提交
+                logger.debug(f"[{self.plugin_name}] 来源账本记录失败："
+                             f"{type(exc).__name__}: {exc}")
             # 远程直下也记偏好：QQ/微信里挑过 H.265，网页订阅下一轮就跟着用 H.265
             self.store.remember_pref(c.get("domain") or c.get("site"),
                                      c.get("attrs"),

@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.67';
+const UI_VERSION = '1.5.68';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -4388,12 +4388,13 @@ export function mountUI(root, api, opts) {
     const defRuleCtl = ruleControls(state.options.rule_options || {}, def.rules || {}, null);
     card.append(defRuleCtl.node);
     // v1.10.151：关注下载器——下载中 / 待入库 只看勾选的下载器，自动刮削入库也只针对它
+    // v1.10.153：一个都不勾 = 不关注任何下载器（不读取下载器任务、不显示任何种子）
     const defWatchH = el('div', 'pts-sec-h');
     defWatchH.style.marginTop = '18px';
     defWatchH.append(el('h4', '', '关注下载器'));
     card.append(defWatchH);
     card.append(el('div', 'pts-sec-desc',
-      '勾哪个下载器就只关注哪个：「下载中」「待入库」只显示这个下载器里的种子，自动刮削入库也只针对它（不是所有下载器都关注，也不是所有下完的都刮削推送）。一个都不勾 = 不限制（关注所有下载器）。'));
+      '勾哪个下载器就只关注哪个：「下载中」「待入库」只显示这个下载器里的种子，自动刮削入库也只针对它（不是所有下载器都关注，也不是所有下完的都刮削推送）。一个都不勾 = 不关注任何下载器：不读取下载器里的任务，下载中 / 原先已下载完成的种子都不显示；只有插件记录过「下载中」的种子，下完才会进待入库（自添也一样，没被插件记录过的不进待入库）。'));
     const defDls = state.options.downloaders || [];
     const defWatchSet = new Set((def.watch_downloaders || []).map(String));
     const defWatchToggles = [];
