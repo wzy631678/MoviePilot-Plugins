@@ -184,6 +184,43 @@ def _match_rank(title: str, query: str) -> int:
     return 3
 
 
+# 英文搜索词与候选名的停用词（跨语言匹配时过滤，避免 and/the/of 撞上无关候选）
+_EN_STOP = {"a", "an", "and", "the", "of", "to", "in", "on", "for", "with",
+            "at", "by", "from", "is", "it", "or", "as", "its", "my", "into"}
+
+
+def _en_words(text: str) -> set:
+    """英文标题 → 关键词集合（去停用词、去单字母）。"""
+    import re
+
+    s = re.sub(r"[^0-9A-Za-z]+", " ", str(text or "").lower())
+    return {w for w in s.split() if len(w) > 1 and w not in _EN_STOP}
+
+
+def _en_similar(query: str, cand: str) -> bool:
+    """英文名之间的**关键词近似匹配**（跨语言场景用，见 ``_search_first_meta``）。
+
+    ``_match_rank`` 要求字符串严格相等/包含，但**英文种子骨架**和 **TMDB 官方
+    英文名（original_title）往往不完全一致**（词序不同、用词略异：种子
+    ``Doraemon Nobita and the New Castle of the Undersea Devil`` vs TMDB
+    ``Doraemon: Nobita's New Great Demon``），严格比对会误判「无关」，导致英文
+    种子名的片子永远认不出。这里按**关键词集合的重合度**判：共享 ≥2 个关键词
+    且交集占较小集合 ≥50% 才算接近。
+
+    实机验证（《哆啦A梦：新·大雄的海底鬼岩城》1542261）：英文骨架能匹配到
+    TMDB 英文名（共享 doraemon/nobita/new），而「Melody of Love」「Gift」
+    「Frieren」等无关片共享 <2 词被拒——既能救回英文种子名，又不放宽到误认。
+    """
+    q = _en_words(query)
+    c = _en_words(cand)
+    if not q or not c:
+        return False
+    inter = q & c
+    if not inter:
+        return False
+    return len(inter) >= 2 and len(inter) / min(len(q), len(c)) >= 0.5
+
+
 def search(name: str, kind: str = "series", limit: int = 4) -> list[dict]:
     """按名字列出同名候选（含年份、动画/真人、季数、总集数），给前端点选用。
 
