@@ -246,18 +246,23 @@ def _search_rows(name: str, kind: str, limit: int, *, with_detail: bool) -> list
     if len(title) < 1:
         return []
     try:
-        from app.modules.themoviedb.tmdbapi import TmdbApi
+        # 不经过宿主 TmdbApi.search_movies/search_tvs：它们在中文 locale 下用
+        # `if title in movie.get("title")` 子串过滤（title 是中文译名），英文种子名
+        # 永远不是其中文 title 的子串 → 候选被全部滤空，插件所有匹配逻辑（别名表/
+        # _en_similar）都饿死。这里直接调 raw tmdbv3api Search()（无此过滤器），
+        # 让完整候选列表返回，再交给 _search_first_meta 的别名表 + 词集近似匹配兜底。
+        from app.modules.themoviedb.tmdbv3api import Search
 
-        api = TmdbApi()
+        search = Search()
     except Exception as exc:
         logger.warning(f"[PtSubscriber] TMDB 不可用：{type(exc).__name__}: {str(exc)[:120]}")
         return []
     try:
-        tv_rows = api.search_tvs(title, "") or []
+        tv_rows = search.tv_shows(term=title) or []
     except Exception:
         tv_rows = []
     try:
-        movie_rows = api.search_movies(title, "") or []
+        movie_rows = search.movies(term=title) or []
     except Exception:
         movie_rows = []
     order = (("tv", tv_rows), ("movie", movie_rows))
@@ -403,18 +408,28 @@ def _search(title: str, kind: str) -> dict:
 
     match_multi 是「电影+剧集混搜」，同名作品时会串（例如《天下第一》会被
     匹配成 2021 年的同名电影），所以先按类型搜，搜不到再退回混搜。
-    """
-    from app.modules.themoviedb.tmdbapi import TmdbApi
 
-    api = TmdbApi()
+    注意：这里同样绕过宿主 TmdbApi.search_movies/search_tvs 的中文子串过滤器
+    （英文种子名会被滤空），直接调 raw tmdbv3api Search() 拿完整候选。
+    """
+    from app.modules.themoviedb.tmdbv3api import Search
+
+    search = Search()
     try:
-        rows = (api.search_movies(title, "") if str(kind) == "movie"
-                else api.search_tvs(title, "")) or []
+        rows = (search.movies(term=title) if str(kind) == "movie"
+                else search.tv_shows(term=title)) or []
     except Exception:
         rows = []
     if rows:
         return rows[0] or {}
-    return api.match_multi(title) or {}
+    # 兜底：raw multi 混搜（无子串过滤）；同样不依赖宿主的 match_multi
+    try:
+        for item in (search.multi(term=title) or []):
+            if (item or {}).get("media_type") in ("movie", "tv"):
+                return item
+    except Exception:
+        pass
+    return {}
 
 
 def _details(tmdb_id: int, kind: str, season: int | None) -> dict:

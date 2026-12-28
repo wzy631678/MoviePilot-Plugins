@@ -99,6 +99,99 @@ def _monitor_roots() -> list[str]:
     return roots
 
 
+def _downloader_mappings() -> dict:
+    """读下载器配置的 ``path_mapping``，返回 ``{下载器名: [(mp_path, dl_path), ...]}``。
+
+    MP 的下载器配置（``SystemConfig`` 的 ``Downloaders``）每台可配 ``path_mapping``：
+    ``[[storage_path, download_path], ...]``，``storage_path`` 是 MP 容器内可访问的
+    路径，``download_path`` 是下载器侧的路径。插件从下载器读到任务的 ``save_path``
+    是**下载器侧**视角（如 ``/vol6/1000/6p4T/media/downloads/观影`` 或远程
+    ``/volume1/qb-gy/...``），MP 容器未必有对应挂载；用 ``path_mapping`` 把下载器
+    侧路径反向映射成 MP 侧路径（``download_path`` → ``storage_path`` 前缀替换），
+    才能拿到 MP 进程真正能 ``exists()`` 的路径。
+    """
+    try:
+        import json
+
+        from app.db import models as M
+
+        with _db() as db:
+            row = (db.query(M.SystemConfig)
+                   .filter(M.SystemConfig.key == "Downloaders").first())
+            confs = json.loads(row.value) if row and row.value else []
+    except Exception as exc:  # noqa: BLE001 - 取不到就不做映射
+        logger.debug(f"[PtSubscriber] 读取下载器配置失败：{type(exc).__name__}: {exc}")
+        return {}
+    if not isinstance(confs, list):
+        return {}
+    out: dict = {}
+    for c in confs:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        mapping = c.get("path_mapping") or []
+        pairs: list[tuple[str, str]] = []
+        if isinstance(mapping, list):
+            for item in mapping:
+                if not isinstance(item, (list, tuple)) or len(item) < 2:
+                    continue
+                mp = str(item[0] or "").strip()
+                dl = str(item[1] or "").strip()
+                if mp and dl:
+                    pairs.append((mp, dl))
+        if pairs:
+            out[name] = pairs
+    return out
+
+
+def _replace_path_prefix(path: str, source: str, target: str) -> str:
+    """按**完整路径段**替换前缀，避免 ``/media`` 误匹配 ``/media2`` 这类相邻目录。
+
+    复刻 MP 宿主 ``_DownloaderBase.__replace_path_prefix``（app/modules/__init__.py）：
+    路径等于 source 直接返回 target；以 ``source/`` 开头则替换前缀、拼接剩余段。
+    返回空串表示不匹配。
+    """
+    from pathlib import Path
+
+    if not source or not source.strip() or not target or not target.strip():
+        return ""
+    path_text = Path(path).as_posix()
+    source_path = Path(source.strip()).as_posix()
+    target_path = Path(target.strip()).as_posix()
+    if path_text == source_path:
+        return target_path
+    source_prefix = f"{source_path.rstrip('/')}/"
+    if path_text.startswith(source_prefix):
+        suffix = path_text[len(source_prefix):]
+        return (Path(target_path) / suffix).as_posix()
+    return ""
+
+
+def _map_downloader_path(src: str, downloader: str) -> str:
+    """把下载器侧 ``save_path`` 用 ``path_mapping`` 映射成 MP 侧可访问路径。
+
+    与 MP 宿主 ``normalize_return_path`` 同一套语义：``path_mapping`` 每项
+    ``(storage_path, download_path)``，把 ``src`` 的 ``download_path`` 前缀替换成
+    ``storage_path``。下载器侧路径是**绝对路径**（``/`` 开头）才映射；相对路径
+    （如 ``观影/xxx``）MP 的下载历史本来就存这种，交给调用方目录名匹配兜底。
+    映射不到返回原值（调用方继续走监控根目录名匹配兜底）。
+    """
+    src = str(src or "").strip()
+    if not src or not src.startswith("/") or not downloader:
+        return src
+    mappings = _downloader_mappings()
+    pairs = mappings.get(str(downloader).strip()) or []
+    # 最长 download_path 优先：/downloads/complete 要在 /downloads 之前匹配
+    pairs = sorted(pairs, key=lambda p: len(str(p[1])), reverse=True)
+    for mp_path, dl_path in pairs:
+        mapped = _replace_path_prefix(src, dl_path, mp_path)
+        if mapped:
+            return mapped
+    return src
+
+
 def _match_root_by_last_seg(src: str, roots: list[str]) -> str:
     """src 的最后一个目录名段匹配到某个监控根（或其祖先）的目录名 → 返回该祖先路径。
 
@@ -201,7 +294,7 @@ def _fs_find_real(src: str, roots: list[str], depth: int = 0) -> str:
     return ""
 
 
-def resolve_real_src(src: str) -> str:
+def resolve_real_src(src: str, downloader: str = "") -> str:
     """把可能「不存在」的源路径解析成真实存在的路径；解析不到返回原值。
 
     用户实测：下载完 2 分钟自动触发报「源目录不存在」。根因是台账 / 下载历史里
@@ -209,6 +302,13 @@ def resolve_real_src(src: str) -> str:
     ``_bind_download_history`` 写出 ``Path("")/种子名`` 这种纯目录名），在 MP
     容器里 ``Path(纯目录名).exists()`` 永远为 False。这里兜底：按目录名去 MP 的
     监控根目录下真实找一遍，找到就返回绝对路径。
+
+    v1.10.144：先按下载器 ``path_mapping`` 把**下载器侧** ``save_path``（如
+    ``/vol6/1000/6p4T/media/downloads/观影/种子名`` 或远程 ``/volume1/qb-gy/...``）
+    反向映射成 MP 容器内可访问路径（``/media6p4tT/downloads/观影/种子名``），
+    再走监控根目录名兜底。覆盖「下载器返回宿主视角路径、MP 是另一套挂载」的
+    常见情况；映射不到（远程无 path_mapping，如 ``gs`` 的 ``/volume1/qb-gy``）
+    返回原值，由调用方给出明确提示。
     """
     from pathlib import Path
 
@@ -217,7 +317,12 @@ def resolve_real_src(src: str) -> str:
         return ""
     if Path(src).exists():
         return src
-    found = _fs_find_real(src, _monitor_roots())
+    # v1.10.144：先做下载器 path_mapping 反向映射（下载器侧 → MP 侧）
+    mapped = _map_downloader_path(src, downloader)
+    if mapped and mapped != src and Path(mapped).exists():
+        logger.info(f"[PtSubscriber] 源目录按下载器路径映射：{src!r} → {mapped!r}")
+        return mapped
+    found = _fs_find_real(mapped or src, _monitor_roots())
     if found:
         logger.info(f"[PtSubscriber] 源目录解析兜底：{src!r} → {found}")
     return found or src
@@ -433,6 +538,32 @@ def _redo_by_item(src: str, *, tmdb_id: int, kind: str, season: int = 0,
     return TransferChain().manual_transfer(**kwargs)
 
 
+def _unreachable_src_msg(src: str, downloader: str) -> str:
+    """生成「源目录不存在」的明确提示。
+
+    区分两种：有下载器名且该下载器无可用 ``path_mapping``（远程 / 未映射，
+    MP 容器物理上访问不到，如 ``gs`` 的 ``/volume1/qb-gy/...``）时给出
+    「远程下载器未映射」说明；否则保持原提示。
+    """
+    src = _norm(src)
+    if not src or not downloader:
+        return f"源目录不存在：{src}"
+    try:
+        mappings = _downloader_mappings()
+        pairs = mappings.get(str(downloader).strip()) or []
+        mapped = _map_downloader_path(src, str(downloader))
+        # 有 path_mapping 但仍解析不到 = 路径与映射都不匹配；无映射 = 远程未配置
+        if not pairs:
+            hint = (f"；下载器「{downloader}」未配置路径映射（path_mapping），"
+                    f"且 MP 容器无法访问该路径（远程下载器需先挂载存储或配置映射）")
+        else:
+            hint = (f"；下载器「{downloader}」的路径映射也未匹配到 MP 可访问路径"
+                    f"（尝试映射为 {mapped or '（无）'}）")
+    except Exception:  # noqa: BLE001 - 提示失败就退回原样
+        hint = ""
+    return f"源目录不存在：{src}{hint}"
+
+
 def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
                    season: int = 0, download_hash: str = "",
                    downloader: str = "", reorganize: bool = False) -> tuple[bool, str]:
@@ -453,10 +584,10 @@ def trigger_ingest(*, src: str, tmdb_id: int, kind: str = "series",
     from pathlib import Path
 
     # 台账 / 下载历史里存的可能是无前缀的纯目录名，先按监控根目录兜底解析成真实路径
-    src = resolve_real_src(src)
+    src = resolve_real_src(src, downloader)
     path = Path(src)
     if not path.exists():
-        return False, f"源目录不存在：{src}"
+        return False, _unreachable_src_msg(src, downloader)
     try:
         from app.chain.transfer import TransferChain
         from app.schemas.file import FileItem
@@ -519,9 +650,9 @@ def reorganize(*, history_id: int | None, src: str = "", tmdb_id: int = 0,
         from pathlib import Path
 
         # 同 trigger_ingest：先按监控根目录兜底解析真实路径，再校验存在性
-        src = resolve_real_src(src)
+        src = resolve_real_src(src, downloader)
         if not Path(src).exists():
-            return False, f"源目录不存在：{src}"
+            return False, _unreachable_src_msg(src, downloader)
         ok, msg = _redo_by_item(src, tmdb_id=tmdb_id, kind=kind, season=season,
                                 download_hash=download_hash, downloader=downloader)
         return bool(ok), str(msg or "")
