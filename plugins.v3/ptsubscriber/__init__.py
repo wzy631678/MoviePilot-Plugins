@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.157"
+    plugin_version = "1.10.158"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -3022,10 +3022,13 @@ class PtSubscriber(_PluginBase):
             # 之前它被 _ingest_trigger_scan 的提前 return（下载器临时查不了就返回）跳过，
             # 导致 _selfadd_pending 长期为空，90 条自添「手动刮削入库」找不到记录。
             # 独立 job 用 task_full_rows 自行查询，不受台账触发流程的提前 return 影响。
+            # v1.10.158：这个 30 秒巡检改成「入库状态自动同步」（_periodic_ingest_sync）：
+            # 复用同一次下载器全量任务查询，顺带把自添追踪、来源账本 / 自添按 MP 整理记录
+            # 补同步、台账对账一起跑掉 —— MP 新入库不用再手动打开插件页才刷新。
             self._scheduler.add_job(
-                self._scan_selfadd_tasks,
+                self._periodic_ingest_sync,
                 IntervalTrigger(seconds=self.INGEST_WATCH_SECONDS, timezone=TZ),
-                id="selfadd:watch", name="自添种子追踪：定时巡检",
+                id="ingsync:watch", name="入库状态：自动同步",
                 replace_existing=True, max_instances=1, coalesce=True,
             )
             self._scheduler.add_job(
@@ -3201,7 +3204,8 @@ class PtSubscriber(_PluginBase):
                             f"已自动触发刮削入库")
             else:
                 logger.warning(f"[{self.plugin_name}] 「{name}」自动刮削入库未成功：{msg}")
-        # v1.10.134：自添种子追踪已独立成 job（selfadd:watch），不再挂在本流程末尾。
+        # v1.10.134：自添种子追踪已独立成定时任务（现为 ingsync:watch 自动同步，
+        # 内含 _scan_selfadd_tasks），不再挂在本流程末尾。
         # 之前挂在这里会被上面的提前 return（下载器临时查不了就返回）跳过，
         # 导致 _selfadd_pending 长期为空，90 条自添「手动刮削入库」找不到记录。
         return triggered
@@ -3211,7 +3215,7 @@ class PtSubscriber(_PluginBase):
         """追踪「自添」种子（用户自己往下载器加的、不在插件台账里）是否刮削入库。
 
         ``full`` 由调用方传入（``api_logs`` 已查过下载器全量详情时复用，不再重复查），
-        传 ``None`` 时兜底自己查一遍（独立 job ``selfadd:watch`` 走这里）。
+        传 ``None`` 时兜底自己查一遍（30 秒 ``ingsync:watch`` 自动同步会复用同一次查询）。
 
         从下载器读**全部**任务，任务 hash 不在插件台账任何 hits 的 hash 里 = 自添。
         对每个自添任务：
@@ -9672,29 +9676,52 @@ class PtSubscriber(_PluginBase):
             done += 1
         return done
 
-    def _post_offline_ingest_sync(self) -> int:
-        """插件启动后补同步：离线期间 MP 已完成的入库（实时事件收不到）（v1.10.156）。"""
+    def _periodic_ingest_sync(self, *, force: bool = False,
+                              note: str = "入库自动同步") -> int:
+        """MP 新入库自动补同步（v1.10.158）：常驻每 30 秒一轮，不用打开页面 / 手动点。
+
+        以前来源账本（订阅 / 收资源）与自添「见过下载中」的补同步只在开机 25 秒
+        和打开插件页（live=1）时跑：MP 入库没走实时事件、事件收不到、或事件之后
+        才写库，就得手动刷新页面才更新。这里并进 30 秒巡检：
+
+        1. 台账对账 ``_reconcile_hits``（内部 5 分钟节流）：新入库标已入库、同步订阅；
+        2. 自添追踪 ``_scan_selfadd_tasks``（和原 selfadd:watch 一样每 30 秒，复用
+           同一次下载器全量任务查询，不额外多查下载器）；
+        3. 来源账本 ``_sync_origin_ingests``（15 秒节流）与自添补记
+           ``_sweep_selfadd_done``（20 秒节流）：MP 整理成功过就移出待入库。
+        单步失败不影响其它步骤。返回本轮确认已入库的条数。
+        """
         changed = 0
         try:
-            changed += self._reconcile_hits(force=True)
+            changed += self._reconcile_hits(force=force)
         except Exception as exc:  # noqa: BLE001 - 补同步失败不影响其它巡检
-            logger.debug(f"[{self.plugin_name}] 启动台账补同步跳过：{type(exc).__name__}: {exc}")
+            logger.debug(f"[{self.plugin_name}] 台账自动同步跳过：{type(exc).__name__}: {exc}")
         full = None
         try:
             full = self._task_full_map()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 下载器查不了按未知，下面仍查本地整理记录
+            logger.debug(f"[{self.plugin_name}] 自动同步查询下载器任务跳过：{type(exc).__name__}: {exc}")
             full = None
+        if full:
+            try:
+                self._scan_selfadd_tasks(full=full)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[{self.plugin_name}] 自添追踪跳过：{type(exc).__name__}: {exc}")
         try:
-            changed += self._sync_origin_ingests(full=full, force=True)
+            changed += self._sync_origin_ingests(full=full, force=force)
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[{self.plugin_name}] 来源账本补同步跳过：{type(exc).__name__}: {exc}")
+            logger.debug(f"[{self.plugin_name}] 来源账本自动同步跳过：{type(exc).__name__}: {exc}")
         try:
             self._sweep_selfadd_done(full=full)
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[{self.plugin_name}] 自添补同步跳过：{type(exc).__name__}: {exc}")
+            logger.debug(f"[{self.plugin_name}] 自添自动补记跳过：{type(exc).__name__}: {exc}")
         if changed:
-            logger.info(f"[{self.plugin_name}] 启动补同步：{changed} 条离线期间已入库的记录已更新")
+            logger.info(f"[{self.plugin_name}] {note}：{changed} 条已入库记录已更新")
         return changed
+
+    def _post_offline_ingest_sync(self) -> int:
+        """插件启动后补同步：离线期间 MP 已完成的入库（实时事件收不到）（v1.10.156）。"""
+        return self._periodic_ingest_sync(force=True, note="启动补同步")
 
     def _lane_rows(self, name: str, rows: list) -> list:
         """把榜单按规格分栏重排（只归类，不改 ``_rank_rows`` 的排序逻辑）。

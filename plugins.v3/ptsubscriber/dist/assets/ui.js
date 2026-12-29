@@ -1,5 +1,5 @@
 /* PtSubscriber 插件页面：原生 DOM，无构建工具，宿主注入的 api 负责鉴权。 */
-const UI_VERSION = '1.5.71';
+const UI_VERSION = '1.5.72';
 const CSS = `
 .pts-root,.pts-ov,.pts-libpop{--acc:#8b5cf6;--acc2:#a78bfa;--sur:#ffffff;--sur2:#f7f7fb;--sur3:#eeeef6;--on:#1f2230;--muted:rgba(31,34,48,.58);--line:rgba(17,24,39,.1);--soft:rgba(139,92,246,.12);--danger:#dc2626;--ok:#16a34a;--warn:#b45309}
 .pts-dark{--sur:#1b1e26;--sur2:#232733;--sur3:#2b3040;--on:#e9ebf2;--muted:rgba(233,235,242,.6);--line:rgba(255,255,255,.12);--soft:rgba(139,92,246,.22);--danger:#f87171;--ok:#4ade80;--warn:#fbbf24}
@@ -1429,12 +1429,14 @@ export function mountUI(root, api, opts) {
   }
   setInterval(autoRefresh, 45000);
 
-  // 「下载中」进度自动刷新：停在运行记录页时每 5 秒静默拉一次（读下载器实时状态），
-  // 只有内容真变了才重画——进度在走、状态变成「已下完」、入库后冒到「已下载资源」，
-  // 都不用再手动点「刷新」。没有下载中的记录就不轮询，省得白问下载器。
+  // 运行记录页自动刷新（v1.10.158）：停在运行记录页时**每个分类**（下载中 / 待入库 /
+  // 已下载资源 / 全部 / 有下载 / 出错）都每 5 秒静默拉一次，内容真变了才重画——
+  // 进度在走、入库完成移出待入库、自添「入库完毕」、执行记录新增都自动出现，不用手动点刷新。
+  // 以前只在「下载中」有记录时才轮询：下载中为 0 时停在待入库 / 已下载页面根本不更新。
   function logsTickSig(logs, hits, downloading, selfaddDone) {
     return JSON.stringify([
-      (logs || []).length,
+      (logs || []).map((l) => [l.at || '', l.status || '', l.submitted || 0,
+        l.note || '', l.target || '', (l.message || '').length]),
       (hits || []).map((h) => [h.dedup_key || h.hash || h.title || '',
         (h.landed_eps || []).join(','), h.landed ? 1 : 0]),
       (downloading || []).map((h) => [h.dedup_key || h.hash || h.title || '',
@@ -1468,7 +1470,9 @@ export function mountUI(root, api, opts) {
     } catch (_) { /* 网络抖一下不提示，下一轮再来 */ } finally { logsBusy = false; }
   }
   setInterval(() => {
-    if (!state.downloading || !state.downloading.length) return;
+    // v1.10.158：不再只在「下载中」非空时才轮询——待入库 / 已下载资源 / 全部 / 出错
+    // 各分类在运行记录页停留时也每 5 秒自动刷新一次（refreshLogsQuiet 内部已判
+    // 当前是否在运行记录页、页面是否可见、是否有弹窗遮挡，内容没变不重画）。
     refreshLogsQuiet(false);
   }, 5000);
 

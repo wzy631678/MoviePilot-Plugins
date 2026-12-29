@@ -2,20 +2,20 @@
 const currentImports = {};
 const exportSet = new Set(['Module', '__esModule', 'default', '_export_sfc']);
 const moduleMap = {
-  "./Page": () => __federation_import('./__federation_expose_Page.js?v=1.5.71').then(module =>
+  "./Page": () => __federation_import('./__federation_expose_Page.js?v=1.5.72').then(module =>
     Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module),
-  "./Config": () => __federation_import('./__federation_expose_Page.js?v=1.5.71').then(module =>
+  "./Config": () => __federation_import('./__federation_expose_Page.js?v=1.5.72').then(module =>
     Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module),
-  "./Dashboard": () => __federation_import('./__federation_expose_Page.js?v=1.5.71').then(module =>
+  "./Dashboard": () => __federation_import('./__federation_expose_Page.js?v=1.5.72').then(module =>
     Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module),
-  "./AppPage": () => __federation_import('./__federation_expose_AppPage.js?v=1.5.71').then(module =>
+  "./AppPage": () => __federation_import('./__federation_expose_AppPage.js?v=1.5.72').then(module =>
     Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module),
   // nav_key=search 的专用入口：MP 优先按 ./AppPage<NavKey> 加载，
   // 之前只暴露 ./AppPage，部分版本不回退就直接白页
-  "./AppPageSearch": () => __federation_import('./__federation_expose_AppPageSearch.js?v=1.5.71').then(module =>
+  "./AppPageSearch": () => __federation_import('./__federation_expose_AppPageSearch.js?v=1.5.72').then(module =>
     Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module),
   // nav_key=logs 的专用入口：左侧「运行记录」独立一页（下载中 / 待入库 / 已下载资源）
-  "./AppPageLogs": () => __federation_import('./__federation_expose_AppPageLogs.js?v=1.5.71').then(module =>
+  "./AppPageLogs": () => __federation_import('./__federation_expose_AppPageLogs.js?v=1.5.72').then(module =>
     Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module),
 };
 
