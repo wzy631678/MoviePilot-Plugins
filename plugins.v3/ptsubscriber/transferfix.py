@@ -389,6 +389,9 @@ def _judge(row, *, tmdb_id: int, kind: str, out: dict) -> str:
     而不是在 SQL 上。
     """
     out.update(
+        # 整理记录存在且不是失败 = MP 确实把这次下载整理进库了（身份对不对另说）。
+        # 对账时用它判断「MP 已入库」，不依赖插件台账里可能缺失/写错的 TMDB 身份。
+        succeeded=(getattr(row, "status", True) is not False),
         history_id=getattr(row, "id", None),
         # 调用方给的是下载目录（DownloadHistory.path），比记录里的单文件路径更适合
         # 重整剧集整包；记录里的只在调用方没给时兜底
@@ -437,7 +440,7 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
         "state": "none", "history_id": None, "src": "", "dest": "",
         "media_id": "", "media_source": "", "type": "", "title": "",
         "errmsg": "", "has_fileitem": False, "retry_count": 0,
-        "tmdb_id": tmdb_id, "kind": kind,
+        "tmdb_id": tmdb_id, "kind": kind, "succeeded": False,
     }
     try:
         from app.db import models as M
@@ -471,6 +474,11 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
                 dl_type = _norm(getattr(dl, "type", ""))
                 if dl_type == "电影":
                     kind = out["kind"] = "movie"
+                elif dl_type in ("电视剧", "剧集", "TV", "tv", "series"):
+                    # 下载历史里的类型是 MP 自己认定的，比插件台账猜的 kind 准：
+                    # 收资源搜电影时没认出类型会被默认记成 series，不校正就会把
+                    # 「整理成功」误判成类型不一致（wrong），待入库永远不更新。
+                    kind = out["kind"] = "series"
             # v1.10.140：下载历史 media_id 也没回写时，用路径里 MP 硬链刮削
             # 内嵌的 [tmdbid=NNN] 兜底补身份（实机：incomplete 目录名里已带
             # [tmdbid=1542261]，但台账/下载历史都还是 0，导致「手动入库也认不出」）

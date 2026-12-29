@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.155"
+    plugin_version = "1.10.156"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1270,6 +1270,8 @@ class PtSubscriber(_PluginBase):
             "tmdb_id": tid,
             "kind": "movie" if str(hit.get("kind") or "") == "movie" else "series",
             "season": hit.get("season"),
+            "path": str(hit.get("path") or "").strip(),
+            "downloader": str(hit.get("downloader") or "").strip(),
             "at": self._now_text(),
         }
 
@@ -1297,6 +1299,10 @@ class PtSubscriber(_PluginBase):
                     rec["tmdb_id"] = prev.get("tmdb_id") or 0
                 if rec.get("season") in (None, ""):
                     rec["season"] = prev.get("season")
+                if not rec.get("path"):
+                    rec["path"] = str(prev.get("path") or "")
+                if not rec.get("downloader"):
+                    rec["downloader"] = str(prev.get("downloader") or "")
         state[rec["hash"]] = rec
         self._origin_state_save()
 
@@ -3020,6 +3026,13 @@ class PtSubscriber(_PluginBase):
                 id="selfadd:boot", name="自添种子追踪：开机对齐",
                 replace_existing=True, max_instances=1,
             )
+            # v1.10.156：开机先补一次离线期间 MP 已入库的状态（不等 90/100 秒巡检）
+            self._scheduler.add_job(
+                self._post_offline_ingest_sync, "date",
+                run_date=self._now_dt() + timedelta(seconds=25),
+                id="ingsync:boot", name="入库状态：开机补同步",
+                replace_existing=True, max_instances=1,
+            )
         except Exception as exc:  # noqa: BLE001 - 装不上只是少了快速触发
             logger.warning(f"[{self.plugin_name}] 下载完成触发入库注册失败：{type(exc).__name__}: {exc}")
 
@@ -3347,6 +3360,15 @@ class PtSubscriber(_PluginBase):
                         elapsed = self.INGEST_GRACE_SECONDS + 1
                     if elapsed < self.INGEST_GRACE_SECONDS:
                         continue        # 2 分钟宽限还没到，给目录监控机会
+                    # v1.10.156：先回读整理结果（hash/path 就够，不依赖 TMDB 解析），
+                    # 插件离线期间已被 MP 整理入库的直接记「入库完毕」移出待入库；
+                    # 只有没入库的才继续解析身份 / 确认。20 秒节流，别每轮都查 DB。
+                    last_chk = float(st.get("checked_at") or 0.0)
+                    if now_ts - last_chk >= self.SELFADD_CHECK_GAP:
+                        st["checked_at"] = now_ts
+                        if self._selfadd_check_done(hh, st, name=name,
+                                                    save_path=save_path):
+                            continue
                     # 解析 TMDB 身份（只解析一次，成功或失败都记下来）
                     if not st.get("resolved"):
                         tid, kind, season, ident = self._selfadd_resolve(
@@ -3355,15 +3377,6 @@ class PtSubscriber(_PluginBase):
                         st["kind"] = kind
                         st["season"] = season
                         st["resolved"] = True
-                    # v1.10.152：回读整理结果，入库成功就记「入库完毕」并移出待入库；
-                    # 只有没入库的才继续确认 / 通知。20 秒节流，别每轮都查 DB。
-                    if st.get("tmdb_id"):
-                        last_chk = float(st.get("checked_at") or 0.0)
-                        if now_ts - last_chk >= self.SELFADD_CHECK_GAP:
-                            st["checked_at"] = now_ts
-                            if self._selfadd_check_done(hh, st, name=name,
-                                                        save_path=save_path):
-                                continue
                     if not st.get("tmdb_id"):
                         # 认不出是哪部片：只通知一次，不硬猜
                         if not st.get("no_id_notified"):
@@ -3616,14 +3629,17 @@ class PtSubscriber(_PluginBase):
             info = transferfix.inspect(
                 download_hash=hh,
                 path=str(st.get("save_path") or save_path or ""),
-                tmdb_id=self._selfadd_int(st.get("tmdb_id")),
+                # v1.10.156：回读只为确认「MP 整理入库了没有」，不拿台账里可能
+                # 写错/没解析出的 TMDB 身份去判认错（否则会一直不算入库）
+                tmdb_id=0,
                 kind=str(st.get("kind") or "series"),
             )
         except Exception as exc:  # noqa: BLE001 - 回读失败按没入库处理
             logger.debug(f"[{self.plugin_name}] 自添入库回读失败：{type(exc).__name__}: {exc}")
             return False
         info = info if isinstance(info, dict) else {}
-        if str(info.get("state") or "") != "ok":
+        if not (info.get("succeeded") is True
+                or str(info.get("state") or "") == "ok"):
             return False
         if not st.get("tmdb_id"):
             st["tmdb_id"] = self._selfadd_int(info.get("tmdb_id"))
@@ -5990,6 +6006,15 @@ class PtSubscriber(_PluginBase):
                 self._scan_selfadd_tasks(full=full)
             except Exception as exc:  # noqa: BLE001 - 自添追踪失败不能影响日志加载
                 logger.debug(f"[{self.plugin_name}] 自添追踪跳过：{type(exc).__name__}: {exc}")
+            # v1.10.156：打开页面时把离线期间 MP 已入库的来源账本行 / 自添补同步
+            try:
+                self._sync_origin_ingests(full=full)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[{self.plugin_name}] 来源账本补同步跳过：{type(exc).__name__}: {exc}")
+            try:
+                self._sweep_selfadd_done(full=full)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[{self.plugin_name}] 自添补同步跳过：{type(exc).__name__}: {exc}")
         else:
             # 快速路径：只用最近 30 秒内的下载器查询缓存算「下载中」，绝不碰下载器
             cache = getattr(self, "_live_full_cache", None)
@@ -6014,6 +6039,10 @@ class PtSubscriber(_PluginBase):
                 # 直接从「下载中」挪进「已下载资源」（不等 5 分钟节流）
                 if live_on and any(r.get("live_state") == "ready" for r in downloading):
                     self._reconcile_hits(force=True, states=states)
+                    try:
+                        self._sync_origin_ingests(full=full, force=True)
+                    except Exception:  # noqa: BLE001
+                        pass
                     hits = self.store.hits()
                     downloading = self._downloading_rows(hits, states or {})
                     if full is not None:
@@ -8864,6 +8893,8 @@ class PtSubscriber(_PluginBase):
                 rec = self._selfadd_state().get(hh) or {}
                 origin = origins.get(hh)
                 is_origin = isinstance(origin, dict) and bool(origin)
+                if is_origin and str(origin.get("ingest_state") or "") == "done":
+                    continue        # v1.10.156：MP 已整理入库（含离线补同步）→ 移出待入库
                 st = {} if is_origin else (self._selfadd_pending.get(hh) or {})
                 if not is_origin:
                     # v1.10.153：自添必须是插件记录过的（见过下载中 / 在追踪 / 有状态）
@@ -9010,6 +9041,7 @@ class PtSubscriber(_PluginBase):
         if not force and now_ts - last < 300:
             return 0
         self._hits_reconciled_at = now_ts
+        now_text = self._now_text()
         try:
             hits = self.store.hits()
         except Exception:  # noqa: BLE001 - 台账读不到下轮再来
@@ -9099,6 +9131,72 @@ class PtSubscriber(_PluginBase):
             new_hit["pack"] = len(eps) > 1
             return new_hit
 
+        # v1.10.156：插件没启动时 MP 已整理入库 → 实时 TransferComplete 事件收不到，
+        # 台账里的 TMDB 身份/类型还有可能缺或写错（收资源把电影默认记成剧集等），
+        # 光查媒体库/转移历史按 TMDB+集号对不上。直接回读 MP 整理记录（hash/path）
+        # 兜底：MP 真的整理成功过（succeeded=True / state=ok）就算已入库。
+        insp_left = [30]
+
+        def _mp_ingested(hit: dict, kind: str) -> bool:
+            h = str(hit.get("hash") or "").strip().lower()
+            p = str(hit.get("path") or "").strip()
+            if not h and not p:
+                return False
+            if insp_left[0] <= 0:
+                return False
+            insp_left[0] -= 1
+            try:
+                info = transferfix.inspect(
+                    download_hash=h, path=p, tmdb_id=0, kind=kind,
+                    since=self._fix_since(hit), hint=self._hit_episode_hint(hit))
+            except Exception:  # noqa: BLE001 - 读不到整理记录按没入库处理
+                return False
+            info = info if isinstance(info, dict) else {}
+            if info.get("succeeded") is True:
+                return True
+            return str(info.get("state") or "") == "ok"
+
+        def _clear_pending_marks(hit: dict) -> None:
+            for raw in (hit.get("dedup_key"), hit.get("hash"), hit.get("path")):
+                k = str(raw or "").strip()
+                if k:
+                    self._ingest_ask_notified.pop(k, None)
+                    self._pending_ingest.pop(k, None)
+
+        def _sync_sub_landed(hit: dict, kind: str, eps: Optional[list] = None) -> None:
+            """对账确认已入库后，把订阅的入库状态也补上（不等 5 分钟巡检）。"""
+            sid = str(hit.get("sub_id") or "").strip()
+            if not sid:
+                return
+            try:
+                cur = self.store.get_sub(sid)
+            except Exception:  # noqa: BLE001 - 订阅读不到不影响台账
+                return
+            if not isinstance(cur, dict) or not cur:
+                return
+            now_text = self._now_text()
+            try:
+                if kind == "movie" or str(cur.get("kind") or "series") == "movie":
+                    if (not cur.get("lib_in") or not cur.get("lib_synced")
+                            or not cur.get("lib_notified") or cur.get("lib_at") != now_text):
+                        self.store.set_sub_fields(sid, lib_in=True, lib_synced=True,
+                                                  lib_notified=True, lib_at=now_text)
+                    return
+                ep_set = sorted({int(x) for x in (eps or []) if int(x) > 0})
+                cur_lib = sorted({int(x) for x in (cur.get("library_eps") or [])})
+                merged = sorted(set(cur_lib) | set(ep_set))
+                fields: dict = {}
+                if merged != cur_lib:
+                    fields["library_eps"] = merged
+                if (fields or not cur.get("lib_synced")
+                        or cur.get("lib_at") != now_text):
+                    fields.update({"lib_synced": True, "lib_at": now_text})
+                    self.store.set_sub_fields(sid, **fields)
+                if ep_set:
+                    self.store.mark_delivered(sid, ep_set)
+            except Exception:  # noqa: BLE001 - 单条订阅同步失败不影响对账
+                pass
+
         # 下载器任务状态探测：没入库的提交去问下载器「这条种子还在不在」。
         # 全流程只查一次（全部已配置下载器一次拿回），按需触发：没有待核对的记录就不连下载器。
         probe: dict[str, Any] = {"done": False, "sets": {}}
@@ -9136,11 +9234,25 @@ class PtSubscriber(_PluginBase):
                 continue
             sub = subs.get(str(hit.get("sub_id") or "")) or {}
             tid = _tid_of(hit, sub)
+            kind = str(hit.get("kind") or sub.get("kind") or "series")
             if not tid:
+                # 认不出 TMDB 身份（收资源把电影记成剧集 / 没解析出 ID）：
+                # 以前直接放过 → 永远留在待入库；现在按 MP 整理记录兜底。
+                if _mp_ingested(hit, "movie" if kind == "movie" else "series"):
+                    new_hit = dict(hit)
+                    new_hit["landed"] = True
+                    new_hit["landed_at"] = now_text
+                    if kind != "movie":
+                        new_hit["landed_eps"] = _ep_numbers(
+                            hit.get("landed_eps") or hit.get("all_eps") or []) or self._hit_eps(hit)
+                    kept.append(new_hit)
+                    changed += 1
+                    _clear_pending_marks(hit)
+                    _sync_sub_landed(new_hit, kind, new_hit.get("landed_eps") or [])
+                    continue
                 kept.append(hit)
                 continue
             settled = _age_hours(hit) >= grace
-            kind = str(hit.get("kind") or sub.get("kind") or "series")
             if kind == "movie":
                 # 已确认入库过的电影：永久保留（删了也不重下）
                 if hit.get("landed"):
@@ -9160,16 +9272,32 @@ class PtSubscriber(_PluginBase):
                 if in_lib is True:
                     new_hit = dict(hit)
                     new_hit["landed"] = True
+                    new_hit["landed_at"] = now_text
                     kept.append(new_hit)
                     changed += 1
+                    _clear_pending_marks(hit)
+                    _sync_sub_landed(new_hit, "movie")
+                    continue
+                # 插件离线错过事件 / 台账 TMDB 身份缺失或写错：直接看 MP 整理记录
+                if _mp_ingested(hit, "movie"):
+                    new_hit = dict(hit)
+                    new_hit["landed"] = True
+                    new_hit["landed_at"] = now_text
+                    kept.append(new_hit)
+                    changed += 1
+                    _clear_pending_marks(hit)
+                    _sync_sub_landed(new_hit, "movie")
                     continue
                 if in_lib is False:
                     # 已归档完结 / 订阅记录过「曾在库里」：看完删了也永久保留，记成入库过
                     if sub.get("archived") or sub.get("lib_in") is True:
                         new_hit = dict(hit)
                         new_hit["landed"] = True
+                        new_hit["landed_at"] = now_text
                         kept.append(new_hit)
                         changed += 1
+                        _clear_pending_marks(hit)
+                        _sync_sub_landed(new_hit, "movie")
                         continue
                     # 库里没有、转移历史也没有 → 问下载器：任务已删就立刻清，不占宽限期
                     present = _task_present(hit)
@@ -9200,6 +9328,24 @@ class PtSubscriber(_PluginBase):
                 lib_cache[ck] = None if lib is None else {int(x) for x in lib if int(x) > 0}
             lib = lib_cache[ck]
             if lib is None:
+                # 媒体库读不到：仍按 MP 整理记录兜底（离线期间入库的不能一直挂着）
+                if _mp_ingested(hit, "series"):
+                    eps_all0 = _ep_numbers(hit.get("all_eps") or []) or self._hit_eps(hit)
+                    if eps_all0:
+                        marked = _mark_landed(hit, sorted(set(stayed) | set(eps_all0)), eps_all0)
+                        marked["landed_at"] = now_text
+                        kept.append(marked)
+                        _clear_pending_marks(hit)
+                        _sync_sub_landed(marked, "series", marked.get("landed_eps") or [])
+                    else:
+                        marked = dict(hit)
+                        marked["landed"] = True
+                        marked["landed_at"] = now_text
+                        kept.append(marked)
+                        _clear_pending_marks(hit)
+                        _sync_sub_landed(marked, "series", stayed)
+                    changed += 1
+                    continue
                 kept.append(hit)
                 continue
             if ck not in hist_cache:
@@ -9218,14 +9364,28 @@ class PtSubscriber(_PluginBase):
                     landed = sorted(set(stayed) | set(in_lib))
                     if not stayed or landed != stayed:
                         # 有新的集确认入库 → 记进 landed_eps（只增不减），记录永久保留
-                        kept.append(_mark_landed(hit, landed, eps_all))
+                        marked = _mark_landed(hit, landed, eps_all)
+                        marked["landed_at"] = now_text
+                        kept.append(marked)
                         changed += 1
+                        _clear_pending_marks(hit)
+                        _sync_sub_landed(marked, "series", landed)
                     else:
                         kept.append(hit)
                     continue
                 if stayed:
                     # 之前入库过、现在库里没有了（看完删了）：照样算已下载，永久保留
                     kept.append(hit)
+                    continue
+                # 插件离线错过事件 / 身份对不上：MP 整理记录成功过就算入库
+                if _mp_ingested(hit, "series"):
+                    landed = sorted(set(stayed) | set(eps_all))
+                    marked = _mark_landed(hit, landed, eps_all)
+                    marked["landed_at"] = now_text
+                    kept.append(marked)
+                    changed += 1
+                    _clear_pending_marks(hit)
+                    _sync_sub_landed(marked, "series", landed)
                     continue
                 if sub.get("archived"):
                     # 已完结订阅：区间里下到过的集都在 delivered_eps（只增不减）。
@@ -9252,7 +9412,17 @@ class PtSubscriber(_PluginBase):
                 kept.append(hit)
                 continue
             # 老台账没记集号：认不出覆盖哪几集就没法证明它没入库，
-            # 宁可不删（以前过 24 小时宽限期就清，已完结的老记录会整批消失）
+            # 宁可不删（以前过 24 小时宽限期就清，已完结的老记录会整批消失）；
+            # 但 MP 整理记录明确成功过的，说明已经入库，直接标 landed 移出待入库。
+            if _mp_ingested(hit, "series"):
+                marked = dict(hit)
+                marked["landed"] = True
+                marked["landed_at"] = now_text
+                kept.append(marked)
+                changed += 1
+                _clear_pending_marks(hit)
+                _sync_sub_landed(marked, "series", stayed)
+                continue
             kept.append(hit)
         if changed:
             try:
@@ -9262,6 +9432,206 @@ class PtSubscriber(_PluginBase):
                 return 0
             logger.info(f"[{self.plugin_name}] 已下载记录核对 {changed} 条"
                         f"（入库确认 / 下载器已删任务 {gone_pruned} 条 / 过宽限未入库 {old_pruned} 条）")
+        return changed
+
+    def _sync_origin_ingests(self, full: Optional[dict] = None,
+                             force: bool = False) -> int:
+        """来源账本里的「模块提交」行与 MP 整理记录对齐（v1.10.156）。
+
+        收资源 / 订阅提交时记了 ``origin_state``；这类行的 hits 可能已被清掉，
+        之前不管 MP 是否已整理入库都一直留在待入库。这里按 hash / 路径回读 MP
+        整理记录：整理成功过（含插件离线期间完成的）→ 账本记 ``ingest_state=done``，
+        待入库立刻移除；若 hits 里也没有对应记录，顺手补一条已入库台账，
+        让它出现在「已下载资源」里。
+        """
+        now_ts = time.time()
+        last = float(getattr(self, "_origin_sync_at", 0.0) or 0.0)
+        if not force and now_ts - last < 15:
+            return 0
+        self._origin_sync_at = now_ts
+        try:
+            self._ensure_origin_backfill()
+            origins = self._origin_state()
+        except Exception:  # noqa: BLE001 - 账本读不到不影响页面
+            return 0
+        if not origins:
+            return 0
+        live_hashes: set[str] = set()
+        ready_hashes: set[str] = set()
+        if isinstance(full, dict):
+            for tasks in full.values():
+                if not isinstance(tasks, dict):
+                    continue
+                for h, row in tasks.items():
+                    hh = str(h or "").strip().lower()
+                    if not hh:
+                        continue
+                    live_hashes.add(hh)
+                    if isinstance(row, dict) and row.get("done") is True:
+                        ready_hashes.add(hh)
+        try:
+            hits = self.store.hits()
+        except Exception:  # noqa: BLE001
+            hits = []
+        hit_hashes = {self._down_hash(h) for h in hits if isinstance(h, dict)}
+        now_text = self._now_text()
+        changed = 0
+        checked = 0
+        dirty = False
+        for hh, rec in list(origins.items()):
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("ingest_state") or "") == "done":
+                continue
+            if checked >= 30:
+                break
+            # 还在下的先不查；已下完 / 已不在下载器的都查（离线期间入库的正是后者）
+            if full is not None and hh in live_hashes and hh not in ready_hashes:
+                continue
+            checked += 1
+            kind = "movie" if str(rec.get("kind") or "") == "movie" else "series"
+            try:
+                info = transferfix.inspect(
+                    download_hash=hh,
+                    path=str(rec.get("path") or rec.get("save_path") or ""),
+                    tmdb_id=0, kind=kind, since=str(rec.get("at") or "")[:19])
+            except Exception:  # noqa: BLE001
+                continue
+            info = info if isinstance(info, dict) else {}
+            if not (info.get("succeeded") is True
+                    or str(info.get("state") or "") == "ok"):
+                continue
+            rec["ingest_state"] = "done"
+            rec["ingest_at"] = now_text
+            if info.get("title"):
+                rec["ingest_title"] = str(info.get("title") or "")
+            dirty = True
+            changed += 1
+            if hh in hit_hashes:
+                # 台账里已有这条登记：补齐订阅入库状态，等下一轮台账对账/清理
+                continue
+            # 台账没有这条（之前被清掉了）：补一条已入库记录，进「已下载资源」
+            sub_id = str(rec.get("sub_id") or "").strip()
+            name = str(rec.get("name") or info.get("title") or hh)
+            season = rec.get("season")
+            hit_row = {
+                "sub_id": sub_id,
+                "sub": str(rec.get("sub") or ("订阅先手" if sub_id else "远程直下")),
+                "source": str(rec.get("source") or ("订阅" if sub_id else "收资源")),
+                "show": name, "title": name, "name": name,
+                "dedup_key": hh, "hash": hh,
+                "path": str(rec.get("path") or ""),
+                "downloader": str(rec.get("downloader") or ""),
+                "tmdb_id": self._selfadd_int(rec.get("tmdb_id") or info.get("tmdb_id")),
+                "kind": kind, "season": season,
+                "status": "submitted", "landed": True,
+                "landed_at": now_text, "landed_eps": [], "all_eps": [],
+            }
+            try:
+                self.store.add_hit(hit_row)
+                hit_hashes.add(hh)
+            except Exception:  # noqa: BLE001 - 补台账失败只影响展示，不影响移除
+                pass
+        if dirty:
+            try:
+                self._origin_state_save()
+            except Exception:  # noqa: BLE001
+                pass
+        return changed
+
+    def _sweep_selfadd_done(self, full: Optional[dict] = None) -> int:
+        """离线期间已入库的自添种子：按持久化账本补记「入库完毕」（v1.10.156）。
+
+        - ``selfadd_state`` 里已确认（confirmed）未 done 的：按 hash/path 回读整理记录；
+        - 只记过「见过下载中」（selfadd_seen）、任务已从下载器消失的：按 hash 回读，
+          MP 整理成功过就补记 done（不要求还能在下载器看到任务）。
+        """
+        now_ts = time.time()
+        last = float(getattr(self, "_selfadd_sweep_at", 0.0) or 0.0)
+        if now_ts - last < 20:
+            return 0
+        self._selfadd_sweep_at = now_ts
+        done = 0
+        checked = 0
+        try:
+            state = self._selfadd_state()
+        except Exception:  # noqa: BLE001
+            state = {}
+        for hh, rec in list(state.items()):
+            if not isinstance(rec, dict) or str(rec.get("state") or "") == "done":
+                continue
+            if checked >= 30:
+                break
+            checked += 1
+            st = dict(rec)
+            st.setdefault("save_path", rec.get("path") or "")
+            if self._selfadd_check_done(hh, st, name=str(rec.get("name") or "")):
+                done += 1
+        try:
+            seen = self._selfadd_seen()
+        except Exception:  # noqa: BLE001
+            seen = {}
+        live_hashes: set[str] = set()
+        ready_hashes: set[str] = set()
+        if isinstance(full, dict):
+            for tasks in full.values():
+                if not isinstance(tasks, dict):
+                    continue
+                for h, row in tasks.items():
+                    hh = str(h or "").strip().lower()
+                    if not hh:
+                        continue
+                    live_hashes.add(hh)
+                    if isinstance(row, dict) and row.get("done") is True:
+                        ready_hashes.add(hh)
+        for hh in sorted(seen, key=lambda k: float(seen.get(k) or 0), reverse=True):
+            if checked >= 60:
+                break
+            if hh in state:
+                continue
+            if full is not None and hh in live_hashes and hh not in ready_hashes:
+                continue        # 还在下，别急着查
+            checked += 1
+            try:
+                info = transferfix.inspect(download_hash=hh, path="", tmdb_id=0,
+                                           kind="series")
+            except Exception:  # noqa: BLE001
+                continue
+            info = info if isinstance(info, dict) else {}
+            if not (info.get("succeeded") is True
+                    or str(info.get("state") or "") == "ok"):
+                continue
+            name = str(info.get("title") or hh)
+            self._mark_selfadd_done(
+                hh, {"name": name, "save_path": "",
+                     "kind": str(info.get("kind") or "series"),
+                     "tmdb_id": self._selfadd_int(info.get("tmdb_id"))},
+                name=name)
+            done += 1
+        return done
+
+    def _post_offline_ingest_sync(self) -> int:
+        """插件启动后补同步：离线期间 MP 已完成的入库（实时事件收不到）（v1.10.156）。"""
+        changed = 0
+        try:
+            changed += self._reconcile_hits(force=True)
+        except Exception as exc:  # noqa: BLE001 - 补同步失败不影响其它巡检
+            logger.debug(f"[{self.plugin_name}] 启动台账补同步跳过：{type(exc).__name__}: {exc}")
+        full = None
+        try:
+            full = self._task_full_map()
+        except Exception:  # noqa: BLE001
+            full = None
+        try:
+            changed += self._sync_origin_ingests(full=full, force=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 来源账本补同步跳过：{type(exc).__name__}: {exc}")
+        try:
+            self._sweep_selfadd_done(full=full)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[{self.plugin_name}] 自添补同步跳过：{type(exc).__name__}: {exc}")
+        if changed:
+            logger.info(f"[{self.plugin_name}] 启动补同步：{changed} 条离线期间已入库的记录已更新")
         return changed
 
     def _lane_rows(self, name: str, rows: list) -> list:
