@@ -665,7 +665,7 @@ def _name_tier(core: str, title: str) -> int:
 class PtSubscriber(_PluginBase):
     plugin_name = "定时订阅下载"
     plugin_desc = "默认按 TMDB 推荐更新时间自动到指定站点搜资源（也可自选每天/每周指定星期几点），按详细规则下载到指定容器；自动对接 TMDB，按片名、年份、剧集/电影、集数逐项比对，只把真正这部排在最前，并把每集播出日列成表；读媒体库只补没入库的集，已下过的（含删掉的）不重下。聊天入口不用打斜杠，先说清是「下这一次」还是「一直追」：「收 天下第一 织梦」＝只找资源，列出来回序号就直接下，不建订阅（「查」「查资源」「找资源」「直接下载」同义）；「订阅 天下第一 观众 1080P 周一5:30」＝挂定时订阅、到点自动补。列资源时每条最多三行（片名 / 年份·集数·清晰度·体积·做种 / 主演与压制规格），同名作品（天下第一 2005 剧集 / 1983 电影 / 2021 新版）看年份和演员就能分清；不带站点时先按 TMDB 列同名作品认片，回序号再全站搜，中文名搜不到会自动换原名；片名后带年份（收 天下第一 2005 织梦）就只搜那一年。订阅那边：只发「订阅 天才女友」先列同名作品（带年份/集数/题材/一句简介），回序号后再选「从第几集 / 哪些站 / 多久刷一次」，回「确定」立刻补搜并把能下的资源列出来让你挑；找资源那一屏回「订阅」也能转成追更。只接管收/查/订阅/找资源这类下单话，问媒体库、问评分照旧交给宿主智能体；TMDB 没收录也不拦，直接按资源名搜站点。斜杠命令 /ptsub、/ptfind、/ptlist 一样可用。聊天排版按渠道能力分两版：飞书/TG/Slack 这类能渲染 Markdown 的，资源一行一条、订阅一张表、能点的动作直接给按钮（点按钮等于回那串文字）；QQ 这类正文会被宿主持平的，走 QQ 专属版——一条资源最多三行（片名 / 参数 / 主演·规格），一页 10 条，标题吃满整行、翻页多长都不会被手机折成三行；微信等其余纯文本渠道走纯文本版。"
-    plugin_version = "1.10.156"
+    plugin_version = "1.10.157"
     # 实时入库通知聚合窗口（秒）：MP 刮削完成会逐集触发事件、集号到达顺序随机，
     # 攒一小会儿按集号升序合并成一条推，避免 22、19、17、26 这样乱序刷屏。
     IMPORT_BATCH_WAIT = 15.0
@@ -1272,6 +1272,10 @@ class PtSubscriber(_PluginBase):
             "season": hit.get("season"),
             "path": str(hit.get("path") or "").strip(),
             "downloader": str(hit.get("downloader") or "").strip(),
+            # v1.10.157：整理记录 match 兜底要用的种子名 / 原始种子标题（MP 整理记录
+            # 里 download_hash 为空时只能靠目录名匹配）
+            "torrent": str(hit.get("original_title") or hit.get("torrent_name") or "").strip(),
+            "title": str(hit.get("title") or "").strip(),
             "at": self._now_text(),
         }
 
@@ -1303,6 +1307,10 @@ class PtSubscriber(_PluginBase):
                     rec["path"] = str(prev.get("path") or "")
                 if not rec.get("downloader"):
                     rec["downloader"] = str(prev.get("downloader") or "")
+                if not rec.get("torrent"):
+                    rec["torrent"] = str(prev.get("torrent") or "")
+                if not rec.get("title"):
+                    rec["title"] = str(prev.get("title") or "")
         state[rec["hash"]] = rec
         self._origin_state_save()
 
@@ -3633,6 +3641,7 @@ class PtSubscriber(_PluginBase):
                 # 写错/没解析出的 TMDB 身份去判认错（否则会一直不算入库）
                 tmdb_id=0,
                 kind=str(st.get("kind") or "series"),
+                name=str(name or st.get("name") or ""),
             )
         except Exception as exc:  # noqa: BLE001 - 回读失败按没入库处理
             logger.debug(f"[{self.plugin_name}] 自添入库回读失败：{type(exc).__name__}: {exc}")
@@ -9139,7 +9148,10 @@ class PtSubscriber(_PluginBase):
 
         def _mp_ingested(hit: dict, kind: str) -> bool:
             h = str(hit.get("hash") or "").strip().lower()
-            p = str(hit.get("path") or "").strip()
+            p = str(hit.get("path") or hit.get("save_path") or "").strip()
+            names = [str(hit.get(f) or "").strip() for f in
+                     ("original_title", "torrent_name", "title", "name", "show")]
+            names = [n for n in names if n]
             if not h and not p:
                 return False
             if insp_left[0] <= 0:
@@ -9148,13 +9160,19 @@ class PtSubscriber(_PluginBase):
             try:
                 info = transferfix.inspect(
                     download_hash=h, path=p, tmdb_id=0, kind=kind,
-                    since=self._fix_since(hit), hint=self._hit_episode_hint(hit))
+                    since=self._fix_since(hit), hint=self._hit_episode_hint(hit),
+                    names=names)
             except Exception:  # noqa: BLE001 - 读不到整理记录按没入库处理
                 return False
             info = info if isinstance(info, dict) else {}
-            if info.get("succeeded") is True:
-                return True
-            return str(info.get("state") or "") == "ok"
+            if not (info.get("succeeded") is True
+                    or str(info.get("state") or "") == "ok"):
+                return False
+            # 整理记录里的真实类型比台账猜的准（收资源把电影默认记成 series）
+            if info.get("kind") in ("movie", "series") and hit.get("kind") != info["kind"]:
+                hit["kind"] = info["kind"]
+                kind = info["kind"]
+            return True
 
         def _clear_pending_marks(hit: dict) -> None:
             for raw in (hit.get("dedup_key"), hit.get("hash"), hit.get("path")):
@@ -9458,6 +9476,7 @@ class PtSubscriber(_PluginBase):
             return 0
         live_hashes: set[str] = set()
         ready_hashes: set[str] = set()
+        task_names: dict[str, str] = {}
         if isinstance(full, dict):
             for tasks in full.values():
                 if not isinstance(tasks, dict):
@@ -9467,17 +9486,27 @@ class PtSubscriber(_PluginBase):
                     if not hh:
                         continue
                     live_hashes.add(hh)
-                    if isinstance(row, dict) and row.get("done") is True:
-                        ready_hashes.add(hh)
+                    if isinstance(row, dict):
+                        if row.get("done") is True:
+                            ready_hashes.add(hh)
+                        if row.get("name"):
+                            task_names[hh] = str(row.get("name") or "")
         try:
             hits = self.store.hits()
         except Exception:  # noqa: BLE001
             hits = []
-        hit_hashes = {self._down_hash(h) for h in hits if isinstance(h, dict)}
+        hit_map: dict[str, dict] = {}
+        for h in hits:
+            if isinstance(h, dict):
+                hh0 = self._down_hash(h)
+                if hh0:
+                    hit_map[hh0] = h
+        hit_hashes = set(hit_map)
         now_text = self._now_text()
         changed = 0
         checked = 0
         dirty = False
+        hits_dirty = False
         for hh, rec in list(origins.items()):
             if not isinstance(rec, dict):
                 continue
@@ -9490,11 +9519,24 @@ class PtSubscriber(_PluginBase):
                 continue
             checked += 1
             kind = "movie" if str(rec.get("kind") or "") == "movie" else "series"
+            hit0 = hit_map.get(hh) or {}
+            # v1.10.157：MP 整理记录 download_hash 为空、台账又没路径时，只能按
+            # 种子名 / 片名去匹配（下载器任务名最准，其次是台账里的原始种子标题）
+            names: list[str] = []
+            for raw in (task_names.get(hh), rec.get("torrent"),
+                        rec.get("title"), rec.get("name"),
+                        hit0.get("original_title"), hit0.get("title"),
+                        hit0.get("name"), hit0.get("show")):
+                s = str(raw or "").strip()
+                if s and s not in names and s not in ("手动下载", "远程直下", "订阅先手"):
+                    names.append(s)
             try:
                 info = transferfix.inspect(
                     download_hash=hh,
-                    path=str(rec.get("path") or rec.get("save_path") or ""),
-                    tmdb_id=0, kind=kind, since=str(rec.get("at") or "")[:19])
+                    path=str(rec.get("path") or rec.get("save_path")
+                             or hit0.get("path") or hit0.get("save_path") or ""),
+                    tmdb_id=0, kind=kind, since=str(rec.get("at") or "")[:19],
+                    names=names)
             except Exception:  # noqa: BLE001
                 continue
             info = info if isinstance(info, dict) else {}
@@ -9505,10 +9547,25 @@ class PtSubscriber(_PluginBase):
             rec["ingest_at"] = now_text
             if info.get("title"):
                 rec["ingest_title"] = str(info.get("title") or "")
+            info_kind = str(info.get("kind") or "")
+            if info_kind in ("movie", "series") and kind != info_kind:
+                rec["kind"] = info_kind
             dirty = True
             changed += 1
             if hh in hit_hashes:
-                # 台账里已有这条登记：补齐订阅入库状态，等下一轮台账对账/清理
+                # 台账里已有这条登记：直接标已入库（不依赖下一轮对账），订阅同步补上
+                hit1 = hit0
+                if info_kind in ("movie", "series") and hit1.get("kind") != info_kind:
+                    hit1["kind"] = info_kind
+                    hits_dirty = True
+                if not self._hit_is_landed(hit1):
+                    hit1["landed"] = True
+                    hit1["landed_at"] = now_text
+                    if hit1.get("kind") != "movie" and not _ep_numbers(hit1.get("landed_eps") or []):
+                        eps0 = _ep_numbers(hit1.get("all_eps") or []) or self._hit_eps(hit1)
+                        if eps0:
+                            hit1["landed_eps"] = eps0
+                    hits_dirty = True
                 continue
             # 台账没有这条（之前被清掉了）：补一条已入库记录，进「已下载资源」
             sub_id = str(rec.get("sub_id") or "").strip()
@@ -9536,6 +9593,11 @@ class PtSubscriber(_PluginBase):
             try:
                 self._origin_state_save()
             except Exception:  # noqa: BLE001
+                pass
+        if hits_dirty:
+            try:
+                self.store.save_hits(hits)
+            except Exception:  # noqa: BLE001 - 写不回下轮对账再补
                 pass
         return changed
 

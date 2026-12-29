@@ -382,6 +382,68 @@ def _pick_rows(db, model, *, download_hash: str, src: str, hint: str = "") -> li
     return rows
 
 
+def _norm_name_key(text) -> str:
+    """目录 / 种子名归一化：只留字母数字与汉字（忽略大小写、空格、标点）。"""
+    import re as _re
+
+    return _re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower())
+
+
+def _pick_rows_by_name(db, model, *, names: list, since: str = "",
+                       hint: str = "") -> list:
+    """hash / 路径都对不上时按种子名匹配整理记录（v1.10.157）。
+
+    实机：记录里 ``download_hash`` 为 NULL、``DownloadHistory`` 里也没有这条
+    （插件提交时 MP 没绑上 TMDB 身份），台账又没记路径——只剩种子名能对上整理
+    记录 src/dest 的目录名。只查 ``since`` 之后的记录；候选至少 10 个字符才
+    允许「包含」命中，避免「火影忍者」这类短名认错片。
+    """
+    cands: list[str] = []
+    for raw in names or []:
+        c = _norm_name_key(raw)
+        if len(c) >= 6 and c not in cands:
+            cands.append(c)
+    if not cands:
+        return []
+    q = db.query(model)
+    if since:
+        try:
+            q = q.filter(model.date >= since)
+        except Exception:  # noqa: BLE001 - 时间列类型不一，过滤失败就不限时间
+            pass
+    rows = q.order_by(model.id.desc()).limit(400).all()
+    out: list = []
+    for r in rows:
+        keys: list[str] = []
+        for p in (_norm(getattr(r, "src", "")), _norm(getattr(r, "dest", ""))):
+            if not p:
+                continue
+            parent = p.rsplit("/", 1)[0] if "/" in p else p
+            folder = parent.rsplit("/", 1)[-1]
+            k = _norm_name_key(folder)
+            if k and k not in keys:
+                keys.append(k)
+        matched = False
+        for c in cands:
+            for k in keys:
+                if (c == k or (len(c) >= 10 and c in k)
+                        or (len(k) >= 10 and k in c)):
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            out.append(r)
+    if hint and out:
+        key = hint.lower()
+        matched_rows = [r for r in out
+                        if key in str(getattr(r, "src", "") or "").lower()
+                        or key in str(getattr(r, "title", "") or "").lower()]
+        if matched_rows:
+            out = matched_rows
+    return out[:20]
+
+
 def _judge(row, *, tmdb_id: int, kind: str, out: dict) -> str:
     """判断一条整理记录到底对不对，顺手把关键字段填进 ``out``。
 
@@ -409,6 +471,10 @@ def _judge(row, *, tmdb_id: int, kind: str, out: dict) -> str:
         return "failed"
     # 类型都对不上（订阅电影、整理成电视剧）一定认错了
     got_movie = out["type"] == "电影"
+    if out["type"] == "电影":
+        out["kind"] = "movie"
+    elif out["type"] in ("电视剧", "剧集", "TV", "tv", "series"):
+        out["kind"] = "series"
     if out["type"] and got_movie != (kind == "movie"):
         return "wrong"
     # TMDB 编号不一致：MP 按文件名认成了别的片（《空枪》→《V星入侵》就是这种）。
@@ -421,7 +487,8 @@ def _judge(row, *, tmdb_id: int, kind: str, out: dict) -> str:
 
 
 def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
-            kind: str = "series", since: str = "", hint: str = "") -> dict:
+            kind: str = "series", since: str = "", hint: str = "",
+            name: str = "", names=None) -> dict:
     """回读一条下载的整理结果。
 
     返回 ``state``：
@@ -494,6 +561,14 @@ def inspect(*, download_hash: str = "", path: str = "", tmdb_id: int = 0,
                         break
             rows = _pick_rows(db, M.TransferHistory,
                               download_hash=download_hash, src=src, hint=hint)
+            if not rows:
+                cand = list(names or [])
+                if name:
+                    cand.insert(0, name)
+                if cand:
+                    rows = _pick_rows_by_name(
+                        db, M.TransferHistory, names=cand,
+                        since=str(since or "")[:19], hint=hint)
             row = rows[0] if rows else None
             if row is None:
                 out["state"] = "pending" if (dl is not None or src) else "none"
