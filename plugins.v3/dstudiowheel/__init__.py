@@ -97,7 +97,7 @@ class DStudioWheel(_PluginBase):
     plugin_name = "Depth Studio 魔力转盘每日一抽"
     plugin_desc = "每日签到后自动抽取 Depth Studio 魔力转盘一次，按站点票据提交，支持定时、命令与通知。"
     plugin_icon = "https://raw.githubusercontent.com/wzy631678/DStudioWheel/main/icons/dstudio.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "wzy"
     author_url = "https://github.com/wzy631678"
     plugin_config_prefix = "dstudiowheel_"
@@ -237,83 +237,125 @@ class DStudioWheel(_PluginBase):
         except Exception as err:
             logger.warning(f"[DStudioWheel] 保存记录失败：{err}")
 
-    def _load_site_account(self) -> str:
+    @staticmethod
+    def _split_label(value: str) -> Tuple[str, str]:
+        """把「15757561678Power User」拆成 (账号, 等级)。"""
+        text = re.sub(r"\s+", " ", str(value or "")).strip()
+        if not text:
+            return "", ""
+        match = re.match(r"^(\d+)\s*(.*)$", text)
+        if match:
+            return match.group(1), match.group(2).strip()
+        return text, ""
+
+    def _load_site_account(self) -> Dict[str, str]:
         try:
             data = self.get_data(self.ACCOUNT_DATA_KEY)
-            return str(data.get("name") or "") if isinstance(data, dict) else ""
+            if isinstance(data, dict):
+                name, inline_level = self._split_label(str(data.get("name") or ""))
+                level = str(data.get("level") or "").strip() or inline_level
+                return {"name": name, "level": level}
         except Exception:
-            return ""
+            pass
+        return {"name": "", "level": ""}
 
-    def _save_site_account(self, name: str) -> None:
+    def _save_site_account(self, name: str, level: str = "") -> None:
+        if not name:
+            return
         try:
-            self.save_data(self.ACCOUNT_DATA_KEY, {"name": name, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+            self.save_data(self.ACCOUNT_DATA_KEY, {
+                "name": name,
+                "level": level,
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
         except Exception as err:
             logger.debug(f"[DStudioWheel] 保存账号信息失败：{err}")
 
-    def _account_label(self) -> str:
-        """展示用账号：优先配置，其次站点解析到的用户名。不保存任何凭据。"""
+    def _account_parts(self) -> Tuple[str, str]:
+        """展示用 (账号, 等级)：优先配置，其次站点解析结果。不保存任何凭据。"""
         configured = str(self._config.get("account") or "").strip()
-        return configured or self._load_site_account() or "未获取"
+        name, inline_level = self._split_label(configured)
+        saved = self._load_site_account()
+        if not name:
+            name = saved["name"]
+            inline_level = saved["level"]
+        level = inline_level or saved["level"]
+        return (name or "未获取"), level
+
+    def _account_label(self) -> str:
+        return self._account_parts()[0]
 
     def _ensure_today_item(self, history: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         today = self._today()
         for item in history:
             if item.get("date") == today:
                 return history, item
+        name, level = self._account_parts()
         item: Dict[str, Any] = {
             "date": today,
-            "account": self._account_label(),
+            "account": name,
+            "level": level,
             "draws": 0,
             "runs": 0,
             "status": "idle",
             "message": "今日暂无抽奖记录",
             "time": "",
-            "events": [],
         }
         history.insert(0, item)
         return history, item
 
     def _record_event(self, outcome: Dict[str, Any], trigger: str) -> None:
-        """每次任务执行后写入当天事迹，并滚动保留最近 7 天。"""
+        """每次任务执行后写入当天记录，并滚动保留最近 7 天。
+
+        抽奖次数按「当天站点是否已抽」累计：
+        - 站点已抽（含用户在网页/其它客户端手动抽的）至少记 1 次；
+        - 插件每次成功抽奖再 +1，二者相加。
+        """
         with self._history_lock:
             history = self._load_history()
             history, item = self._ensure_today_item(history)
             status = str(outcome.get("status") or "error")
             message = str(outcome.get("message") or "")
             item["runs"] = int(item.get("runs") or 0) + 1
+            draws = int(item.get("draws") or 0)
             if status == "drawn":
-                item["draws"] = int(item.get("draws") or 0) + 1
+                draws += 1
+            elif status == "already":
+                # 站点当日已抽过（多为非插件抽取），同样计 1 次
+                draws = max(draws, 1)
+            item["draws"] = draws
             item["status"] = status
             item["message"] = message
             item["time"] = self._now_time()
-            item["account"] = self._account_label()
-            events = item.get("events") if isinstance(item.get("events"), list) else []
-            events.insert(0, {
-                "time": self._now_time(),
-                "trigger": trigger,
-                "result": self._result_text(status),
-                "message": message,
-            })
-            item["events"] = events[:20]
+            name, level = self._account_parts()
+            item["account"] = name
+            item["level"] = level
+            item.pop("events", None)
             self._save_history(history)
 
     @staticmethod
-    def _parse_username(html: str) -> str:
-        """从站点页面解析当前登录用户名（NexusPHP userdetails 链接）。"""
+    def _parse_username(html: str) -> Tuple[str, str]:
+        """从站点页面解析当前登录用户 (账号, 等级)（NexusPHP userdetails 链接）。"""
         for match in _USER_LINK_RE.finditer(html):
             text = re.sub(r"\s+", " ", _TAG_RE.sub("", match.group(1))).strip()
             if not text or len(text) > 40:
                 continue
             if any(word in text for word in ("登录", "注册", "退出", "欢迎")):
                 continue
-            return text
-        return ""
+            name, level = DStudioWheel._split_label(text)
+            return name, level
+        return "", ""
 
-    def _peek_site(self) -> Tuple[str, str]:
-        """只读探测站点：返回 (站点用户名, 当日事迹)，绝不发起抽奖。"""
+    @staticmethod
+    def _win_label(html: str) -> str:
+        win_match = re.search(r'class="mw-win"[^>]*>.*?<span>(.*?)</span>', html, re.S)
+        return re.sub(r"<[^>]+>", "", win_match.group(1)).strip() if win_match else ""
+
+    def _peek_site(self) -> Tuple[str, str, str, str]:
+        """只读探测站点：返回 (账号, 等级, 当日事迹, 站点阶段)，绝不发起抽奖。"""
         session, headers, base = self._build_session()
         if not session:
-            return "", "未找到站点 Cookie，请在站点管理中更新"
+            return "", "", "未找到站点 Cookie，请在站点管理中更新", "unknown"
         try:
             resp = session.get(
                 urljoin(base, WHEEL_PATH), headers=headers, timeout=(4, 8), allow_redirects=True
@@ -321,29 +363,28 @@ class DStudioWheel(_PluginBase):
             resp.encoding = resp.apparent_encoding or "utf-8"
             html = resp.text
             if self._is_login_page(html, resp.url):
-                return "", "站点 Cookie 已失效，请在站点管理中更新"
-            name = self._parse_username(html)
+                return "", "", "站点 Cookie 已失效，请在站点管理中更新", "unknown"
+            name, level = self._parse_username(html)
             phase_match = re.search(r'data-phase="([^"]+)"', html)
             phase = phase_match.group(1) if phase_match else "unknown"
-            win_match = re.search(r'class="mw-win"[^>]*>.*?<span>(.*?)</span>', html, re.S)
-            label = re.sub(r"<[^>]+>", "", win_match.group(1)).strip() if win_match else ""
+            label = self._win_label(html)
             if phase == "won":
-                note = f"今日奖励已到账{('：' + label) if label else ''}（每日仅一抽）"
+                note = f"今日奖励已到账：{label}" if label else "今日已抽奖（每日仅一抽）"
             elif phase == "ready":
                 note = "今日尚未抽奖，等待定时任务执行"
             elif phase == "error":
                 note = "站点转盘页面显示异常"
             else:
                 note = f"站点转盘状态：{phase}"
-            return name, note
+            return name, level, note, phase
         except Exception as err:
             logger.debug(f"[DStudioWheel] 站点只读探测失败：{err}")
-            return "", ""
+            return "", "", "", "unknown"
         finally:
             session.close()
 
     def _sync_today(self) -> None:
-        """打开详情页时同步当天事迹：补当天条目、滚动裁剪、必要时读一次站点状态。"""
+        """打开详情页时同步当天记录：补当天条目、滚动裁剪、必要时读一次站点状态。"""
         with self._sync_lock:
             now = time.time()
             if now - self._last_sync < 60:
@@ -352,21 +393,30 @@ class DStudioWheel(_PluginBase):
             with self._history_lock:
                 history = self._load_history()
                 history, item = self._ensure_today_item(history)
-                item["account"] = self._account_label()
+                name, level = self._account_parts()
+                item["account"] = name
+                item["level"] = level
                 self._save_history(history)
-                need_peek = not self._load_site_account() or not item.get("runs")
+                need_peek = not self._load_site_account().get("name") or not item.get("runs")
             if need_peek:
-                name, note = self._peek_site()
+                name, level, note, phase = self._peek_site()
                 if name:
-                    self._save_site_account(name)
+                    self._save_site_account(name, level)
                 if note:
                     with self._history_lock:
                         history = self._load_history()
                         history, item = self._ensure_today_item(history)
+                        if phase == "won":
+                            # 站点已抽（即使不是插件抽的）同样计入 1 次
+                            item["draws"] = max(int(item.get("draws") or 0), 1)
+                            if not item.get("runs"):
+                                item["status"] = "already"
                         if not item.get("runs"):
                             item["message"] = note
                             item["time"] = self._now_time()
-                            item["account"] = self._account_label()
+                        item["account"] = name or item.get("account") or self._account_label()
+                        if level:
+                            item["level"] = level
                         self._save_history(history)
 
     @staticmethod
@@ -386,65 +436,41 @@ class DStudioWheel(_PluginBase):
         }
 
     def get_page(self) -> Optional[List[Dict[str, Any]]]:
-        """插件详情页：账号 / 日期 / 抽奖次数 + 最近 7 天循环记录 + 当天事迹。"""
+        """插件详情页：账号/等级/今日抽奖次数/近 7 天抽奖 + 抽奖记录（7 天循环覆盖）。"""
         self._sync_today()
         history = self._load_history()
         today = self._today()
-        account = self._account_label()
+        account, level = self._account_parts()
         today_item = next((x for x in history if x.get("date") == today), {})
         today_draws = int(today_item.get("draws") or 0)
         total_draws = sum(int(x.get("draws") or 0) for x in history)
-        total_runs = sum(int(x.get("runs") or 0) for x in history)
+        today_message = str(today_item.get("message") or "暂无记录")
 
         headers = [
             {"title": "日期", "key": "date"},
             {"title": "账号", "key": "account"},
+            {"title": "等级", "key": "level"},
             {"title": "抽奖次数", "key": "draws"},
-            {"title": "执行次数", "key": "runs"},
-            {"title": "结果", "key": "result"},
             {"title": "当日事迹", "key": "message"},
-            {"title": "最后更新", "key": "time"},
         ]
-        items = [{
-            "date": str(x.get("date") or ""),
-            "account": str(x.get("account") or account),
-            "draws": int(x.get("draws") or 0),
-            "runs": int(x.get("runs") or 0),
-            "result": self._result_text(str(x.get("status") or "idle")),
-            "message": str(x.get("message") or "—"),
-            "time": str(x.get("time") or "—"),
-        } for x in history]
-
-        events = today_item.get("events") if isinstance(today_item.get("events"), list) else []
-        event_headers = [
-            {"title": "时间", "key": "time"},
-            {"title": "触发", "key": "trigger"},
-            {"title": "结果", "key": "result"},
-            {"title": "说明", "key": "message"},
-        ]
-        event_items = [{
-            "time": str(e.get("time") or ""),
-            "trigger": str(e.get("trigger") or ""),
-            "result": str(e.get("result") or ""),
-            "message": str(e.get("message") or ""),
-        } for e in events[:20]]
-
-        detail_content: List[Dict[str, Any]] = [{
-            "component": "VDataTable",
-            "props": {"headers": event_headers, "items": event_items, "density": "compact",
-                      "items-per-page": 10, "hide-default-footer": False},
-        }] if event_items else [{
-            "component": "VAlert",
-            "props": {"type": "info", "variant": "tonal",
-                      "text": "今日暂无执行明细；执行定时任务或发送 /dstudiowheel 命令后会记录在这里。"},
-        }]
+        items: List[Dict[str, Any]] = []
+        for x in history:
+            row_account, row_level = self._split_label(str(x.get("account") or ""))
+            row_level = str(x.get("level") or "").strip() or row_level or level
+            items.append({
+                "date": str(x.get("date") or ""),
+                "account": row_account or account,
+                "level": row_level or "—",
+                "draws": int(x.get("draws") or 0),
+                "message": str(x.get("message") or "—"),
+            })
 
         return [
             {"component": "VRow", "content": [
                 {"component": "VCol", "props": {"cols": 12, "md": 3},
                  "content": [self._kpi("账号", account, "mdi-account", "primary")]},
                 {"component": "VCol", "props": {"cols": 12, "md": 3},
-                 "content": [self._kpi("日期", today, "mdi-calendar-today", "info")]},
+                 "content": [self._kpi("等级", level or "—", "mdi-shield-star-outline", "info")]},
                 {"component": "VCol", "props": {"cols": 12, "md": 3},
                  "content": [self._kpi("今日抽奖次数", today_draws, "mdi-dice-multiple", "success")]},
                 {"component": "VCol", "props": {"cols": 12, "md": 3},
@@ -454,28 +480,18 @@ class DStudioWheel(_PluginBase):
                 {"component": "VCardTitle", "props": {"class": "d-flex align-center"},
                  "content": [
                      {"component": "VIcon", "props": {"color": "success", "class": "mr-2"}, "text": "mdi-history"},
-                     {"component": "span", "text": f"最近 {HISTORY_DAYS} 天抽奖记录（循环覆盖）"},
+                     {"component": "span", "text": "抽奖记录"},
                  ]},
                 {"component": "VCardText", "content": [
                     {"component": "VAlert", "props": {
                         "type": "info", "variant": "tonal", "class": "mb-3",
-                        "text": f"账号 {account} · 今日 {today_draws} 次抽奖 / {int(today_item.get('runs') or 0)} 次执行 · "
-                                f"近 {HISTORY_DAYS} 天累计 {total_draws} 次抽奖、{total_runs} 次执行 · "
-                                f"当天事迹：{str(today_item.get('message') or '暂无')}",
+                        "text": f"日期 {today}　{today_message}",
                     }},
                     {"component": "VDataTable", "props": {
                         "headers": headers, "items": items, "density": "compact",
                         "items-per-page": HISTORY_DAYS, "hide-default-footer": True,
                     }},
                 ]},
-            ]},
-            {"component": "VCard", "props": {"class": "mt-3"}, "content": [
-                {"component": "VCardTitle", "props": {"class": "d-flex align-center"},
-                 "content": [
-                     {"component": "VIcon", "props": {"color": "primary", "class": "mr-2"}, "text": "mdi-text-box-outline"},
-                     {"component": "span", "text": "今日执行明细"},
-                 ]},
-                {"component": "VCardText", "content": detail_content},
             ]},
         ]
 
@@ -519,8 +535,8 @@ class DStudioWheel(_PluginBase):
                                     "component": "VTextField",
                                     "props": {
                                         "model": "account",
-                                        "label": "账号（详情页展示用）",
-                                        "hint": "仅用于详情页记录展示，留空则自动读取站点登录用户名；不会保存密码或 Cookie",
+                                        "label": "账号（详情页展示用，可含等级）",
+                                        "hint": "例如 15757561678 或 15757561678Power User；留空则自动读取站点登录账号，不会保存密码或 Cookie",
                                         "persistent-hint": True,
                                     },
                                 }],
@@ -725,7 +741,11 @@ class DStudioWheel(_PluginBase):
         reset_in = reset_match.group(1) if reset_match else ""
 
         if phase == "won":
-            return {"status": "already", "message": "今日已抽过奖，跳过（每日仅一抽）"}
+            label = self._win_label(html)
+            return {
+                "status": "already",
+                "message": f"今日奖励已到账：{label}" if label else "今日已抽过奖，跳过（每日仅一抽）",
+            }
         if phase == "error":
             err = re.search(r'class="mw-error"[^>]*>.*?<span>(.*?)</span>', html, re.S)
             return {"status": "error", "message": f"站点显示异常：{re.sub(r'<[^>]+>', '', err.group(1)).strip() if err else '请刷新页面确认结果'}"}
