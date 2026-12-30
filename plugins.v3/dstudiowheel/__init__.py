@@ -97,7 +97,7 @@ class DStudioWheel(_PluginBase):
     plugin_name = "Depth Studio 魔力转盘每日一抽"
     plugin_desc = "每日签到后自动抽取 Depth Studio 魔力转盘一次，按站点票据提交，支持定时、命令与通知。"
     plugin_icon = "https://raw.githubusercontent.com/wzy631678/DStudioWheel/main/icons/dstudio.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "wzy"
     author_url = "https://github.com/wzy631678"
     plugin_config_prefix = "dstudiowheel_"
@@ -447,7 +447,6 @@ class DStudioWheel(_PluginBase):
         today_message = str(today_item.get("message") or "暂无记录")
 
         headers = [
-            {"title": "日期", "key": "date"},
             {"title": "账号", "key": "account"},
             {"title": "等级", "key": "level"},
             {"title": "抽奖次数", "key": "draws"},
@@ -455,14 +454,19 @@ class DStudioWheel(_PluginBase):
         ]
         items: List[Dict[str, Any]] = []
         for x in history:
+            row_date = str(x.get("date") or "")
             row_account, row_level = self._split_label(str(x.get("account") or ""))
             row_level = str(x.get("level") or "").strip() or row_level or level
+            row_message = str(x.get("message") or "—")
+            # 日期列已取消：往期记录在事迹前补 MM-DD，便于区分 7 天内的不同行
+            if row_date and row_date != today:
+                row_message = f"{row_date[5:]} {row_message}"
             items.append({
-                "date": str(x.get("date") or ""),
+                "date": row_date,
                 "account": row_account or account,
                 "level": row_level or "—",
                 "draws": int(x.get("draws") or 0),
-                "message": str(x.get("message") or "—"),
+                "message": row_message,
             })
 
         return [
