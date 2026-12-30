@@ -158,6 +158,10 @@ class DStudioWheel(_PluginBase):
             "kwargs": {},
         }]
 
+    def stop_service(self) -> None:
+        """停止插件；定时服务由宿主统一注销，这里仅复位运行状态。"""
+        self._enabled = False
+
     def get_api(self) -> List[Dict[str, Any]]:
         return []
 
