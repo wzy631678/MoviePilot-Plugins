@@ -52,7 +52,7 @@ class Re0Sign(_PluginBase):
     plugin_desc = "影巢 re0.me 每日自动签到：账号密码自动登录、普通/赌狗签到、失败重试、代理支持、结果通知与签到记录"
     plugin_icon = "https://raw.githubusercontent.com/Fangzuzuzu/MoviePilot-Plugins/main/icons/hdhive.png"
     plugin_version = "1.0.0"
-    plugin_author = "WorkBuddy"
+    plugin_author = "wzy"
     author_url = ""
     plugin_config_prefix = "re0sign_"
     plugin_order = 0
