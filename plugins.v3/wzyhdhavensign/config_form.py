@@ -36,6 +36,9 @@ def build_form() -> Tuple[List[dict], Dict[str, Any]]:
     def textfield(model: str, label: str, **kwargs) -> dict:
         return {"component": "VTextField", "props": _props(model, label, kwargs)}
 
+    def textarea(model: str, label: str, **kwargs) -> dict:
+        return {"component": "VTextarea", "props": _props(model, label, kwargs)}
+
     def switch(model: str, label: str, color: str = "primary", **kwargs) -> dict:
         props = _props(model, label, kwargs)
         props["color"] = color
@@ -61,14 +64,20 @@ def build_form() -> Tuple[List[dict], Dict[str, Any]]:
                 # ── 授权说明 ──
                 alert(
                     "info",
-                    "栖影网页登录启用了 Cloudflare Turnstile 人机验证 + ECDSA P-256 设备证明，"
-                    "无法仅用账号密码无人值守登录。请使用站点「OPENAPI」生成 hda_ 应用凭证，"
-                    "并在 https://hdhaven.com/oauth/authorize 完成一次授权拿到 hdt_ Token；"
+                    "支持两种签到通道（二选一）：① OPENAPI 授权：填 hda_ 应用凭证 + hdt_ 授权 Token"
+                    "（需站点 OPENAPI 应用审核通过，个人申请需永久会员）；② Telegram 命令：用你自己的 Telegram 账号"
+                    "向 @HDHavenBot 发送 /checkin，需站点已绑定 Telegram，并填 api_id / api_hash / StringSession。"
                     "签到与 GET /me 不计入每日调用额度。",
                     class_="mb-3",
                 ),
                 # ── 基础设置 ──
                 card("mdi-cog", "primary", "基础与授权", [
+                    row([
+                        col(12, select("channel", "🧭 签到通道", items=[
+                            {"title": "OPENAPI 授权（默认，需 hda_ + hdt_ 凭证）", "value": "openapi"},
+                            {"title": "Telegram 命令（@HDHavenBot /checkin，需 StringSession）", "value": "telegram"},
+                        ], hint="选择本次实际使用的签到通道；切换后只需填写对应通道的凭证", persistent_hint=True)),
+                    ]),
                     row([
                         col(4, switch("enabled", "⚙️ 启用插件", "primary",
                                       hint="总开关，打开后才按定时计划自动签到", persistent_hint=True)),
@@ -90,6 +99,41 @@ def build_form() -> Tuple[List[dict], Dict[str, Any]]:
                                           placeholder="https://hdhaven.com",
                                           hint="默认 https://hdhaven.com；站点换域名时在此修改",
                                           persistent_hint=True)),
+                    ]),
+                ]),
+                # ── Telegram 命令通道 ──
+                card("mdi-send", "info", "Telegram 命令签到（备选通道，channel=telegram 时生效）", [
+                    alert(
+                        "info",
+                        "原理：站点个人设置绑定 Telegram 后，@HDHavenBot 会用该绑定账号执行 /checkin。"
+                        "插件以你的 Telegram 用户身份（MTProto，非 Bot）发送命令并解析回复。"
+                        "准备步骤：① 在 my.telegram.org 申请 api_id / api_hash；② 运行 hdhaven_tg_login.py 登录并复制 StringSession；"
+                        "③ 把 api_id、api_hash、StringSession 填到下面并把签到通道选为 Telegram。",
+                        class_="mb-2",
+                    ),
+                    row([
+                        col(2, textfield("tg_api_id", "API ID", type="number", placeholder="12345678",
+                                         hint="my.telegram.org → API development tools", persistent_hint=True)),
+                        col(5, textfield("tg_api_hash", "API Hash", placeholder="32 位十六进制",
+                                         hint="与 API ID 配套，勿泄露", persistent_hint=True, clearable=True)),
+                        col(5, textfield("tg_bot", "Bot 用户名", placeholder="HDHavenBot",
+                                         hint="默认 HDHavenBot，不带 @", persistent_hint=True)),
+                    ]),
+                    row([
+                        col(12, textarea("tg_session", "StringSession", rows=2,
+                                         placeholder="1BVtsOK...（由 hdhaven_tg_login.py 生成，等同于 Telegram 登录态，勿泄露）",
+                                         hint="Telethon StringSession；会话失效时重新运行 hdhaven_tg_login.py 生成",
+                                         persistent_hint=True, clearable=True)),
+                    ]),
+                    row([
+                        col(4, textfield("tg_command", "签到命令", placeholder="/checkin",
+                                         hint="发送给 Bot 的命令文本，默认 /checkin", persistent_hint=True)),
+                        col(4, textfield("tg_timeout", "等待回复秒数", type="number", min=10, max=180,
+                                         hint="发送后等待 Bot 回复的最长时间，默认 45 秒", persistent_hint=True)),
+                        col(4, textfield("tg_proxy", "Telegram 代理（可选）",
+                                         placeholder="socks5://127.0.0.1:7890 或 http://127.0.0.1:7890",
+                                         hint="留空则复用上面 OPENAPI 自定义代理 / 系统代理；容器直连不了 Telegram 时填写",
+                                         persistent_hint=True, clearable=True)),
                     ]),
                 ]),
                 # ── 签到设置 ──
@@ -134,7 +178,7 @@ def build_form() -> Tuple[List[dict], Dict[str, Any]]:
                 ]),
                 {"component": "VDivider", "props": {"class": "mt-4"}},
                 {"component": "div", "props": {"class": "text-caption text-disabled mt-2"},
-                 "text": "栖影签到（HDHaven）v1.0.0 · 官方 OPENAPI v1 · 凭证仅保存在 MoviePilot 插件配置中"},
+                 "text": "栖影签到（HDHaven）v1.1.0 · OPENAPI v1 + Telegram 命令通道 · 凭证仅保存在 MoviePilot 插件配置中"},
             ],
         }
     ]
@@ -142,6 +186,7 @@ def build_form() -> Tuple[List[dict], Dict[str, Any]]:
     defaults = {
         "enabled": False,
         "notify": True,
+        "channel": "openapi",
         "app_key": "",
         "access_token": "",
         "base_url": "https://hdhaven.com",
@@ -152,5 +197,12 @@ def build_form() -> Tuple[List[dict], Dict[str, Any]]:
         "proxy": "",
         "use_system_proxy": False,
         "onlyonce": False,
+        "tg_api_id": "",
+        "tg_api_hash": "",
+        "tg_session": "",
+        "tg_bot": "HDHavenBot",
+        "tg_command": "/checkin",
+        "tg_proxy": "",
+        "tg_timeout": 45,
     }
     return form, defaults

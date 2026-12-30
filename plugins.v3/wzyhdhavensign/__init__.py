@@ -13,9 +13,16 @@
 
 站点网页登录已启用 Cloudflare Turnstile 人机验证 + ECDSA P-256 设备证明，
 无法仅凭账号密码无人值守登录；官方 OPENAPI 授权为稳定、合规的接入方式。
+
+v1.1.0 新增 Telegram 命令签到通道（备选，不依赖 OPENAPI 永久会员）：
+  - 站点个人设置绑定 Telegram 后，@HDHavenBot 会根据绑定账号执行 /checkin；
+  - 插件用 Telethon 用户会话（StringSession）向 Bot 发送 /checkin 并解析回复；
+  - 配置 channel=telegram 时走该通道，凭证为 api_id / api_hash / StringSession。
 """
 
+import asyncio
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -47,9 +54,9 @@ class WzyHdHavenSign(_PluginBase):
     """栖影签到（HDHaven）自动签到插件"""
 
     plugin_name = "栖影签到（HDHaven）"
-    plugin_desc = "栖影 hdhaven.com 官方 OPENAPI 每日自动签到：普通/赌狗签到、定时、失败重试、代理支持、通知与签到记录"
+    plugin_desc = "栖影 hdhaven.com 每日自动签到：支持官方 OPENAPI 授权与 Telegram 命令（@HDHavenBot /checkin）两种通道，含定时、失败重试、代理、通知与签到记录"
     plugin_icon = ""
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.0"
     plugin_author = "wzy"
     author_url = ""
     plugin_config_prefix = "hdhavensign_"
@@ -81,6 +88,7 @@ class WzyHdHavenSign(_PluginBase):
         super().__init__()
         self._enabled = False
         self._notify = True
+        self._channel = "openapi"
         self._app_key = ""
         self._access_token = ""
         self._base_url = self.DEFAULT_BASE_URL
@@ -91,6 +99,15 @@ class WzyHdHavenSign(_PluginBase):
         self._proxy = ""
         self._use_system_proxy = False
         self._onlyonce = False
+
+        # Telegram 命令通道
+        self._tg_api_id = 0
+        self._tg_api_hash = ""
+        self._tg_session = ""
+        self._tg_bot = "HDHavenBot"
+        self._tg_command = "/checkin"
+        self._tg_proxy = ""
+        self._tg_timeout = 45
 
         self._sign_lock = threading.Lock()
         self._stopped = False
@@ -109,6 +126,7 @@ class WzyHdHavenSign(_PluginBase):
             self._enabled = bool(config.get("enabled"))
             self._notify = config.get("notify")
             self._notify = True if self._notify is None else bool(self._notify)
+            self._channel = "telegram" if str(config.get("channel") or "").strip().lower() == "telegram" else "openapi"
             self._app_key = (config.get("app_key") or "").strip()
             self._access_token = (config.get("access_token") or "").strip()
             self._base_url = (config.get("base_url") or self.DEFAULT_BASE_URL).strip().rstrip("/") or self.DEFAULT_BASE_URL
@@ -119,6 +137,13 @@ class WzyHdHavenSign(_PluginBase):
             self._proxy = (config.get("proxy") or "").strip()
             self._use_system_proxy = bool(config.get("use_system_proxy", False))
             self._onlyonce = bool(config.get("onlyonce"))
+            self._tg_api_id = self._clamp_int(config.get("tg_api_id"), 0, 0, 10**12)
+            self._tg_api_hash = (config.get("tg_api_hash") or "").strip()
+            self._tg_session = (config.get("tg_session") or "").strip()
+            self._tg_bot = (config.get("tg_bot") or "HDHavenBot").strip().lstrip("@") or "HDHavenBot"
+            self._tg_command = (config.get("tg_command") or "/checkin").strip() or "/checkin"
+            self._tg_proxy = (config.get("tg_proxy") or "").strip()
+            self._tg_timeout = self._clamp_int(config.get("tg_timeout"), 45, 10, 180)
 
         if resume_at and self._enabled and self._retry > 0:
             self._arm_retry(max(5.0, resume_at - time.time()), "栖影配置已更新，恢复待执行的重试")
@@ -135,6 +160,7 @@ class WzyHdHavenSign(_PluginBase):
         self.update_config({
             "enabled": self._enabled,
             "notify": self._notify,
+            "channel": self._channel,
             "app_key": self._app_key,
             "access_token": self._access_token,
             "base_url": self._base_url,
@@ -145,6 +171,13 @@ class WzyHdHavenSign(_PluginBase):
             "proxy": self._proxy,
             "use_system_proxy": self._use_system_proxy,
             "onlyonce": self._onlyonce,
+            "tg_api_id": self._tg_api_id,
+            "tg_api_hash": self._tg_api_hash,
+            "tg_session": self._tg_session,
+            "tg_bot": self._tg_bot,
+            "tg_command": self._tg_command,
+            "tg_proxy": self._tg_proxy,
+            "tg_timeout": self._tg_timeout,
         })
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
@@ -155,6 +188,8 @@ class WzyHdHavenSign(_PluginBase):
         return bool(self._enabled and self._has_credential())
 
     def _has_credential(self) -> bool:
+        if self._channel == "telegram":
+            return bool(self._tg_api_id and self._tg_api_hash and self._tg_session)
         return bool(self._app_key and self._access_token)
 
     def stop_service(self):
@@ -270,7 +305,7 @@ class WzyHdHavenSign(_PluginBase):
 
     def _api_signin(self) -> Dict[str, Any]:
         if not self._has_credential():
-            return {"ok": False, "msg": "未配置 hda_ 应用凭证或 hdt_ 授权 Token"}
+            return {"ok": False, "msg": "未配置签到凭证：OPENAPI 需 hda_ 应用凭证 + hdt_ 授权 Token；Telegram 通道需 api_id + api_hash + StringSession"}
         if not self._sign_lock.acquire(blocking=False):
             return {"ok": False, "msg": "已有签到任务在执行"}
         try:
@@ -290,6 +325,7 @@ class WzyHdHavenSign(_PluginBase):
             "account": self._load_account(),
             "enabled": bool(self._enabled),
             "configured": self._has_credential(),
+            "channel": self._channel,
             "sign_mode": self._sign_mode,
             "cron": self._cron,
             "base_url": self._base_url,
@@ -306,7 +342,7 @@ class WzyHdHavenSign(_PluginBase):
             logger.info("栖影签到：插件已停止，取消本次签到")
             return None
         if not self._has_credential():
-            logger.warning("栖影签到：未配置 OPENAPI 应用凭证或授权 Token")
+            logger.warning("栖影签到：未配置签到凭证（OPENAPI 凭证或 Telegram 会话）")
             return None
         if not manual and not self._enabled:
             return None
@@ -321,53 +357,63 @@ class WzyHdHavenSign(_PluginBase):
     def _sign_attempt(self, manual: bool = False, retrying: bool = False) -> Dict[str, Any]:
         self._increment_attempts()
         attempt = self._attempts()
-        logger.info(f"栖影签到：开始第 {attempt} 次尝试（模式={self._sign_mode}，手动={manual}）")
+        logger.info(f"栖影签到：开始第 {attempt} 次尝试（通道={self._channel}，模式={self._sign_mode}，手动={manual}）")
         result: Dict[str, Any] = {
             "ok": False, "already": False, "award": None, "message": "",
-            "mode": self._sign_mode, "attempts": attempt,
+            "mode": self._sign_mode, "channel": self._channel, "attempts": attempt,
             "date": datetime.now().strftime("%Y-%m-%d"),
             "time": datetime.now().strftime("%H:%M:%S"),
         }
 
         final_reason = ""
-        try:
-            # 先查 /me：既刷新积分展示，也避免当日已签到时重复调用签到接口
+        if self._channel == "telegram":
             try:
-                account = self._fetch_account()
-                if account:
-                    self._save_account(account)
-                    result["points"] = account.get("points")
-                    if account.get("checkin_today"):
-                        result["ok"] = True
-                        result["already"] = True
-                        result["message"] = f"今日已签到（上次签到 {account.get('last_checkin') or '今天'}）"
-                        logger.info(f"栖影签到：{result['message']}")
-                        self._finish(result)
-                        return result
+                self._telegram_checkin(result)
             except Exception as e:
-                logger.warning(f"栖影签到：账户查询失败，继续尝试签到：{e}")
-
-            path = "/checkin/gamble" if self._sign_mode == "gamble" else "/checkin"
-            status, payload, err = self._request("POST", path)
-            if err:
-                result["message"] = err
-                final_reason = self._final_reason(status, payload, err)
-            else:
-                result = self._parse_checkin(payload, result)
+                result["message"] = f"Telegram 通道异常：{type(e).__name__}: {e}"
+                final_reason = self._telegram_final_reason(f"{type(e).__name__} {e}")
+        else:
+            try:
+                # 先查 /me：既刷新积分展示，也避免当日已签到时重复调用签到接口
                 try:
                     account = self._fetch_account()
                     if account:
                         self._save_account(account)
-                        if result.get("points") is None:
-                            result["points"] = account.get("points")
-                except Exception:
-                    pass
-        except Exception as e:
-            result["message"] = f"请求异常：{e}"
+                        result["points"] = account.get("points")
+                        if account.get("checkin_today"):
+                            result["ok"] = True
+                            result["already"] = True
+                            result["message"] = f"今日已签到（上次签到 {account.get('last_checkin') or '今天'}）"
+                            logger.info(f"栖影签到：{result['message']}")
+                            self._finish(result)
+                            return result
+                except Exception as e:
+                    logger.warning(f"栖影签到：账户查询失败，继续尝试签到：{e}")
+
+                path = "/checkin/gamble" if self._sign_mode == "gamble" else "/checkin"
+                status, payload, err = self._request("POST", path)
+                if err:
+                    result["message"] = err
+                    final_reason = self._final_reason(status, payload, err)
+                else:
+                    result = self._parse_checkin(payload, result)
+                    try:
+                        account = self._fetch_account()
+                        if account:
+                            self._save_account(account)
+                            if result.get("points") is None:
+                                result["points"] = account.get("points")
+                    except Exception:
+                        pass
+            except Exception as e:
+                result["message"] = f"请求异常：{e}"
 
         if not result["ok"]:
             if not final_reason:
-                final_reason = self._final_reason(None, None, result["message"])
+                if self._channel == "telegram":
+                    final_reason = self._telegram_final_reason(result["message"])
+                else:
+                    final_reason = self._final_reason(None, None, result["message"])
             if final_reason:
                 result["stop_reason"] = final_reason
             elif self._schedule_retry(attempt, result["message"]):
@@ -377,6 +423,212 @@ class WzyHdHavenSign(_PluginBase):
             logger.warning(f"栖影签到失败：{result['message']}（{result['stop_reason']}）")
         self._finish(result)
         return result
+
+    # ------------------------------------------------------------------
+    # Telegram 命令签到通道（@HDHavenBot /checkin）
+    # ------------------------------------------------------------------
+    def _telegram_checkin(self, result: dict):
+        """在同步上下文中运行 Telethon 协程（必要时放到独立线程的事件循环）。"""
+        coro = self._telegram_checkin_async(result)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(coro)
+            return
+        box: Dict[str, Any] = {}
+
+        def _runner():
+            try:
+                box["value"] = asyncio.run(coro)
+            except BaseException as e:  # noqa: BLE001
+                box["error"] = e
+
+        t = threading.Thread(target=_runner, name="hdh-tg-sign", daemon=True)
+        t.start()
+        t.join()
+        if "error" in box:
+            raise box["error"]
+
+    async def _telegram_checkin_async(self, result: dict):
+        try:
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
+        except Exception as e:
+            raise RuntimeError(f"未安装 Telethon 依赖（{e}），请更新插件或手动安装 telethon") from e
+
+        proxy = self._telegram_proxy()
+        client = TelegramClient(
+            StringSession(self._tg_session),
+            int(self._tg_api_id),
+            self._tg_api_hash,
+            proxy=proxy,
+            connection_retries=2,
+            retry_delay=1,
+            timeout=20,
+            request_retries=2,
+            auto_reconnect=False,
+        )
+        try:
+            await client.connect()
+        except Exception as e:
+            raise RuntimeError(f"无法连接 Telegram（{type(e).__name__}: {e}），请检查容器网络或 tg_proxy 代理") from e
+        try:
+            if not await client.is_user_authorized():
+                raise RuntimeError("Telegram 会话无效或已失效，请重新运行 hdhaven_tg_login.py 生成 StringSession")
+            entity = await client.get_entity(self._tg_bot)
+            history = await client.get_messages(entity, limit=1)
+            last_id = history[0].id if history else 0
+            sent = await client.send_message(entity, self._tg_command)
+            deadline = time.time() + max(10, self._tg_timeout)
+            texts: List[str] = []
+            first_at = 0.0
+            while time.time() < deadline:
+                await asyncio.sleep(1.5)
+                msgs = await client.get_messages(entity, min_id=max(last_id, sent.id), limit=20)
+                incoming = [m for m in msgs if not m.out and (m.text or "").strip()]
+                incoming.sort(key=lambda m: m.id)
+                if incoming:
+                    texts = [m.text for m in incoming]
+                    if not first_at:
+                        first_at = time.time()
+                    # 首条回复出现后再等几秒，收集 Bot 可能补发的详细消息
+                    if time.time() - first_at >= 4:
+                        break
+            if not texts:
+                raise RuntimeError(
+                    f"发送「{self._tg_command}」后 {self._tg_timeout} 秒内未收到 @{self._tg_bot} 回复"
+                    "（命令可能已送达并执行，请先到 Telegram 确认，勿立即重复触发）"
+                )
+            self._apply_telegram_replies(result, texts)
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    def _apply_telegram_replies(self, result: dict, texts: List[str]):
+        info = self._parse_telegram_replies(texts)
+        result["message"] = info["message"] or "Telegram Bot 未给出可识别的签到结果"
+        if not info["ok"]:
+            return
+        result["ok"] = True
+        result["already"] = info["already"]
+        result["award"] = info["award"]
+        if info["streak"] is not None:
+            result["streak"] = info["streak"]
+        if info["points"] is not None:
+            result["points"] = info["points"]
+        try:
+            account = self._load_account() or {}
+            if info["points"] is not None:
+                account["points"] = info["points"]
+            account["checkin_today"] = True
+            if not info["already"]:
+                account["last_checkin"] = result.get("date")
+            account["channel"] = "telegram"
+            account["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._save_account(account)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _parse_telegram_replies(texts: List[str]) -> dict:
+        """解析 @HDHavenBot 对 /checkin 的回复文本。"""
+        raw = "\n".join((t or "").strip() for t in texts if t and t.strip())
+        flat = re.sub(r"\s+", " ", raw).strip()
+        out = {"ok": False, "already": False, "award": None, "streak": None, "points": None, "message": flat[:200]}
+
+        fail_keys = ("签到失败", "签失败了", "失败", "出错", "错误", "异常", "未绑定", "没有绑定", "请先绑定", "尚未绑定", "未关联")
+        if any(k in flat for k in fail_keys):
+            out["message"] = flat[:200]
+            return out
+
+        already = any(k in flat for k in ("已经签到", "已签到", "今日已签", "今天已签", "明天再来", "请勿重复"))
+        success = bool(flat) and (
+            "签到成功" in flat
+            or already
+            or ("获得" in flat and "积分" in flat)
+        )
+        if not success:
+            out["message"] = f"未识别的 Bot 回复：{flat[:180]}" if flat else ""
+            return out
+
+        award = None
+        for pat in (
+            r"获得\s*[+＋]?\s*(\d+)\s*积分",
+            r"[+＋]\s*(\d+)\s*积分",
+            r"普通签到\s*(\d+)",
+            r"积分\s*[+＋]\s*(\d+)",
+        ):
+            m = re.search(pat, flat)
+            if m:
+                award = int(m.group(1))
+                break
+        streak = None
+        m = re.search(r"连续(?:签到)?\s*(\d+)\s*天", flat)
+        if m:
+            streak = int(m.group(1))
+        points = None
+        m = re.search(r"余额\s*[:：]?\s*(\d+)", flat)
+        if m:
+            points = int(m.group(1))
+
+        parts = ["今日已签到" if already else "Telegram 命令签到成功"]
+        if award is not None and not already:
+            parts.append(f"获得 {award} 积分" if award >= 0 else f"获得 {award:+d} 积分")
+        if streak is not None:
+            parts.append(f"连续签到 {streak} 天")
+        if points is not None:
+            parts.append(f"当前余额 {points} 积分")
+        out.update({
+            "ok": True,
+            "already": already,
+            "award": 0 if already else award,
+            "streak": streak,
+            "points": points,
+            "message": "，".join(parts),
+        })
+        return out
+
+    @staticmethod
+    def _telegram_final_reason(msg: str) -> str:
+        text = msg or ""
+        low = text.lower()
+        if any(k in text for k in ("未绑定", "没有绑定", "请先绑定", "尚未绑定", "未关联")):
+            return "Telegram 未绑定栖影账号，不重试：请先在栖影站点个人设置中绑定 Telegram"
+        if any(k in low for k in ("session", "authkey", "会话无效", "会话已失效", "revoked", "userdeactivated", "未安装 telethon", "授权无效")):
+            return "Telegram 会话/依赖无效，不重试：请重新运行 hdhaven_tg_login.py 或更新插件"
+        if any(k in low for k in ("floodwait", "flood_wait", "too many requests", "限流")):
+            return "Telegram 限流，不重试，请稍后再试"
+        return ""
+
+    def _telegram_proxy(self) -> Optional[dict]:
+        """把 tg_proxy / 自定义代理 / 系统代理 转成 Telethon python-socks 代理字典。"""
+        raw = self._tg_proxy.strip()
+        if not raw:
+            proxies = self._proxies()
+            raw = (proxies.get("https") or proxies.get("http") or "").strip()
+        if not raw:
+            return None
+        m = re.match(
+            r"^(?:(socks5h?|socks4|http|https)://)?(?:([^:@/]+)(?::([^@/]*))?@)?([^:/]+):(\d+)$",
+            raw,
+        )
+        if not m:
+            raise RuntimeError(f"tg_proxy 格式无法识别：{raw}")
+        scheme = (m.group(1) or "socks5").lower()
+        ptype = {"https": "http", "socks5h": "socks5"}.get(scheme, scheme)
+        proxy: Dict[str, Any] = {
+            "proxy_type": ptype,
+            "addr": m.group(4),
+            "port": int(m.group(5)),
+            "rdns": True,
+        }
+        if m.group(2):
+            proxy["username"] = m.group(2)
+        if m.group(3) is not None:
+            proxy["password"] = m.group(3)
+        return proxy
 
     def _finish(self, result: dict):
         self._save_record(result)
@@ -662,12 +914,17 @@ class WzyHdHavenSign(_PluginBase):
                 f"🕒 {now}",
             ])
         else:
+            hint = (
+                "⚠️ 请检查 Telegram 会话（StringSession 是否失效）、tg_proxy 代理，以及栖影站点是否已绑定该 Telegram 账号"
+                if self._channel == "telegram"
+                else "⚠️ 请检查 OPENAPI 应用凭证、授权 Token 或海外代理配置"
+            )
             title = f"栖影签到失败（{today}）"
             text = "\n".join([
                 f"❌ 失败原因：{result.get('message') or '未知'}",
                 f"🔁 {result.get('stop_reason') or '未安排重试'}",
                 "",
-                "⚠️ 请检查 OPENAPI 应用凭证、授权 Token 或海外代理配置",
+                hint,
                 "",
                 f"🕒 {now}",
             ])
