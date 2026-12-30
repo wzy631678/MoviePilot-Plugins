@@ -55,7 +55,7 @@
 
 ### 方式二：本地安装
 
-下载本仓库的 `hdhavensign_v1.0.0.zip`，将 zip 解压后重新压缩，使 **zip 根目录直接是 `__init__.py`、`config_form.py`、`pyproject.toml`**（不要多套一层目录），再到 MoviePilot → 插件 → 本地安装上传。
+下载本仓库的 `wzyhdhavensign_v1.0.1.zip`，将 zip 解压后重新压缩，使 **zip 根目录直接是 `__init__.py`、`config_form.py`、`pyproject.toml`**（不要多套一层目录），再到 MoviePilot → 插件 → 本地安装上传。
 
 ## 配置说明
 

@@ -43,13 +43,13 @@ except Exception:
     pass
 
 
-class HdHavenSign(_PluginBase):
+class WzyHdHavenSign(_PluginBase):
     """栖影签到（HDHaven）自动签到插件"""
 
     plugin_name = "栖影签到（HDHaven）"
     plugin_desc = "栖影 hdhaven.com 官方 OPENAPI 每日自动签到：普通/赌狗签到、定时、失败重试、代理支持、通知与签到记录"
     plugin_icon = ""
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "wzy"
     author_url = ""
     plugin_config_prefix = "hdhavensign_"
@@ -520,7 +520,7 @@ class HdHavenSign(_PluginBase):
     @staticmethod
     def _final_reason(status: Optional[int], payload: Optional[dict], msg: str) -> str:
         code = (payload or {}).get("code") or ""
-        if code in HdHavenSign.FINAL_ERROR_CODES:
+        if code in WzyHdHavenSign.FINAL_ERROR_CODES:
             return f"授权/配置错误（{code}），不重试，请检查 App Key 与授权 Token"
         if status == 403 and "Cloudflare" not in (msg or ""):
             return "站点拒绝访问（403），请检查应用授权与出口 IP 白名单"
