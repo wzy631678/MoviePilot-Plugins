@@ -91,7 +91,7 @@ class DStudioWheel(_PluginBase):
     plugin_desc = "每日签到后自动抽取 Depth Studio 魔力转盘一次，按站点票据提交，支持定时、命令与通知。"
     plugin_icon = "https://raw.githubusercontent.com/wzy631678/DStudioWheel/main/icons/dstudio.png"
     plugin_version = "1.0.0"
-    plugin_author = "WorkBuddy"
+    plugin_author = "wzy"
     author_url = "https://github.com/wzy631678"
     plugin_config_prefix = "dstudiowheel_"
     plugin_order = 50
