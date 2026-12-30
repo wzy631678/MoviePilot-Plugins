@@ -4,11 +4,13 @@
     "description": "每日签到后自动抽取 Depth Studio 魔力转盘一次，按站点票据提交，支持定时、命令与通知。",
     "labels": "dstudio,签到,抽奖,每日任务",
     "version": "1.0.0",
-    "icon": "https://raw.githubusercontent.com/wzy631678/DStudioWheel/main/icons/dstudio.png",
+    "icon": "https://raw.githubusercontent.com/wzy631678/MoviePilot-Plugins/main/icons/dstudio.png",
     "author": "wzy",
     "level": 1,
-    "release": false,
-    "system_version": ">=3.0.0"
+    "release": true,
+    "system_version": ">=3.0.0",
+    "plugin_readme": "https://raw.githubusercontent.com/wzy631678/MoviePilot-Plugins/main/plugins.v3/dstudiowheel/README.md"
+  
   },
   "WzyHdHavenSign": {
     "name": "栖影签到（HDHaven）",
