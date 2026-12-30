@@ -167,7 +167,7 @@ class HdHavenSign(_PluginBase):
             return []
         return [
             {
-                "id": "HdHavenSign",
+                "id": "WzyHdHavenSign",
                 "name": "栖影自动签到",
                 "trigger": CronTrigger.from_crontab(self._cron),
                 "func": self._sign_job,

@@ -1,5 +1,5 @@
 {
-  "HdHavenSign": {
+  "WzyHdHavenSign": {
     "name": "栖影签到（HDHaven）",
     "description": "栖影 hdhaven.com 官方 OPENAPI 每日自动签到：普通/赌狗签到、定时、失败重试、代理支持、结果通知与签到记录",
     "labels": "签到,栖影,HDHaven,自动化",

@@ -164,7 +164,7 @@ zip 内直接是插件文件；索引条目声明 `"release": true` 后，MovieP
 | `PtSubscriber` | 定时订阅下载 | 按周几/几点自动补搜 PT 资源并下载（含找资源、运行记录） |
 | `Re0Sign` | 影巢签到（RE0） | 影巢 re0.me 每日自动签到，支持普通/赌狗签到、代理与通知 |
 
-| `HdHavenSign` | 栖影签到（HDHaven） | 栖影 hdhaven.com 官方 OPENAPI 每日自动签到，需 OPENAPI 应用凭证与 Token |
+| `WzyHdHavenSign` | 栖影签到（HDHaven） | 栖影 hdhaven.com 官方 OPENAPI 每日自动签到，需 OPENAPI 应用凭证与 Token |
 
 ## License
 

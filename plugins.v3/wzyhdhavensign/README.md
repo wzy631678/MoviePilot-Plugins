@@ -46,7 +46,12 @@
 
 ### 方式一：插件市场添加本仓库（推荐）
 
-MoviePilot → 插件市场 → 仓库 → 添加 `https://github.com/wzy631678/HDHavenSign`，刷新后搜索「[https://github.com/wzy631678/MoviePilot-Pluginshttps://github.com/wzy631678/MoviePilot-Plugins](https://github.com/wzy631678/MoviePilot-Plugins)（HDHaven）」安装。
+插件 ID 为 `WzyHdHavenSign`（刻意不用 `HDHavenSign`：MoviePilot 市场按 ID 小写去重并只保留高版本，与第三方仓库已有的同名栖影插件会冲突，导致本插件在市场上不可见）。
+
+- **合集仓库（推荐）**：MoviePilot → 插件市场 → 仓库保持或添加 `https://github.com/wzy631678/MoviePilot-Plugins` → 刷新后搜索「栖影签到（HDHaven）」安装
+- **独立仓库**：插件市场添加 `https://github.com/wzy631678/HDHavenSign`，同样搜索「栖影签到（HDHaven）」
+
+若刷新后仍看不到，在插件市场点「刷新」触发强制刷新索引，或重启 MoviePilot 清缓存。
 
 ### 方式二：本地安装
 
