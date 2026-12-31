@@ -97,7 +97,7 @@ class DStudioWheel(_PluginBase):
     plugin_name = "Depth Studio 魔力转盘每日一抽"
     plugin_desc = "每日签到后自动抽取 Depth Studio 魔力转盘一次，按站点票据提交，支持定时、命令与通知。"
     plugin_icon = "https://raw.githubusercontent.com/wzy631678/DStudioWheel/main/icons/dstudio.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     plugin_author = "wzy"
     author_url = "https://github.com/wzy631678"
     plugin_config_prefix = "dstudiowheel_"
@@ -436,37 +436,102 @@ class DStudioWheel(_PluginBase):
         }
 
     def get_page(self) -> Optional[List[Dict[str, Any]]]:
-        """插件详情页：账号/等级/今日抽奖次数/近 7 天抽奖 + 抽奖记录（7 天循环覆盖）。"""
+        """插件详情页：概览 KPI + 近 7 天循环抽奖记录。
+
+        记录列表用 VCard + VRow/VCol 自绘（不依赖 VDataTable，部分 MoviePilot 前端版本不渲染该组件），
+        始终铺满最近 7 个日历日：有记录的显示账号/等级/次数/事迹，无记录的置灰占位，实现可视化循环覆盖。
+        """
         self._sync_today()
         history = self._load_history()
-        today = self._today()
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
         account, level = self._account_parts()
-        today_item = next((x for x in history if x.get("date") == today), {})
+        by_date = {str(x.get("date")): x for x in history if x.get("date")}
+        today_item = by_date.get(today, {})
         today_draws = int(today_item.get("draws") or 0)
         total_draws = sum(int(x.get("draws") or 0) for x in history)
         today_message = str(today_item.get("message") or "暂无记录")
 
-        headers = [
-            {"title": "账号", "key": "account"},
-            {"title": "等级", "key": "level"},
-            {"title": "抽奖次数", "key": "draws"},
-            {"title": "当日事迹", "key": "message"},
-        ]
-        items: List[Dict[str, Any]] = []
-        for x in history:
-            row_date = str(x.get("date") or "")
-            row_account, row_level = self._split_label(str(x.get("account") or ""))
-            row_level = str(x.get("level") or "").strip() or row_level or level
-            row_message = str(x.get("message") or "—")
-            # 日期列已取消：往期记录在事迹前补 MM-DD，便于区分 7 天内的不同行
-            if row_date and row_date != today:
-                row_message = f"{row_date[5:]} {row_message}"
-            items.append({
-                "date": row_date,
-                "account": row_account or account,
-                "level": row_level or "—",
-                "draws": int(x.get("draws") or 0),
-                "message": row_message,
+        weekdays = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+        titles = ("日期", "账号", "等级", "抽奖次数", "当日事迹")
+        col_specs = (
+            {"cols": 6, "sm": 3, "md": 2},
+            {"cols": 6, "sm": 3, "md": 3},
+            {"cols": 6, "sm": 2, "md": 2},
+            {"cols": 6, "sm": 2, "md": 2},
+            {"cols": 12, "sm": 2, "md": 3},
+        )
+
+        header_row = {
+            "component": "VRow",
+            "props": {"class": "px-3 mb-1 d-none d-md-flex text-caption text-medium-emphasis"},
+            "content": [
+                {"component": "VCol", "props": dict(spec),
+                 "content": [{"component": "div", "props": {"class": "py-1"}, "text": title}]}
+                for spec, title in zip(col_specs, titles)
+            ],
+        }
+
+        rows: List[Dict[str, Any]] = []
+        for offset in range(HISTORY_DAYS):
+            day = now - timedelta(days=offset)
+            date_str = day.strftime("%Y-%m-%d")
+            item: Optional[Dict[str, Any]] = by_date.get(date_str)
+            is_today = offset == 0
+            if item:
+                row_account, row_level = self._split_label(str(item.get("account") or ""))
+                row_level = str(item.get("level") or "").strip() or row_level or level
+                row_account = row_account or account or "—"
+            else:
+                row_account, row_level = account or "—", level or "—"
+            draws = int(item.get("draws") or 0) if item else 0
+            message = (str(item.get("message") or "—") if item else "未抽奖")
+            if draws > 0:
+                icon, icon_color = "mdi-dice-multiple", "success"
+            elif item:
+                icon, icon_color = "mdi-clock-outline", "grey"
+            else:
+                icon, icon_color = "mdi-minus-circle-outline", "grey"
+            strong = bool(item) and draws > 0
+            muted = "" if strong else " text-medium-emphasis"
+            date_note = "今天" if is_today else weekdays[day.weekday()]
+
+            cells = [
+                {"component": "div", "props": {"class": "d-flex align-baseline"}, "content": [
+                    {"component": "span", "props": {"class": "text-subtitle-2 font-weight-bold"},
+                     "text": date_str[5:]},
+                    {"component": "span", "props": {
+                        "class": "text-caption ml-2 " + ("text-primary font-weight-medium" if is_today else "text-medium-emphasis")},
+                     "text": date_note},
+                ]},
+                {"component": "div", "props": {"class": "text-body-2" + muted}, "text": row_account},
+                {"component": "div", "props": {"class": "text-body-2" + muted}, "text": row_level or "—"},
+                {"component": "div", "props": {"class": "d-flex align-center"}, "content": [
+                    {"component": "VIcon", "props": {"size": "16", "color": icon_color, "class": "mr-1"},
+                     "text": icon},
+                    {"component": "span", "props": {"class": "text-body-2 font-weight-medium" + muted},
+                     "text": f"{draws} 次"},
+                ]},
+                {"component": "div", "props": {"class": "text-body-2" + muted}, "text": message},
+            ]
+            card_props: Dict[str, Any] = {"class": "mb-2", "rounded": "lg"}
+            if is_today:
+                card_props.update({"variant": "tonal", "color": "primary"})
+            else:
+                card_props.update({"variant": "outlined"})
+            rows.append({
+                "component": "VCard",
+                "props": card_props,
+                "content": [{
+                    "component": "VCardText", "props": {"class": "py-2 px-3"},
+                    "content": [{
+                        "component": "VRow", "props": {"align": "center"},
+                        "content": [
+                            {"component": "VCol", "props": dict(spec), "content": [cell]}
+                            for spec, cell in zip(col_specs, cells)
+                        ],
+                    }],
+                }],
             })
 
         return [
@@ -481,20 +546,21 @@ class DStudioWheel(_PluginBase):
                  "content": [self._kpi(f"近 {HISTORY_DAYS} 天抽奖", total_draws, "mdi-chart-line", "warning")]},
             ]},
             {"component": "VCard", "props": {"class": "mt-3"}, "content": [
-                {"component": "VCardTitle", "props": {"class": "d-flex align-center"},
-                 "content": [
-                     {"component": "VIcon", "props": {"color": "success", "class": "mr-2"}, "text": "mdi-history"},
-                     {"component": "span", "text": "抽奖记录"},
-                 ]},
+                {"component": "VCardTitle", "props": {"class": "d-flex align-center flex-wrap"}, "content": [
+                    {"component": "VIcon", "props": {"color": "success", "class": "mr-2"}, "text": "mdi-history"},
+                    {"component": "span", "text": "抽奖记录"},
+                    {"component": "span", "props": {"class": "text-caption text-medium-emphasis ml-3"},
+                     "text": f"近 {HISTORY_DAYS} 天 · 每天一条 · 循环覆盖"},
+                ]},
                 {"component": "VCardText", "content": [
                     {"component": "VAlert", "props": {
                         "type": "info", "variant": "tonal", "class": "mb-3",
                         "text": f"日期 {today}　{today_message}",
                     }},
-                    {"component": "VDataTable", "props": {
-                        "headers": headers, "items": items, "density": "compact",
-                        "items-per-page": HISTORY_DAYS, "hide-default-footer": True,
-                    }},
+                    header_row,
+                    *rows,
+                    {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-1"},
+                     "text": f"仅保留最近 {HISTORY_DAYS} 个日历日，第 {HISTORY_DAYS + 1} 天自动覆盖最早一条；每天 0 点重置，每日仅一抽。"},
                 ]},
             ]},
         ]
